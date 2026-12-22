@@ -1,0 +1,254 @@
+import type { TauntId } from '../shared/types';
+
+class TeahouseAudioEngine {
+  private ctx: AudioContext | null = null;
+  private muted = false;
+
+  private ensureContext(): AudioContext | null {
+    if (this.muted) return null;
+    if (typeof window === 'undefined') return null;
+    if (!this.ctx) {
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return null;
+      this.ctx = new AudioCtx();
+    }
+    if (this.ctx.state === 'suspended') {
+      this.ctx.resume().catch(() => {});
+    }
+    return this.ctx;
+  }
+
+  setMuted(m: boolean): void {
+    this.muted = m;
+  }
+
+  isMuted(): boolean {
+    return this.muted;
+  }
+
+  private playNoiseBurst(duration: number, filterFreq: number, q: number, gainPeak: number, delay = 0): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const sampleRate = ctx.sampleRate;
+    const len = Math.max(1, Math.floor(sampleRate * duration));
+    const buffer = ctx.createBuffer(1, len, sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      data[i] = (Math.random() * 2 - 1) * Math.exp((-i / len) * 4.5);
+    }
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.value = filterFreq;
+    filter.Q.value = q;
+
+    const gain = ctx.createGain();
+    const t = ctx.currentTime + delay;
+    gain.gain.setValueAtTime(gainPeak, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + duration);
+
+    src.connect(filter).connect(gain).connect(ctx.destination);
+    src.start(t);
+  }
+
+  private playTone(
+    freqStart: number,
+    freqEnd: number,
+    duration: number,
+    type: OscillatorType,
+    gainPeak: number,
+    delay = 0,
+  ): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const t = ctx.currentTime + delay;
+    const osc = ctx.createOscillator();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freqStart, t);
+    if (freqEnd !== freqStart) {
+      osc.frequency.exponentialRampToValueAtTime(Math.max(20, freqEnd), t + duration);
+    }
+
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.0001, t);
+    gain.gain.linearRampToValueAtTime(gainPeak, t + Math.min(0.015, duration * 0.2));
+    gain.gain.exponentialRampToValueAtTime(0.0008, t + duration);
+
+    osc.connect(gain).connect(ctx.destination);
+    osc.start(t);
+    osc.stop(t + duration + 0.02);
+  }
+
+  playTileClack(): void {
+    const pitchVar = 0.92 + Math.random() * 0.16;
+    this.playNoiseBurst(0.055, 1950 * pitchVar, 3.2, 0.28);
+    this.playTone(980 * pitchVar, 420 * pitchVar, 0.045, 'triangle', 0.16);
+  }
+
+  playTileSlide(): void {
+    this.playNoiseBurst(0.09, 900, 1.4, 0.12);
+    this.playTone(460, 560, 0.06, 'sine', 0.05);
+  }
+
+  playDiceShuffle(): void {
+    for (let i = 0; i < 6; i++) {
+      this.playNoiseBurst(0.04, 1500 + i * 160, 4.0, 0.16, i * 0.055);
+      this.playTone(620 + i * 70, 320, 0.035, 'triangle', 0.09, i * 0.055);
+    }
+  }
+
+  playActionCall(kind: 'chi' | 'peng' | 'gang' | 'hu' | 'qishou'): void {
+    if (kind === 'hu' || kind === 'qishou') {
+      // Pentatonic Chinese celebratory arpeggio + warm gong
+      const notes = [523.25, 659.25, 783.99, 1046.5, 1318.5];
+      notes.forEach((f, idx) => {
+        this.playTone(f, f * 1.005, 0.36, 'triangle', 0.16, idx * 0.075);
+      });
+      this.playTone(196, 146, 0.75, 'sine', 0.22, 0.05);
+    } else if (kind === 'gang') {
+      this.playTileClack();
+      this.playTone(392, 587, 0.24, 'triangle', 0.18, 0.04);
+      this.playTone(587, 784, 0.28, 'sine', 0.14, 0.12);
+    } else {
+      this.playTileClack();
+      this.playTone(523, 659, 0.18, 'triangle', 0.14, 0.03);
+    }
+  }
+
+  playCountdownTick(urgent: boolean): void {
+    if (urgent) {
+      this.playTone(960, 740, 0.06, 'square', 0.08);
+      this.playNoiseBurst(0.03, 2400, 4, 0.1);
+    } else {
+      this.playTone(620, 480, 0.045, 'triangle', 0.05);
+    }
+  }
+
+  playPawStep(): void {
+    this.playTone(220 + Math.random() * 50, 140, 0.045, 'sine', 0.07);
+    this.playNoiseBurst(0.035, 600, 1.5, 0.06);
+  }
+
+  playMeow(pitch = 620, duration = 0.26, angry = false): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const t = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    osc.type = angry ? 'sawtooth' : 'triangle';
+    osc.frequency.setValueAtTime(pitch * 0.85, t);
+    osc.frequency.exponentialRampToValueAtTime(pitch * 1.32, t + duration * 0.35);
+    osc.frequency.exponentialRampToValueAtTime(pitch * 0.72, t + duration);
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(angry ? 1400 : 1050, t);
+    filter.Q.value = angry ? 3.5 : 2.2;
+
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.001, t);
+    gain.gain.linearRampToValueAtTime(angry ? 0.14 : 0.11, t + 0.03);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + duration);
+
+    osc.connect(filter).connect(gain).connect(ctx.destination);
+    osc.start(t);
+    osc.stop(t + duration + 0.03);
+  }
+
+  playSlap(intensity = 1): void {
+    this.playNoiseBurst(0.08, 1300, 1.2, 0.36 * intensity);
+    this.playTone(280, 90, 0.09, 'triangle', 0.24 * intensity);
+    setTimeout(() => this.playMeow(760, 0.22, true), 55);
+  }
+
+  playFlurrySlaps(): void {
+    for (let i = 0; i < 6; i++) {
+      const d = i * 0.11;
+      this.playNoiseBurst(0.05, 1450 + i * 90, 1.4, 0.26, d);
+      this.playTone(300 + i * 25, 110, 0.06, 'triangle', 0.16, d);
+    }
+    setTimeout(() => this.playMeow(840, 0.26, true), 260);
+  }
+
+  playTeaSplash(): void {
+    // Cup tip clink + bubbly water splash
+    this.playTone(1450, 1180, 0.08, 'sine', 0.14);
+    this.playNoiseBurst(0.32, 950, 0.9, 0.28, 0.06);
+    this.playNoiseBurst(0.24, 2100, 1.8, 0.18, 0.12);
+    setTimeout(() => this.playMeow(690, 0.28, true), 150);
+  }
+
+  playStartleJump(): void {
+    this.playTone(260, 940, 0.18, 'sine', 0.18);
+    setTimeout(() => this.playMeow(920, 0.26, true), 60);
+  }
+
+  playBlockParry(): void {
+    this.playTone(680, 1120, 0.09, 'triangle', 0.22);
+    this.playNoiseBurst(0.05, 2200, 2.5, 0.2);
+    setTimeout(() => this.playMeow(540, 0.18, false), 90);
+  }
+
+  playDustBrawl(): void {
+    // Cartoon rumble + alternating cat yowls + hiss bursts
+    for (let i = 0; i < 8; i++) {
+      const d = i * 0.22;
+      this.playNoiseBurst(0.18, 320 + (i % 3) * 180, 1.2, 0.25, d);
+      this.playTone(130 + (i % 2) * 40, 80, 0.16, 'sawtooth', 0.09, d);
+      if (i % 2 === 0) {
+        setTimeout(() => this.playMeow(580 + i * 45, 0.24, true), d * 1000);
+      } else {
+        this.playNoiseBurst(0.12, 2600, 2.5, 0.12, d + 0.05);
+      }
+    }
+  }
+
+  playTauntSound(tauntId: TauntId): void {
+    switch (tauntId) {
+      case 'tap_table':
+        for (let i = 0; i < 3; i++) {
+          this.playTone(210, 120, 0.06, 'triangle', 0.18, i * 0.16);
+          this.playNoiseBurst(0.03, 700, 2, 0.1, i * 0.16);
+        }
+        break;
+      case 'hiss_arch':
+        this.playNoiseBurst(0.36, 3200, 1.5, 0.2);
+        this.playMeow(780, 0.28, true);
+        break;
+      case 'laugh_cover':
+        for (let i = 0; i < 4; i++) {
+          this.playTone(620 + i * 65, 520 + i * 50, 0.08, 'triangle', 0.1, i * 0.11);
+        }
+        break;
+      case 'whistle_hype':
+        this.playTone(1100, 1680, 0.18, 'sine', 0.12);
+        this.playTone(1420, 2100, 0.22, 'sine', 0.12, 0.2);
+        break;
+      case 'cheer_confetti':
+      case 'win_spin':
+        this.playActionCall('hu');
+        break;
+      case 'yawn_eyeroll':
+        this.playTone(480, 250, 0.42, 'sine', 0.1);
+        break;
+      case 'sip_tea':
+        this.playTone(1250, 1100, 0.08, 'sine', 0.09);
+        this.playNoiseBurst(0.14, 1400, 2.2, 0.08, 0.09);
+        break;
+      case 'cry_crouch':
+        this.playMeow(440, 0.38, false);
+        break;
+      case 'heart_pose':
+      case 'lick_innocent':
+        this.playTone(660, 880, 0.16, 'sine', 0.1);
+        this.playTone(880, 1100, 0.2, 'sine', 0.08, 0.12);
+        break;
+      default:
+        this.playMeow(610, 0.24, false);
+        break;
+    }
+  }
+}
+
+export const teahouseAudio = new TeahouseAudioEngine();

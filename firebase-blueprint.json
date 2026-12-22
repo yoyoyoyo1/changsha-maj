@@ -1,0 +1,132 @@
+{
+  "entities": {
+    "UserProfileDoc": {
+      "title": "UserProfileDoc",
+      "description": "Cloud-persisted player profile containing display name, 3D cat customization, and Changsha Mahjong career stats. Strictly PII-free and owner-isolated.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Immutable Firebase Auth UID matching document ID."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Player teahouse nickname."
+        },
+        "catConfig": {
+          "type": "object",
+          "description": "3D cat breed, colors, pattern, blush, white-mold flag, and bounded paint strokes (max 40)."
+        },
+        "stats": {
+          "type": "object",
+          "description": "Career match statistics (gamesPlayed, wins, daHuWins, totalScore, fightsStarted, parriesWon)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set strictly at creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on every mutation."
+        }
+      },
+      "required": ["uid", "displayName", "catConfig", "stats", "createdAt", "updatedAt"]
+    },
+    "MatchHistoryRecord": {
+      "title": "MatchHistoryRecord",
+      "description": "Immutable per-round settlement record saved under a player's profile subcollection.",
+      "type": "object",
+      "properties": {
+        "matchId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Deterministic round key matching document ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Immutable owner UID matching parent userId and request.auth.uid."
+        },
+        "roomCode": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 16,
+          "pattern": "^[A-Z0-9]+$",
+          "description": "Teahouse room code."
+        },
+        "roundNumber": {
+          "type": "integer",
+          "description": "Round number within the match (1..100)."
+        },
+        "won": {
+          "type": "boolean",
+          "description": "Whether this player won the round."
+        },
+        "daHu": {
+          "type": "boolean",
+          "description": "Whether the win was a Da-Hu."
+        },
+        "scoreDelta": {
+          "type": "integer",
+          "description": "Net score change for this round (-10000..10000)."
+        },
+        "fanSummary": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Short summary of winning fan names or draw outcome."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set strictly at creation."
+        }
+      },
+      "required": ["matchId", "ownerId", "roomCode", "roundNumber", "won", "daHu", "scoreDelta", "fanSummary", "createdAt"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Trusted server-provisioned admin registry document (read-only for self, never client-writable).",
+      "type": "object",
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": ["admin"],
+          "maxLength": 16,
+          "description": "Fixed admin role marker."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation timestamp."
+        }
+      },
+      "required": ["role", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfileDoc" },
+      "description": "Owner-isolated player cloud profile storing 3D cat customization and career Mahjong stats."
+    },
+    "/users/{userId}/matchHistory/{matchId}": {
+      "schema": { "$ref": "#/entities/MatchHistoryRecord" },
+      "description": "Immutable round-by-round match history owned by userId."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Read-only admin membership registry used by Firestore security rules."
+    }
+  }
+}

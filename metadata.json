@@ -1,0 +1,8 @@
+{
+  "name": "岳麓茶馆 · 3D长沙麻将",
+  "description": "中式茶馆主题3D长沙麻将在线网页游戏，支持卡摸模式、10品种3D猫咪白模工坊自由上色、连续物理猫猫打架与嘲讽、好友实时联机与自由漫游观众模式。",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

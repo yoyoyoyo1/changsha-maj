@@ -1,0 +1,1970 @@
+import crypto from 'node:crypto';
+import type { WebSocket } from 'ws';
+import { createRandomAICat } from '../src/shared/catBreeds.ts';
+import {
+  getSpectatorSeatPose,
+  normalizeTotalRounds,
+  normalizeWatchedSeat,
+  shouldRevealSeatHand,
+} from '../src/shared/matchConfig.ts';
+import {
+  calculateTingInfo,
+  canMingGang,
+  canPeng,
+  chooseAIDiscard,
+  countTiles,
+  createShuffledDeck,
+  drawGangReplacementTiles,
+  evaluateHu,
+  evaluateQishouHu,
+  evaluateZhaNiao,
+  getChiOptions,
+  getSelfGangOptions,
+  hasJiangJiangHu,
+  is258,
+  sortTiles,
+  validateTileConservation,
+} from '../src/shared/mahjongRules.ts';
+import type {
+  CatBreedId,
+  CatConfig,
+  ClientPlayerView,
+  FightEvent,
+  FightMoveId,
+  LastActionAnim,
+  Meld,
+  PendingReaction,
+  QishouHuClaim,
+  RoomSettings,
+  RoomStateSnapshot,
+  RoundSettlement,
+  SelfActionOptions,
+  SpectatorEntity,
+  TauntEvent,
+  TauntId,
+  TileCode,
+  UserProfile,
+} from '../src/shared/types.ts';
+import { teahouseStore } from './store.ts';
+
+interface InternalSeat {
+  seatIndex: number;
+  userId: string | null;
+  username: string;
+  isAI: boolean;
+  isConnected: boolean;
+  isManaged: boolean;
+  catConfig: CatConfig;
+  score: number;
+  ready: boolean;
+  hand: TileCode[]; // concealed tiles EXCEPT drawnTile
+  drawnTile: TileCode | null; // rightmost separated tile
+  melds: Meld[];
+  discards: TileCode[];
+  qishouDeclared: string[];
+  hadFirstTurn: boolean;
+  mustDiscardDrawnTile: boolean;
+  gangRevealTiles: TileCode[];
+}
+
+interface PendingReactChoice {
+  seat: number;
+  action: 'hu' | 'gang' | 'peng' | 'chi' | 'pass';
+  chiPair?: [TileCode, TileCode];
+}
+
+interface ClientConn {
+  ws: WebSocket;
+  userId: string;
+  username: string;
+  roomCode: string;
+}
+
+interface InternalRoom {
+  roomCode: string;
+  hostUserId: string;
+  isSinglePlayer: boolean;
+  isWatchAIOnly: boolean;
+  phase: 'lobby' | 'playing' | 'round_end';
+  settings: RoomSettings;
+  roundNumber: number;
+  dealerSeat: number;
+  dice: [number, number];
+  wall: TileCode[];
+  totalWall: number;
+  currentTurnSeat: number;
+  turnPhase: 'discard' | 'react';
+  turnDeadline: number;
+  turnDurationSec: number;
+  seats: [InternalSeat, InternalSeat, InternalSeat, InternalSeat];
+  spectators: Map<string, SpectatorEntity>;
+  clients: Map<string, ClientConn>;
+  lastDiscard: { seat: number; tile: TileCode } | null;
+  lastDiscardBatch: TileCode[];
+  pendingReactions: Map<number, PendingReaction>;
+  submittedReactions: Map<number, PendingReactChoice>;
+  pendingBuGang: { seat: number; tile: TileCode } | null;
+  justGanged: boolean;
+  lastDiscardWasGangBuZhang: boolean;
+  qishouRecords: QishouHuClaim[];
+  lastAnim: LastActionAnim | null;
+  animSeq: number;
+  settlement: RoundSettlement | null;
+  turnTimer: ReturnType<typeof setTimeout> | null;
+  aiTimer: ReturnType<typeof setTimeout> | null;
+  cleanupTimer: ReturnType<typeof setTimeout> | null;
+  turnStartedAt: number;
+  activeFights: Map<string, FightEvent>;
+  fightCooldowns: Map<string, number>;
+  createdAt: number;
+}
+
+const DISCARD_TIMEOUT_SEC = 15;
+const REACT_TIMEOUT_SEC = 10;
+
+// Teahouse floor collision geometry (matches 3D scene!)
+const ROOM_HALF_SIZE = 7.2;
+const TABLE_KEEP_OUT = 2.95; // Keeps spectator cats strictly outside stools & mahogany table rim
+
+function clampSpectatorPosition(x: number, z: number): { x: number; z: number } {
+  let cx = Math.max(-ROOM_HALF_SIZE, Math.min(ROOM_HALF_SIZE, x));
+  let cz = Math.max(-ROOM_HALF_SIZE, Math.min(ROOM_HALF_SIZE, z));
+  if (Math.abs(cx) < TABLE_KEEP_OUT && Math.abs(cz) < TABLE_KEEP_OUT) {
+    const dx = TABLE_KEEP_OUT - Math.abs(cx);
+    const dz = TABLE_KEEP_OUT - Math.abs(cz);
+    if (dx < dz) {
+      cx = cx >= 0 ? TABLE_KEEP_OUT : -TABLE_KEEP_OUT;
+    } else {
+      cz = cz >= 0 ? TABLE_KEEP_OUT : -TABLE_KEEP_OUT;
+    }
+  }
+  return { x: Number(cx.toFixed(3)), z: Number(cz.toFixed(3)) };
+}
+
+function generateRoomCode(existing: Set<string>): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  for (let i = 0; i < 40; i++) {
+    let code = '';
+    for (let j = 0; j < 6; j++) code += chars[crypto.randomInt(0, chars.length)];
+    if (!existing.has(code)) return code;
+  }
+  return `YL${crypto.randomInt(1000, 9999)}`;
+}
+
+function createEmptySeat(seatIndex: number, excludeBreeds: CatBreedId[]): InternalSeat {
+  const aiCat = createRandomAICat(excludeBreeds);
+  return {
+    seatIndex,
+    userId: null,
+    username: aiCat.name,
+    isAI: true,
+    isConnected: true,
+    isManaged: false,
+    catConfig: aiCat,
+    score: 100,
+    ready: true,
+    hand: [],
+    drawnTile: null,
+    melds: [],
+    discards: [],
+    qishouDeclared: [],
+    hadFirstTurn: false,
+    mustDiscardDrawnTile: false,
+    gangRevealTiles: [],
+  };
+}
+
+export class RoomManager {
+  private rooms = new Map<string, InternalRoom>();
+  private watchdogInterval: ReturnType<typeof setInterval>;
+
+  constructor() {
+    // Periodic safety watchdog so NO active room can EVER stall in 'discard' or 'react' phase!
+    this.watchdogInterval = setInterval(() => this.sweepStalledRooms(), 2500);
+    if (typeof this.watchdogInterval.unref === 'function') {
+      this.watchdogInterval.unref();
+    }
+  }
+
+  private sweepStalledRooms(): void {
+    const now = Date.now();
+    for (const room of this.rooms.values()) {
+      if (room.phase !== 'playing') continue;
+      if (room.turnPhase === 'discard') {
+        const active = room.seats[room.currentTurnSeat];
+        const isAiTurn = active.isAI || active.isManaged;
+        const staleAi = isAiTurn && now - room.turnStartedAt > 4500;
+        const staleHuman = !isAiTurn && now > room.turnDeadline + 2000;
+        if (staleAi || staleHuman) {
+          this.forceAdvanceDiscard(room, active.seatIndex);
+        }
+      } else if (room.turnPhase === 'react') {
+        const hasHuman = Array.from(room.pendingReactions.keys()).some((idx) => {
+          const s = room.seats[idx];
+          return !s.isAI && !s.isManaged;
+        });
+        const staleAiReact = !hasHuman && now - room.turnStartedAt > 3500;
+        const staleHumanReact = hasHuman && now > room.turnDeadline + 2000;
+        if (staleAiReact || staleHumanReact) {
+          for (const seatIdx of room.pendingReactions.keys()) {
+            if (!room.submittedReactions.has(seatIdx)) {
+              room.submittedReactions.set(seatIdx, { seat: seatIdx, action: 'pass' });
+            }
+          }
+          this.resolveReactions(room);
+        }
+      }
+    }
+  }
+
+  private forceAdvanceDiscard(room: InternalRoom, seatIdx: number): void {
+    if (room.phase !== 'playing' || room.turnPhase !== 'discard' || room.currentTurnSeat !== seatIdx) {
+      return;
+    }
+    const seat = room.seats[seatIdx];
+    if (seat.gangRevealTiles.length > 0) {
+      this.executeDiscardGangReveal(room, seatIdx);
+      return;
+    }
+    const fallbackTile = seat.drawnTile ?? seat.hand[seat.hand.length - 1];
+    if (fallbackTile !== undefined) {
+      this.executeDiscard(room, seatIdx, fallbackTile);
+    } else {
+      this.finalizeDrawRound(room);
+    }
+  }
+
+  createRoom(
+    host: UserProfile,
+    options: {
+      isSinglePlayer?: boolean;
+      isWatchAIOnly?: boolean;
+      settings?: Partial<RoomSettings>;
+    },
+  ): InternalRoom {
+    const code = generateRoomCode(new Set(this.rooms.keys()));
+    const isSinglePlayer = Boolean(options.isSinglePlayer);
+    const isWatchAIOnly = Boolean(options.isWatchAIOnly);
+
+    const settings: RoomSettings = {
+      birdCount: ([0, 2, 4, 6].includes(Number(options.settings?.birdCount))
+        ? Number(options.settings?.birdCount)
+        : 4) as 0 | 2 | 4 | 6,
+      kamoMode: Boolean(options.settings?.kamoMode),
+      spectatorCanPeek:
+        options.settings?.spectatorCanPeek !== undefined
+          ? Boolean(options.settings.spectatorCanPeek)
+          : true,
+      totalRounds: normalizeTotalRounds(options.settings?.totalRounds),
+    };
+
+    const usedBreeds: CatBreedId[] = [host.catConfig.breed];
+    const seats: InternalSeat[] = [];
+    for (let i = 0; i < 4; i++) {
+      const s = createEmptySeat(i, usedBreeds);
+      usedBreeds.push(s.catConfig.breed);
+      seats.push(s);
+    }
+
+    const room: InternalRoom = {
+      roomCode: code,
+      hostUserId: host.id,
+      isSinglePlayer,
+      isWatchAIOnly,
+      phase: 'lobby',
+      settings,
+      roundNumber: 0,
+      dealerSeat: 0,
+      dice: [3, 4],
+      wall: [],
+      totalWall: 108,
+      currentTurnSeat: 0,
+      turnPhase: 'discard',
+      turnDeadline: Date.now() + DISCARD_TIMEOUT_SEC * 1000,
+      turnDurationSec: DISCARD_TIMEOUT_SEC,
+      seats: seats as [InternalSeat, InternalSeat, InternalSeat, InternalSeat],
+      spectators: new Map(),
+      clients: new Map(),
+      lastDiscard: null,
+      lastDiscardBatch: [],
+      pendingReactions: new Map(),
+      submittedReactions: new Map(),
+      pendingBuGang: null,
+      justGanged: false,
+      lastDiscardWasGangBuZhang: false,
+      qishouRecords: [],
+      lastAnim: null,
+      animSeq: 0,
+      settlement: null,
+      turnTimer: null,
+      aiTimer: null,
+      cleanupTimer: null,
+      turnStartedAt: Date.now(),
+      activeFights: new Map(),
+      fightCooldowns: new Map(),
+      createdAt: Date.now(),
+    };
+
+    if (isWatchAIOnly) {
+      // Host spawns directly as spectator cat on teahouse floor
+      room.spectators.set(host.id, this.createSpectatorEntity(host, 0));
+    } else {
+      // Seat host in Seat 0
+      room.seats[0] = {
+        ...room.seats[0],
+        userId: host.id,
+        username: host.username,
+        isAI: false,
+        isConnected: true,
+        isManaged: false,
+        catConfig: host.catConfig,
+        ready: true,
+      };
+    }
+
+    this.rooms.set(code, room);
+
+    if (isSinglePlayer || isWatchAIOnly) {
+      this.startRound(room);
+    }
+
+    return room;
+  }
+
+  getRoom(code: string): InternalRoom | undefined {
+    return this.rooms.get(code.toUpperCase());
+  }
+
+  getRoomSummary(code: string) {
+    const room = this.getRoom(code);
+    if (!room) return null;
+    const humanCount = room.seats.filter((s) => !s.isAI && s.userId).length;
+    return {
+      roomCode: room.roomCode,
+      phase: room.phase,
+      settings: room.settings,
+      humanCount,
+      spectatorCount: room.spectators.size,
+      isFullSeats: humanCount >= 4,
+    };
+  }
+
+  private createSpectatorEntity(
+    user: UserProfile,
+    index: number,
+    watchedSeat = 0,
+  ): SpectatorEntity {
+    const seat = normalizeWatchedSeat(watchedSeat);
+    const pose = getSpectatorSeatPose(seat, index);
+    return {
+      id: user.id,
+      username: user.username,
+      catConfig: user.catConfig,
+      watchedSeat: seat,
+      x: pose.x,
+      z: pose.z,
+      rotY: pose.rotY,
+      jumping: false,
+      action: null,
+    };
+  }
+
+  joinRoom(
+    ws: WebSocket,
+    user: UserProfile,
+    roomCodeRaw: string,
+    preferSpectator = false,
+  ): InternalRoom | { error: string } {
+    const room = this.getRoom(roomCodeRaw);
+    if (!room) return { error: `房间 ${roomCodeRaw} 不存在或已解散` };
+
+    // Cancel any pending empty-room cleanup timer since a client is now active
+    if (room.cleanupTimer) {
+      clearTimeout(room.cleanupTimer);
+      room.cleanupTimer = null;
+    }
+
+    // Remove previous ws for same user in this room if reconnecting
+    room.clients.set(user.id, { ws, userId: user.id, username: user.username, roomCode: room.roomCode });
+
+    // Check if user already holds a seat
+    const existingSeat = room.seats.find((s) => s.userId === user.id);
+    if (existingSeat) {
+      const wasManaged = existingSeat.isManaged;
+      existingSeat.isConnected = true;
+      existingSeat.isManaged = false;
+      existingSeat.catConfig = user.catConfig;
+      existingSeat.username = user.username;
+      room.spectators.delete(user.id);
+
+      // If human reconnected during their own discard turn, swap from AI auto-play cleanly back to human turn timer!
+      if (
+        wasManaged &&
+        room.phase === 'playing' &&
+        room.turnPhase === 'discard' &&
+        room.currentTurnSeat === existingSeat.seatIndex
+      ) {
+        if (room.aiTimer) {
+          clearTimeout(room.aiTimer);
+          room.aiTimer = null;
+        }
+        this.armDiscardSafetyTimer(room, existingSeat.seatIndex);
+      }
+    } else if (preferSpectator || room.phase !== 'lobby' || room.isWatchAIOnly) {
+      // Join as roaming spectator cat!
+      if (!room.spectators.has(user.id)) {
+        room.spectators.set(user.id, this.createSpectatorEntity(user, room.spectators.size));
+      } else {
+        const sp = room.spectators.get(user.id)!;
+        sp.catConfig = user.catConfig;
+        sp.username = user.username;
+      }
+    } else {
+      // Try sitting in first open seat, otherwise join as spectator
+      const openSeat = room.seats.find((s) => s.isAI || !s.userId);
+      if (openSeat) {
+        openSeat.userId = user.id;
+        openSeat.username = user.username;
+        openSeat.isAI = false;
+        openSeat.isConnected = true;
+        openSeat.isManaged = false;
+        openSeat.catConfig = user.catConfig;
+        openSeat.ready = true;
+        room.spectators.delete(user.id);
+      } else {
+        room.spectators.set(user.id, this.createSpectatorEntity(user, room.spectators.size));
+      }
+    }
+
+    this.broadcastState(room);
+    return room;
+  }
+
+  handleDisconnect(ws: WebSocket): void {
+    for (const room of this.rooms.values()) {
+      for (const [userId, client] of room.clients.entries()) {
+        if (client.ws === ws) {
+          room.clients.delete(userId);
+          const seat = room.seats.find((s) => s.userId === userId);
+          if (seat) {
+            seat.isConnected = false;
+            if (room.phase === 'playing') {
+              seat.isManaged = true; // Auto-manage so match never stalls!
+              if (room.currentTurnSeat === seat.seatIndex && room.turnPhase === 'discard') {
+                this.scheduleAIMove(room, 900);
+              } else if (
+                room.turnPhase === 'react' &&
+                room.pendingReactions.has(seat.seatIndex) &&
+                !room.submittedReactions.has(seat.seatIndex)
+              ) {
+                room.submittedReactions.set(seat.seatIndex, { seat: seat.seatIndex, action: 'pass' });
+                if (room.submittedReactions.size >= room.pendingReactions.size) {
+                  this.resolveReactions(room);
+                }
+              }
+            }
+          } else {
+            room.spectators.delete(userId);
+          }
+
+          if (room.clients.size === 0) {
+            this.scheduleRoomCleanup(room);
+          } else {
+            this.broadcastState(room);
+          }
+          return;
+        }
+      }
+    }
+  }
+
+  private scheduleRoomCleanup(room: InternalRoom): void {
+    if (room.cleanupTimer) clearTimeout(room.cleanupTimer);
+    // Keep even single-player rooms alive for 45s so brief WS hiccups/reloads reconnect seamlessly!
+    const graceMs = room.isSinglePlayer || room.isWatchAIOnly ? 45_000 : 180_000;
+    room.cleanupTimer = setTimeout(() => {
+      const current = this.rooms.get(room.roomCode);
+      if (current && current.clients.size === 0) {
+        if (current.turnTimer) clearTimeout(current.turnTimer);
+        if (current.aiTimer) clearTimeout(current.aiTimer);
+        this.rooms.delete(current.roomCode);
+      }
+    }, graceMs);
+    if (typeof room.cleanupTimer.unref === 'function') {
+      room.cleanupTimer.unref();
+    }
+  }
+
+  refreshUserCat(user: UserProfile): void {
+    for (const room of this.rooms.values()) {
+      let changed = false;
+      for (const seat of room.seats) {
+        if (seat.userId === user.id) {
+          seat.catConfig = user.catConfig;
+          changed = true;
+        }
+      }
+      const sp = room.spectators.get(user.id);
+      if (sp) {
+        sp.catConfig = user.catConfig;
+        changed = true;
+      }
+      if (changed) this.broadcastState(room);
+    }
+  }
+
+  // Lobby actions
+  selectSeat(roomCode: string, user: UserProfile, targetSeat: number | 'spectator'): void {
+    const room = this.getRoom(roomCode);
+    if (!room) return;
+    if (room.phase !== 'lobby' && targetSeat !== 'spectator') return;
+
+    const currentSeat = room.seats.find((s) => s.userId === user.id);
+
+    if (targetSeat === 'spectator') {
+      if (currentSeat && room.phase === 'lobby') {
+        const usedBreeds = room.seats.map((s) => s.catConfig.breed);
+        Object.assign(currentSeat, createEmptySeat(currentSeat.seatIndex, usedBreeds));
+      }
+      if (!room.spectators.has(user.id)) {
+        room.spectators.set(user.id, this.createSpectatorEntity(user, room.spectators.size));
+      }
+      this.broadcastState(room);
+      return;
+    }
+
+    if (targetSeat < 0 || targetSeat > 3) return;
+    const dest = room.seats[targetSeat];
+    if (!dest.isAI && dest.userId && dest.userId !== user.id) return;
+
+    if (currentSeat) {
+      const usedBreeds = room.seats.map((s) => s.catConfig.breed);
+      Object.assign(currentSeat, createEmptySeat(currentSeat.seatIndex, usedBreeds));
+    }
+    room.spectators.delete(user.id);
+    dest.userId = user.id;
+    dest.username = user.username;
+    dest.isAI = false;
+    dest.isConnected = true;
+    dest.isManaged = false;
+    dest.catConfig = user.catConfig;
+    dest.ready = true;
+    this.broadcastState(room);
+  }
+
+  updateSettings(roomCode: string, userId: string, patch: Partial<RoomSettings>): void {
+    const room = this.getRoom(roomCode);
+    if (!room || room.hostUserId !== userId) return;
+    if (patch.birdCount !== undefined && [0, 2, 4, 6].includes(Number(patch.birdCount))) {
+      room.settings.birdCount = Number(patch.birdCount) as 0 | 2 | 4 | 6;
+    }
+    if (typeof patch.kamoMode === 'boolean') {
+      room.settings.kamoMode = patch.kamoMode;
+    }
+    if (typeof patch.spectatorCanPeek === 'boolean') {
+      room.settings.spectatorCanPeek = patch.spectatorCanPeek;
+    }
+    if (patch.totalRounds !== undefined) {
+      room.settings.totalRounds = normalizeTotalRounds(patch.totalRounds);
+    }
+    this.broadcastState(room);
+  }
+
+  setSpectatorSeat(roomCode: string, userId: string, seatIndex: number): void {
+    const room = this.getRoom(roomCode);
+    if (!room) return;
+    const sp = room.spectators.get(userId);
+    if (!sp) return;
+    const targetSeat = normalizeWatchedSeat(seatIndex);
+    sp.watchedSeat = targetSeat;
+
+    // Count other spectators already seated behind this same seat to avoid overlap
+    let slotIndex = 0;
+    for (const other of room.spectators.values()) {
+      if (other.id !== userId && other.watchedSeat === targetSeat) {
+        slotIndex += 1;
+      }
+    }
+    const pose = getSpectatorSeatPose(targetSeat, slotIndex);
+    sp.x = pose.x;
+    sp.z = pose.z;
+    sp.rotY = pose.rotY;
+    sp.jumping = false;
+    this.broadcastState(room);
+  }
+
+  requestStartMatch(roomCode: string, userId: string): void {
+    const room = this.getRoom(roomCode);
+    if (!room) return;
+    if (room.phase === 'playing') return;
+    if (!room.isSinglePlayer && !room.isWatchAIOnly && room.hostUserId !== userId) return;
+    // If the configured match rounds are all complete, reset cleanly for a fresh match!
+    if (room.phase === 'round_end' && room.roundNumber >= room.settings.totalRounds) {
+      room.roundNumber = 0;
+      room.dealerSeat = 0;
+      for (const s of room.seats) {
+        s.score = 100;
+      }
+    }
+    this.startRound(room);
+  }
+
+  // ==================== MAHJONG ROUND ENGINE ====================
+
+  private startRound(room: InternalRoom): void {
+    if (room.turnTimer) clearTimeout(room.turnTimer);
+    if (room.aiTimer) clearTimeout(room.aiTimer);
+
+    room.roundNumber += 1;
+    room.phase = 'playing';
+    room.settlement = null;
+    room.lastDiscard = null;
+    room.lastDiscardBatch = [];
+    room.pendingReactions.clear();
+    room.submittedReactions.clear();
+    room.pendingBuGang = null;
+    room.justGanged = false;
+    room.lastDiscardWasGangBuZhang = false;
+    room.qishouRecords = [];
+
+    const d1 = crypto.randomInt(1, 7);
+    const d2 = crypto.randomInt(1, 7);
+    room.dice = [d1, d2];
+
+    const deck = createShuffledDeck();
+    room.totalWall = deck.length;
+
+    for (let i = 0; i < 4; i++) {
+      const seat = room.seats[i];
+      seat.hand = sortTiles(deck.splice(0, 13));
+      seat.drawnTile = null;
+      seat.melds = [];
+      seat.discards = [];
+      seat.qishouDeclared = [];
+      seat.hadFirstTurn = false;
+      seat.mustDiscardDrawnTile = false;
+      seat.gangRevealTiles = [];
+    }
+
+    // Dealer draws 14th tile into separated drawnTile slot
+    const dealer = room.seats[room.dealerSeat];
+    dealer.drawnTile = deck.shift()!;
+    room.wall = deck;
+    room.currentTurnSeat = room.dealerSeat;
+    room.turnPhase = 'discard';
+
+    // Check Qishou Hu (起手胡) for all 4 seats automatically and award immediate small-hu bonus
+    for (let i = 0; i < 4; i++) {
+      const s = room.seats[i];
+      const full = s.drawnTile !== null ? [...s.hand, s.drawnTile] : [...s.hand];
+      const qishou = evaluateQishouHu(full);
+      if (qishou.length > 0) {
+        s.qishouDeclared = qishou;
+        room.qishouRecords.push({ seat: i, types: qishou, tiles: full });
+        const bonus = qishou.length * 2;
+        for (let other = 0; other < 4; other++) {
+          if (other === i) room.seats[other].score += bonus * 3;
+          else room.seats[other].score -= bonus;
+        }
+      }
+    }
+
+    if (room.qishouRecords.length > 0) {
+      const first = room.qishouRecords[0];
+      this.setAnim(room, 'qishou', first.seat, undefined, undefined, `起手胡 · ${first.types.join(' / ')}`);
+    } else {
+      this.setAnim(room, 'draw', room.dealerSeat, undefined, dealer.drawnTile ?? undefined);
+    }
+
+    this.beginDiscardPhase(room);
+  }
+
+  private setAnim(
+    room: InternalRoom,
+    type: LastActionAnim['type'],
+    seat: number,
+    fromSeat?: number,
+    tile?: TileCode,
+    label?: string,
+    extra?: { gangTiles?: TileCode[]; dice?: [number, number] },
+  ): void {
+    room.animSeq += 1;
+    room.lastAnim = {
+      id: room.animSeq,
+      type,
+      seat,
+      fromSeat,
+      tile,
+      gangTiles: extra?.gangTiles,
+      dice: extra?.dice,
+      label,
+      timestamp: Date.now(),
+    };
+  }
+
+  /**
+   * Audit strict 108-tile conservation across the entire room (every tile 0..26 must appear exactly 4 times).
+   */
+  auditRoomTileConservation(room: InternalRoom): ReturnType<typeof validateTileConservation> {
+    const groups: TileCode[][] = [room.wall];
+    for (const s of room.seats) {
+      groups.push(s.hand);
+      if (s.drawnTile !== null) groups.push([s.drawnTile]);
+      if (s.gangRevealTiles.length > 0) groups.push(s.gangRevealTiles);
+      for (const m of s.melds) groups.push(m.tiles);
+      groups.push(s.discards);
+    }
+    return validateTileConservation(groups);
+  }
+
+  private getFullHand(seat: InternalSeat): TileCode[] {
+    return seat.drawnTile !== null ? [...seat.hand, seat.drawnTile] : [...seat.hand];
+  }
+
+  private getVisibleTiles(room: InternalRoom): TileCode[] {
+    const out: TileCode[] = [];
+    for (const s of room.seats) {
+      out.push(...s.discards);
+      for (const m of s.melds) {
+        if (m.type !== 'an_gang') out.push(...m.tiles);
+      }
+    }
+    return out;
+  }
+
+  private findBestGangRevealHu(
+    room: InternalRoom,
+    seat: InternalSeat,
+  ): { tile: TileCode; fanNames: string[]; multiplier: number } | null {
+    let best: { tile: TileCode; fanNames: string[]; multiplier: number } | null = null;
+    for (const t of seat.gangRevealTiles) {
+      const testHand = [...seat.hand, t];
+      const huRes = evaluateHu(testHand, seat.melds, {
+        isSelfDraw: true,
+        kamoMode: room.settings.kamoMode,
+        isGangShangKaiHua: room.justGanged,
+        isHaiDi: false,
+        isTianHu: false,
+      });
+      if (huRes.canHu && (!best || huRes.multiplier > best.multiplier)) {
+        best = { tile: t, fanNames: huRes.fanNames, multiplier: huRes.multiplier };
+      }
+    }
+    return best;
+  }
+
+  private computeSelfActions(room: InternalRoom, seatIdx: number): SelfActionOptions | null {
+    if (room.phase !== 'playing' || room.turnPhase !== 'discard' || room.currentTurnSeat !== seatIdx) {
+      return null;
+    }
+    const seat = room.seats[seatIdx];
+
+    // 已听牌开杠掷骰摸出 1~4 张补张牌：检查其中任意一张是否胡牌（杠上开花），禁止换牌或二次开杠！
+    if (seat.gangRevealTiles.length > 0) {
+      const best = this.findBestGangRevealHu(room, seat);
+      return {
+        canHu: Boolean(best),
+        huFans: best?.fanNames,
+        gangHuTile: best?.tile,
+        anGangTiles: [],
+        buGangTiles: [],
+        canMidwaySiXi: false,
+        mustDiscardGangReveal: true,
+      };
+    }
+
+    const full = this.getFullHand(seat);
+    if (full.length % 3 !== 2) return null;
+
+    // Self-draw Hu is allowed after drawing a tile, OR anytime the 14-tile hand+melds is all 2/5/8 (将将胡)
+    const canSelfDrawNow = seat.drawnTile !== null;
+    const isAll258Now = hasJiangJiangHu(full, seat.melds);
+    const isTianHu = canSelfDrawNow && !seat.hadFirstTurn && seatIdx === room.dealerSeat && seat.melds.length === 0;
+    const isHaiDi = canSelfDrawNow && room.wall.length === 0;
+
+    const huRes =
+      canSelfDrawNow || isAll258Now
+        ? evaluateHu(full, seat.melds, {
+            isSelfDraw: true,
+            kamoMode: room.settings.kamoMode,
+            isGangShangKaiHua: canSelfDrawNow && room.justGanged,
+            isHaiDi,
+            isTianHu,
+          })
+        : { canHu: false, isDaHu: false, fanNames: [], multiplier: 0, blockedByKaMo: false };
+
+    // 长沙麻将支持「后杠」：任意己方出牌回合（非强制打补张状态）且保留海底牌（wall.length > 1）时均可补杠或暗杠
+    const { anGang, buGang } =
+      !seat.mustDiscardDrawnTile && room.wall.length > 1
+        ? getSelfGangOptions(full, seat.melds)
+        : { anGang: [], buGang: [] };
+
+    // 中途四喜: 4 of a kind in concealed hand not yet claimed
+    const counts = countTiles(full);
+    const hasFour = counts.some((c) => c === 4);
+    const canMidwaySiXi = hasFour && !seat.qishouDeclared.includes('中途四喜') && !seat.qishouDeclared.includes('大四喜');
+
+    return {
+      canHu: huRes.canHu,
+      huFans: huRes.canHu ? huRes.fanNames : undefined,
+      anGangTiles: anGang,
+      buGangTiles: buGang,
+      canMidwaySiXi,
+    };
+  }
+
+  private armDiscardSafetyTimer(room: InternalRoom, seatIdx: number): void {
+    if (room.turnTimer) clearTimeout(room.turnTimer);
+    const active = room.seats[seatIdx];
+    const isAi = active.isAI || active.isManaged;
+    const timeoutMs = isAi ? 4000 : Math.max(800, room.turnDeadline - Date.now() + 250);
+    room.turnTimer = setTimeout(() => {
+      if (room.phase !== 'playing' || room.turnPhase !== 'discard' || room.currentTurnSeat !== seatIdx) {
+        return;
+      }
+      this.forceAdvanceDiscard(room, seatIdx);
+    }, timeoutMs);
+  }
+
+  private beginDiscardPhase(room: InternalRoom): void {
+    if (room.turnTimer) clearTimeout(room.turnTimer);
+    if (room.aiTimer) clearTimeout(room.aiTimer);
+    room.turnTimer = null;
+    room.aiTimer = null;
+
+    room.turnPhase = 'discard';
+    room.pendingReactions.clear();
+    room.submittedReactions.clear();
+    room.turnStartedAt = Date.now();
+    room.turnDurationSec = DISCARD_TIMEOUT_SEC;
+    room.turnDeadline = room.turnStartedAt + DISCARD_TIMEOUT_SEC * 1000;
+
+    this.broadcastState(room);
+
+    const active = room.seats[room.currentTurnSeat];
+    // Always arm an unconditional safety timer (even for AI seats!) so turns can NEVER deadlock
+    this.armDiscardSafetyTimer(room, active.seatIndex);
+
+    if (active.isAI || active.isManaged) {
+      this.scheduleAIMove(room, room.isWatchAIOnly ? 820 : 680);
+    }
+  }
+
+  private scheduleAIMove(room: InternalRoom, delayMs: number): void {
+    if (room.aiTimer) clearTimeout(room.aiTimer);
+    room.aiTimer = setTimeout(() => {
+      room.aiTimer = null;
+      if (room.phase !== 'playing' || room.turnPhase !== 'discard') return;
+      const seatIdx = room.currentTurnSeat;
+      const seat = room.seats[seatIdx];
+      if (!seat.isAI && !seat.isManaged) return;
+
+      try {
+        const selfOpts = this.computeSelfActions(room, seatIdx);
+        if (selfOpts?.canHu && this.executeSelfHu(room, seatIdx)) {
+          return;
+        }
+        // 开杠掷骰摸 4 张若未能胡牌，必须直接打出全部补张牌，不准换手牌！
+        if (seat.gangRevealTiles.length > 0) {
+          this.executeDiscardGangReveal(room, seatIdx);
+          return;
+        }
+        // 未听牌开杠补 1 张若未能胡牌，必须直接打出这张补张牌（不得换牌或再次开杠）
+        if (seat.mustDiscardDrawnTile && seat.drawnTile !== null) {
+          if (!this.executeDiscard(room, seatIdx, seat.drawnTile)) {
+            this.forceAdvanceDiscard(room, seatIdx);
+          }
+          return;
+        }
+        if (
+          selfOpts &&
+          selfOpts.anGangTiles.length > 0 &&
+          Math.random() < 0.75 &&
+          this.executeSelfGang(room, seatIdx, selfOpts.anGangTiles[0], 'an_gang')
+        ) {
+          return;
+        }
+        if (
+          selfOpts &&
+          selfOpts.buGangTiles.length > 0 &&
+          Math.random() < 0.75 &&
+          this.executeSelfGang(room, seatIdx, selfOpts.buGangTiles[0], 'bu_gang')
+        ) {
+          return;
+        }
+        const full = this.getFullHand(seat);
+        const visible = this.getVisibleTiles(room);
+        const tile = chooseAIDiscard(full, seat.melds, visible, room.settings.kamoMode);
+        if (!this.executeDiscard(room, seatIdx, tile)) {
+          this.forceAdvanceDiscard(room, seatIdx);
+        }
+      } catch (err) {
+        console.error('[RoomManager] AI turn recovery:', err);
+        this.forceAdvanceDiscard(room, seatIdx);
+      }
+    }, delayMs);
+  }
+
+  handlePlayerDiscard(roomCode: string, userId: string, tile: TileCode): void {
+    const room = this.getRoom(roomCode);
+    if (!room || room.phase !== 'playing' || room.turnPhase !== 'discard') return;
+    const seat = room.seats[room.currentTurnSeat];
+    if (seat.userId !== userId) return;
+    this.executeDiscard(room, seat.seatIndex, tile);
+  }
+
+  handlePlayerSelfAction(
+    roomCode: string,
+    userId: string,
+    action: 'hu' | 'an_gang' | 'bu_gang' | 'midway_sixi' | 'discard_gang_reveal',
+    tile?: TileCode,
+  ): void {
+    const room = this.getRoom(roomCode);
+    if (!room || room.phase !== 'playing' || room.turnPhase !== 'discard') return;
+    const seat = room.seats[room.currentTurnSeat];
+    if (seat.userId !== userId) return;
+
+    if (action === 'hu') {
+      this.executeSelfHu(room, seat.seatIndex);
+    } else if (action === 'discard_gang_reveal') {
+      this.executeDiscardGangReveal(room, seat.seatIndex);
+    } else if (action === 'an_gang' && tile !== undefined) {
+      this.executeSelfGang(room, seat.seatIndex, tile, 'an_gang');
+    } else if (action === 'bu_gang' && tile !== undefined) {
+      this.executeSelfGang(room, seat.seatIndex, tile, 'bu_gang');
+    } else if (action === 'midway_sixi') {
+      const selfOpts = this.computeSelfActions(room, seat.seatIndex);
+      if (selfOpts?.canMidwaySiXi) {
+        seat.qishouDeclared.push('中途四喜');
+        const bonus = 2;
+        for (let i = 0; i < 4; i++) {
+          if (i === seat.seatIndex) room.seats[i].score += bonus * 3;
+          else room.seats[i].score -= bonus;
+        }
+        this.setAnim(room, 'qishou', seat.seatIndex, undefined, undefined, '中途四喜 +6');
+        this.broadcastState(room);
+      }
+    }
+  }
+
+  private executeDiscard(room: InternalRoom, seatIdx: number, tile: TileCode): boolean {
+    if (room.phase !== 'playing' || room.turnPhase !== 'discard' || room.currentTurnSeat !== seatIdx) {
+      return false;
+    }
+
+    const seat = room.seats[seatIdx];
+    // 开杠掷骰摸 4 张期间严禁换手牌：点任意补张牌直接打出全部补张牌，点手牌一律拒绝！
+    if (seat.gangRevealTiles.length > 0) {
+      if (seat.gangRevealTiles.includes(tile)) {
+        return this.executeDiscardGangReveal(room, seatIdx);
+      }
+      return false;
+    }
+    // 未听牌开杠补张后若未能胡牌，规则强制必须打出这张补张牌，禁止留在手里换牌！
+    if (seat.mustDiscardDrawnTile && seat.drawnTile !== null && tile !== seat.drawnTile) {
+      return false;
+    }
+
+    // Validate tile exists BEFORE clearing timers so stale/duplicate clicks NEVER kill turnTimer!
+    const matchesDrawn = seat.drawnTile === tile;
+    const handIdx = matchesDrawn ? -1 : seat.hand.indexOf(tile);
+    if (!matchesDrawn && handIdx === -1) {
+      return false;
+    }
+
+    if (room.turnTimer) clearTimeout(room.turnTimer);
+    if (room.aiTimer) clearTimeout(room.aiTimer);
+    room.turnTimer = null;
+    room.aiTimer = null;
+
+    const wasGangBuZhang = seat.mustDiscardDrawnTile;
+    seat.mustDiscardDrawnTile = false;
+
+    if (matchesDrawn) {
+      seat.drawnTile = null;
+    } else {
+      seat.hand.splice(handIdx, 1);
+      if (seat.drawnTile !== null) {
+        seat.hand.push(seat.drawnTile);
+        seat.drawnTile = null;
+      }
+    }
+    seat.hand = sortTiles(seat.hand);
+    seat.discards.push(tile);
+    seat.hadFirstTurn = true;
+    room.justGanged = false;
+    room.lastDiscardWasGangBuZhang = wasGangBuZhang;
+    room.lastDiscardBatch = [tile];
+    room.pendingBuGang = null;
+    room.lastDiscard = { seat: seatIdx, tile };
+    this.setAnim(room, 'discard', seatIdx, undefined, tile);
+
+    // Evaluate reactions from the other 3 seats
+    room.pendingReactions.clear();
+    room.submittedReactions.clear();
+
+    const nextSeat = (seatIdx + 1) % 4;
+    for (let offset = 1; offset <= 3; offset++) {
+      const otherIdx = (seatIdx + offset) % 4;
+      const other = room.seats[otherIdx];
+      const testHand = [...other.hand, tile];
+      const isDiHu = !other.hadFirstTurn && other.melds.length === 0 && room.wall.length >= 52;
+      const huRes = evaluateHu(testHand, other.melds, {
+        isSelfDraw: false,
+        kamoMode: room.settings.kamoMode,
+        isGangShangPao: wasGangBuZhang,
+        isDiHu,
+      });
+      const peng = canPeng(other.hand, tile);
+      // 保留最后 1 张海底牌：仅在 wall.length > 1 时允许明杠补张
+      const gang = room.wall.length > 1 && canMingGang(other.hand, tile);
+      const chiOptions = otherIdx === nextSeat ? getChiOptions(other.hand, tile) : [];
+
+      if (huRes.canHu || peng || gang || chiOptions.length > 0) {
+        room.pendingReactions.set(otherIdx, {
+          canHu: huRes.canHu,
+          huFans: huRes.canHu ? huRes.fanNames : undefined,
+          canPeng: peng,
+          canGang: gang,
+          chiOptions,
+          discardedTile: tile,
+          fromSeat: seatIdx,
+        });
+      }
+    }
+
+    if (room.pendingReactions.size === 0) {
+      this.advanceToNextDraw(room, nextSeat);
+      return true;
+    }
+
+    this.beginReactPhase(room);
+    return true;
+  }
+
+  /**
+   * 打出开杠掷骰摸出的全部补张牌（最多 4 张）：
+   * - 不准换任何手牌；全部补张牌进入牌河。
+   * - 其余三家只要任意 1 张补张牌可胡，即构成「杠上炮（大胡）」。
+   */
+  private executeDiscardGangReveal(room: InternalRoom, seatIdx: number): boolean {
+    if (room.phase !== 'playing' || room.turnPhase !== 'discard' || room.currentTurnSeat !== seatIdx) {
+      return false;
+    }
+    const seat = room.seats[seatIdx];
+    if (seat.gangRevealTiles.length === 0) return false;
+
+    if (room.turnTimer) clearTimeout(room.turnTimer);
+    if (room.aiTimer) clearTimeout(room.aiTimer);
+    room.turnTimer = null;
+    room.aiTimer = null;
+
+    const batch = [...seat.gangRevealTiles];
+    seat.gangRevealTiles = [];
+    seat.mustDiscardDrawnTile = false;
+    seat.hadFirstTurn = true;
+    for (const t of batch) {
+      seat.discards.push(t);
+    }
+
+    const lastTile = batch[batch.length - 1];
+    room.justGanged = false;
+    room.lastDiscardWasGangBuZhang = true;
+    room.lastDiscardBatch = batch;
+    room.pendingBuGang = null;
+    room.lastDiscard = { seat: seatIdx, tile: lastTile };
+    this.setAnim(room, 'discard', seatIdx, undefined, lastTile, `打出${batch.length}张开杠补张`, {
+      gangTiles: batch,
+    });
+
+    room.pendingReactions.clear();
+    room.submittedReactions.clear();
+
+    const nextSeat = (seatIdx + 1) % 4;
+    for (let offset = 1; offset <= 3; offset++) {
+      const otherIdx = (seatIdx + offset) % 4;
+      const other = room.seats[otherIdx];
+
+      // Check EVERY tile in the 4-tile gang reveal batch for 杠上炮 (Da-Hu)!
+      let bestHu: { tile: TileCode; fanNames: string[]; multiplier: number } | null = null;
+      for (const candidateTile of batch) {
+        const huRes = evaluateHu([...other.hand, candidateTile], other.melds, {
+          isSelfDraw: false,
+          kamoMode: room.settings.kamoMode,
+          isGangShangPao: true,
+        });
+        if (huRes.canHu && (!bestHu || huRes.multiplier > bestHu.multiplier)) {
+          bestHu = { tile: candidateTile, fanNames: huRes.fanNames, multiplier: huRes.multiplier };
+        }
+      }
+
+      const peng = !bestHu && canPeng(other.hand, lastTile);
+      const gang = !bestHu && room.wall.length > 1 && canMingGang(other.hand, lastTile);
+      const chiOptions = !bestHu && otherIdx === nextSeat ? getChiOptions(other.hand, lastTile) : [];
+
+      if (bestHu || peng || gang || chiOptions.length > 0) {
+        room.pendingReactions.set(otherIdx, {
+          canHu: Boolean(bestHu),
+          huFans: bestHu?.fanNames,
+          canPeng: peng,
+          canGang: gang,
+          chiOptions,
+          discardedTile: bestHu ? bestHu.tile : lastTile,
+          fromSeat: seatIdx,
+        });
+      }
+    }
+
+    if (room.pendingReactions.size === 0) {
+      this.advanceToNextDraw(room, nextSeat);
+      return true;
+    }
+
+    this.beginReactPhase(room);
+    return true;
+  }
+
+  private beginReactPhase(room: InternalRoom): void {
+    if (room.turnTimer) clearTimeout(room.turnTimer);
+    if (room.aiTimer) clearTimeout(room.aiTimer);
+    room.turnTimer = null;
+    room.aiTimer = null;
+
+    room.turnPhase = 'react';
+    room.turnStartedAt = Date.now();
+    room.turnDurationSec = REACT_TIMEOUT_SEC;
+    room.turnDeadline = room.turnStartedAt + REACT_TIMEOUT_SEC * 1000;
+
+    // Submit AI/managed reactions immediately with slight natural delay
+    const hasHumanReactor = Array.from(room.pendingReactions.keys()).some((idx) => {
+      const s = room.seats[idx];
+      return !s.isAI && !s.isManaged;
+    });
+
+    this.broadcastState(room);
+
+    for (const [seatIdx, react] of room.pendingReactions.entries()) {
+      const seat = room.seats[seatIdx];
+      if (seat.isAI || seat.isManaged) {
+        const meldsAll258 = seat.melds.every((m) => m.tiles.every(is258));
+        const count258 =
+          seat.melds.length * 3 + seat.hand.reduce((acc, t) => acc + (is258(t) ? 1 : 0), 0);
+        const chasingJiangJiang = meldsAll258 && count258 >= 9;
+
+        let choice: PendingReactChoice = { seat: seatIdx, action: 'pass' };
+        if (react.canHu) {
+          choice = { seat: seatIdx, action: 'hu' };
+        } else if (react.canGang && (!chasingJiangJiang || is258(react.discardedTile))) {
+          choice = { seat: seatIdx, action: 'gang' };
+        } else if (
+          react.canPeng &&
+          (!chasingJiangJiang
+            ? Math.random() < 0.72
+            : is258(react.discardedTile) && Math.random() < 0.9)
+        ) {
+          choice = { seat: seatIdx, action: 'peng' };
+        } else if (!chasingJiangJiang && react.chiOptions.length > 0 && Math.random() < 0.42) {
+          choice = { seat: seatIdx, action: 'chi', chiPair: react.chiOptions[0] };
+        }
+        room.submittedReactions.set(seatIdx, choice);
+      }
+    }
+
+    // Always arm safety turnTimer for reaction phase
+    room.turnTimer = setTimeout(() => {
+      if (room.phase !== 'playing' || room.turnPhase !== 'react') return;
+      for (const seatIdx of room.pendingReactions.keys()) {
+        if (!room.submittedReactions.has(seatIdx)) {
+          room.submittedReactions.set(seatIdx, { seat: seatIdx, action: 'pass' });
+        }
+      }
+      this.resolveReactions(room);
+    }, (hasHumanReactor ? REACT_TIMEOUT_SEC * 1000 : 3000) + 250);
+
+    if (!hasHumanReactor) {
+      room.aiTimer = setTimeout(() => {
+        room.aiTimer = null;
+        if (room.phase !== 'playing' || room.turnPhase !== 'react') return;
+        this.resolveReactions(room);
+      }, 450);
+    }
+  }
+
+  handlePlayerReaction(
+    roomCode: string,
+    userId: string,
+    action: 'hu' | 'gang' | 'peng' | 'chi' | 'pass',
+    chiPair?: [TileCode, TileCode],
+  ): void {
+    const room = this.getRoom(roomCode);
+    if (!room || room.phase !== 'playing' || room.turnPhase !== 'react') return;
+    const seat = room.seats.find((s) => s.userId === userId);
+    if (!seat) return;
+    const allowed = room.pendingReactions.get(seat.seatIndex);
+    if (!allowed) return;
+
+    if (action === 'hu' && !allowed.canHu) return;
+    if (action === 'gang' && !allowed.canGang) return;
+    if (action === 'peng' && !allowed.canPeng) return;
+    if (action === 'chi') {
+      if (!chiPair) return;
+      const valid = allowed.chiOptions.some(
+        ([a, b]) => (a === chiPair[0] && b === chiPair[1]) || (a === chiPair[1] && b === chiPair[0]),
+      );
+      if (!valid) return;
+    }
+
+    room.submittedReactions.set(seat.seatIndex, { seat: seat.seatIndex, action, chiPair });
+
+    if (room.submittedReactions.size >= room.pendingReactions.size) {
+      this.resolveReactions(room);
+    }
+  }
+
+  private resolveReactions(room: InternalRoom): void {
+    // Strict re-entrancy guard so timers/disconnects can NEVER double-apply melds or duplicate tiles!
+    if (room.phase !== 'playing' || room.turnPhase !== 'react') return;
+    if (room.turnTimer) clearTimeout(room.turnTimer);
+    if (room.aiTimer) clearTimeout(room.aiTimer);
+    room.turnTimer = null;
+    room.aiTimer = null;
+
+    const choices = Array.from(room.submittedReactions.values());
+    const pendingSnapshot = new Map(room.pendingReactions);
+    room.pendingReactions.clear();
+    room.submittedReactions.clear();
+
+    const fromSeat = room.pendingBuGang?.seat ?? room.lastDiscard?.seat ?? 0;
+
+    // Priority 1: Hu (closest seat clockwise from discarder wins tie)
+    const huChoices = choices.filter((c) => c.action === 'hu');
+    if (huChoices.length > 0) {
+      huChoices.sort((a, b) => ((a.seat - fromSeat + 4) % 4) - ((b.seat - fromSeat + 4) % 4));
+      const winner = huChoices[0];
+      const winnerPending = pendingSnapshot.get(winner.seat);
+      const tile = room.pendingBuGang?.tile ?? winnerPending?.discardedTile ?? room.lastDiscard!.tile;
+      const isQiangGang = Boolean(room.pendingBuGang);
+      room.pendingBuGang = null;
+      this.finalizeWin(room, winner.seat, fromSeat, tile, false, isQiangGang);
+      return;
+    }
+
+    // If we were waiting for 抢杠胡 on a Bu-Gang and everyone passed -> complete the Bu-Gang!
+    if (room.pendingBuGang) {
+      const { seat, tile } = room.pendingBuGang;
+      room.pendingBuGang = null;
+      this.completeBuGang(room, seat, tile);
+      return;
+    }
+
+    const tile = room.lastDiscard!.tile;
+    const fromDiscards = room.seats[fromSeat].discards;
+    const hasDiscardTop = fromDiscards.length > 0 && fromDiscards[fromDiscards.length - 1] === tile;
+
+    // Priority 2: Gang
+    const gangChoice = choices.find((c) => c.action === 'gang');
+    if (gangChoice && room.wall.length > 1 && hasDiscardTop) {
+      const actor = room.seats[gangChoice.seat];
+      if (canMingGang(actor.hand, tile)) {
+        this.removeTiles(actor.hand, [tile, tile, tile]);
+        fromDiscards.pop();
+        actor.melds.push({ type: 'ming_gang', tiles: [tile, tile, tile, tile], fromSeat });
+        actor.hadFirstTurn = true;
+        room.lastDiscardWasGangBuZhang = false;
+        room.lastDiscardBatch = [];
+        this.executeGangReplacementDraw(room, actor.seatIndex, '明杠', tile, fromSeat);
+        return;
+      }
+    }
+
+    // Priority 3: Peng
+    const pengChoice = choices.find((c) => c.action === 'peng');
+    if (pengChoice && hasDiscardTop) {
+      const actor = room.seats[pengChoice.seat];
+      if (canPeng(actor.hand, tile)) {
+        this.removeTiles(actor.hand, [tile, tile]);
+        fromDiscards.pop();
+        actor.melds.push({ type: 'peng', tiles: [tile, tile, tile], fromSeat });
+        actor.hadFirstTurn = true;
+        room.lastDiscardWasGangBuZhang = false;
+        room.lastDiscardBatch = [];
+        room.currentTurnSeat = actor.seatIndex;
+        this.setAnim(room, 'peng', actor.seatIndex, fromSeat, tile, '碰');
+        this.beginDiscardPhase(room);
+        return;
+      }
+    }
+
+    // Priority 4: Chi
+    const chiChoice = choices.find((c) => c.action === 'chi' && c.chiPair);
+    if (chiChoice && chiChoice.chiPair && hasDiscardTop) {
+      const actor = room.seats[chiChoice.seat];
+      const [c0, c1] = chiChoice.chiPair;
+      if (actor.hand.includes(c0) && actor.hand.includes(c1)) {
+        this.removeTiles(actor.hand, chiChoice.chiPair);
+        fromDiscards.pop();
+        const meldTiles = sortTiles([c0, c1, tile]);
+        actor.melds.push({ type: 'chi', tiles: meldTiles, fromSeat });
+        actor.hadFirstTurn = true;
+        room.lastDiscardWasGangBuZhang = false;
+        room.lastDiscardBatch = [];
+        room.currentTurnSeat = actor.seatIndex;
+        this.setAnim(room, 'chi', actor.seatIndex, fromSeat, tile, '吃');
+        this.beginDiscardPhase(room);
+        return;
+      }
+    }
+
+    // Everyone passed -> next seat draws
+    this.advanceToNextDraw(room, (fromSeat + 1) % 4);
+  }
+
+  private executeSelfGang(
+    room: InternalRoom,
+    seatIdx: number,
+    tile: TileCode,
+    type: 'an_gang' | 'bu_gang',
+  ): boolean {
+    const seat = room.seats[seatIdx];
+    if (seat.mustDiscardDrawnTile) return false;
+    const full = this.getFullHand(seat);
+
+    if (type === 'an_gang') {
+      const c = full.filter((t) => t === tile).length;
+      if (c < 4 || room.wall.length <= 1) return false;
+      if (seat.drawnTile !== null) {
+        seat.hand.push(seat.drawnTile);
+        seat.drawnTile = null;
+      }
+      this.removeTiles(seat.hand, [tile, tile, tile, tile]);
+      seat.hand = sortTiles(seat.hand);
+      seat.melds.push({ type: 'an_gang', tiles: [tile, tile, tile, tile] });
+      seat.hadFirstTurn = true;
+      room.lastDiscardWasGangBuZhang = false;
+      this.executeGangReplacementDraw(room, seatIdx, '暗杠', tile);
+      return true;
+    }
+
+    // Bu-Gang: check if any other player can 抢杠胡! (暗杠不可抢杠，仅补杠可抢杠)
+    const pengMeld = seat.melds.find((m) => m.type === 'peng' && m.tiles[0] === tile);
+    if (!pengMeld || room.wall.length <= 1 || !full.includes(tile)) return false;
+
+    room.pendingReactions.clear();
+    room.submittedReactions.clear();
+    for (let offset = 1; offset <= 3; offset++) {
+      const otherIdx = (seatIdx + offset) % 4;
+      const other = room.seats[otherIdx];
+      const huRes = evaluateHu([...other.hand, tile], other.melds, {
+        isSelfDraw: false,
+        kamoMode: room.settings.kamoMode,
+        isQiangGangHu: true,
+      });
+      if (huRes.canHu) {
+        room.pendingReactions.set(otherIdx, {
+          canHu: true,
+          huFans: huRes.fanNames,
+          canPeng: false,
+          canGang: false,
+          chiOptions: [],
+          discardedTile: tile,
+          fromSeat: seatIdx,
+        });
+      }
+    }
+
+    if (room.pendingReactions.size > 0) {
+      room.pendingBuGang = { seat: seatIdx, tile };
+      this.beginReactPhase(room);
+    } else {
+      this.completeBuGang(room, seatIdx, tile);
+    }
+    return true;
+  }
+
+  private completeBuGang(room: InternalRoom, seatIdx: number, tile: TileCode): void {
+    const seat = room.seats[seatIdx];
+    if (seat.drawnTile === tile) {
+      seat.drawnTile = null;
+    } else {
+      const idx = seat.hand.indexOf(tile);
+      if (idx !== -1) seat.hand.splice(idx, 1);
+      if (seat.drawnTile !== null) {
+        seat.hand.push(seat.drawnTile);
+        seat.drawnTile = null;
+      }
+    }
+    seat.hand = sortTiles(seat.hand);
+    const meld = seat.melds.find((m) => m.type === 'peng' && m.tiles[0] === tile);
+    if (meld) {
+      meld.type = 'bu_gang';
+      meld.tiles = [tile, tile, tile, tile];
+    }
+    room.lastDiscardWasGangBuZhang = false;
+    this.executeGangReplacementDraw(room, seatIdx, '补杠', tile);
+  }
+
+  /**
+   * 长沙麻将「听牌才能掷骰 + 开杠掷骰摸 4 张」流程：
+   * - 已听牌：掷两枚骰子，按点数之和从非海底牌墙末尾倒数连续摸取最多 4 张；任意 1 张能胡算「杠上开花（大胡）」，都没胡不准换手牌、必须全部打出，点炮算「杠上炮（大胡）」。
+   * - 未听牌：禁止掷骰，直接从非海底牌墙末尾固定补 1 张；补张胡牌算「自摸」，不能胡必须打出该补张牌。
+   */
+  private executeGangReplacementDraw(
+    room: InternalRoom,
+    seatIdx: number,
+    gangLabel: string,
+    gangTile: TileCode,
+    fromSeat?: number,
+  ): void {
+    const seat = room.seats[seatIdx];
+    const isTing = calculateTingInfo(seat.hand, seat.melds, [], room.settings.kamoMode).length > 0;
+    const diceRoll: [number, number] | undefined = isTing
+      ? [crypto.randomInt(1, 7), crypto.randomInt(1, 7)]
+      : undefined;
+
+    const drawRes = drawGangReplacementTiles(room.wall, isTing, diceRoll, 4);
+    if (!drawRes || drawRes.tiles.length === 0) {
+      this.finalizeDrawRound(room);
+      return;
+    }
+
+    room.wall = drawRes.remainingWall;
+    if (drawRes.rolledDice) {
+      room.dice = drawRes.rolledDice;
+    }
+
+    if (isTing) {
+      seat.drawnTile = null;
+      seat.gangRevealTiles = drawRes.tiles;
+      seat.mustDiscardDrawnTile = true;
+      room.justGanged = true;
+    } else {
+      seat.drawnTile = drawRes.tiles[0];
+      seat.gangRevealTiles = [];
+      seat.mustDiscardDrawnTile = true;
+      // 未听牌固定末尾补 1 张胡牌算自摸，不算杠上开花
+      room.justGanged = false;
+    }
+    room.currentTurnSeat = seatIdx;
+
+    const label = drawRes.rolledDice
+      ? `${gangLabel} · 听牌掷骰 ${drawRes.rolledDice[0]}+${drawRes.rolledDice[1]}=${drawRes.rolledDice[0] + drawRes.rolledDice[1]} 摸${drawRes.tiles.length}张`
+      : `${gangLabel} · 未听牌不掷骰 末尾补1张`;
+
+    this.setAnim(room, 'gang', seatIdx, fromSeat, gangTile, label, {
+      gangTiles: drawRes.tiles,
+      dice: drawRes.rolledDice ?? undefined,
+    });
+    this.beginDiscardPhase(room);
+  }
+
+  private executeSelfHu(room: InternalRoom, seatIdx: number): boolean {
+    const seat = room.seats[seatIdx];
+
+    // 已听牌开杠摸出的 4 张补张牌胡牌（杠上开花）
+    if (seat.gangRevealTiles.length > 0) {
+      const best = this.findBestGangRevealHu(room, seat);
+      if (!best) return false;
+      const idx = seat.gangRevealTiles.indexOf(best.tile);
+      if (idx !== -1) seat.gangRevealTiles.splice(idx, 1);
+      seat.drawnTile = best.tile;
+      seat.mustDiscardDrawnTile = false;
+      this.finalizeWin(room, seatIdx, null, best.tile, true, false);
+      return true;
+    }
+
+    const full = this.getFullHand(seat);
+    const canSelfDrawNow = seat.drawnTile !== null;
+    const isAll258Now = hasJiangJiangHu(full, seat.melds);
+    if (!canSelfDrawNow && !isAll258Now) return false;
+
+    const winningTile = seat.drawnTile ?? full[full.length - 1];
+    const isTianHu = canSelfDrawNow && !seat.hadFirstTurn && seatIdx === room.dealerSeat && seat.melds.length === 0;
+    const isHaiDi = canSelfDrawNow && room.wall.length === 0;
+
+    const huRes = evaluateHu(full, seat.melds, {
+      isSelfDraw: true,
+      kamoMode: room.settings.kamoMode,
+      isGangShangKaiHua: canSelfDrawNow && room.justGanged,
+      isHaiDi,
+      isTianHu,
+    });
+    if (!huRes.canHu) return false;
+    this.finalizeWin(room, seatIdx, null, winningTile, true, false);
+    return true;
+  }
+
+  private advanceToNextDraw(room: InternalRoom, nextSeat: number): void {
+    this.drawTileForSeat(room, nextSeat, false);
+  }
+
+  private drawTileForSeat(room: InternalRoom, seatIdx: number, fromBack: boolean): void {
+    if (room.wall.length === 0) {
+      this.finalizeDrawRound(room);
+      return;
+    }
+    const tile = fromBack ? room.wall.pop()! : room.wall.shift()!;
+    const seat = room.seats[seatIdx];
+    seat.drawnTile = tile;
+    seat.gangRevealTiles = [];
+    seat.mustDiscardDrawnTile = false;
+    room.lastDiscardWasGangBuZhang = false;
+    room.lastDiscardBatch = [];
+    room.currentTurnSeat = seatIdx;
+    this.setAnim(room, 'draw', seatIdx, undefined, tile);
+    this.beginDiscardPhase(room);
+  }
+
+  private finalizeWin(
+    room: InternalRoom,
+    winnerSeat: number,
+    loserSeat: number | null,
+    winningTile: TileCode,
+    isSelfDraw: boolean,
+    isQiangGangHu: boolean,
+  ): void {
+    if (room.turnTimer) clearTimeout(room.turnTimer);
+    if (room.aiTimer) clearTimeout(room.aiTimer);
+    room.turnTimer = null;
+    room.aiTimer = null;
+
+    const winner = room.seats[winnerSeat];
+
+    // STRICT 108-TILE CONSERVATION FIX:
+    // Transfer winningTile cleanly out of loser's discard river (抓炮/杠上炮) or loser's hand (抢杠胡)
+    // into winner.drawnTile so there are NEVER 5 copies of any tile on screen or in settlement!
+    if (!isSelfDraw && loserSeat !== null) {
+      const loser = room.seats[loserSeat];
+      if (isQiangGangHu) {
+        if (loser.drawnTile === winningTile) {
+          loser.drawnTile = null;
+        } else {
+          const hIdx = loser.hand.indexOf(winningTile);
+          if (hIdx !== -1) loser.hand.splice(hIdx, 1);
+        }
+      } else {
+        const dIdx = loser.discards.lastIndexOf(winningTile);
+        if (dIdx !== -1) loser.discards.splice(dIdx, 1);
+      }
+      winner.drawnTile = winningTile;
+    }
+
+    const fullHand = this.getFullHand(winner);
+    const isTianHu = isSelfDraw && !winner.hadFirstTurn && winnerSeat === room.dealerSeat && winner.melds.length === 0;
+    const isDiHu = !isSelfDraw && !winner.hadFirstTurn && winner.melds.length === 0 && room.wall.length >= 52;
+    const isHaiDi = room.wall.length === 0;
+    const isGangShangPao = !isSelfDraw && !isQiangGangHu && room.lastDiscardWasGangBuZhang;
+
+    const huRes = evaluateHu(fullHand, winner.melds, {
+      isSelfDraw,
+      kamoMode: room.settings.kamoMode,
+      isGangShangKaiHua: isSelfDraw && room.justGanged,
+      isGangShangPao,
+      isQiangGangHu,
+      isHaiDi,
+      isTianHu,
+      isDiHu,
+    });
+
+    const { birds, hits } = evaluateZhaNiao(room.wall, room.settings.birdCount);
+    const basePoints = huRes.multiplier;
+    const birdFactor = 1 + hits; // Changsha bird multiplier / bonus per hit
+
+    const deltas: [number, number, number, number] = [0, 0, 0, 0];
+    if (isSelfDraw) {
+      const perLoser = basePoints * birdFactor;
+      for (let i = 0; i < 4; i++) {
+        if (i === winnerSeat) deltas[i] = perLoser * 3;
+        else deltas[i] = -perLoser;
+      }
+    } else if (loserSeat !== null) {
+      const total = basePoints * birdFactor * (huRes.isDaHu ? 2 : 1);
+      deltas[winnerSeat] = total;
+      deltas[loserSeat] = -total;
+    }
+
+    for (let i = 0; i < 4; i++) {
+      room.seats[i].score += deltas[i];
+      const uid = room.seats[i].userId;
+      if (uid && !room.seats[i].isAI) {
+        teahouseStore.recordRoundStats(uid, {
+          won: i === winnerSeat,
+          daHu: i === winnerSeat && huRes.isDaHu,
+          scoreDelta: deltas[i],
+        });
+      }
+    }
+
+    room.phase = 'round_end';
+    room.dealerSeat = winnerSeat; // Winner becomes next dealer in Changsha Mahjong
+    room.settlement = {
+      winnerSeat,
+      loserSeat,
+      isSelfDraw,
+      winningTile,
+      fanNames: huRes.fanNames,
+      isDaHu: huRes.isDaHu,
+      basePoints,
+      birds,
+      birdHits: hits,
+      scoreDeltas: deltas,
+      allHands: room.seats.map((s, idx) =>
+        idx === winnerSeat ? sortTiles(fullHand) : sortTiles(this.getFullHand(s)),
+      ),
+      allMelds: room.seats.map((s) => s.melds),
+      qishouRecords: room.qishouRecords,
+      isMatchOver: room.roundNumber >= room.settings.totalRounds,
+    };
+    this.setAnim(room, 'hu', winnerSeat, loserSeat ?? undefined, winningTile, huRes.fanNames.join(' · '));
+    this.broadcastState(room);
+  }
+
+  private finalizeDrawRound(room: InternalRoom): void {
+    if (room.turnTimer) clearTimeout(room.turnTimer);
+    if (room.aiTimer) clearTimeout(room.aiTimer);
+
+    room.phase = 'round_end';
+    room.dealerSeat = (room.dealerSeat + 1) % 4;
+    room.settlement = {
+      winnerSeat: null,
+      loserSeat: null,
+      isSelfDraw: false,
+      winningTile: null,
+      fanNames: ['荒庄流局'],
+      isDaHu: false,
+      basePoints: 0,
+      birds: [],
+      birdHits: 0,
+      scoreDeltas: [0, 0, 0, 0],
+      allHands: room.seats.map((s) => sortTiles(this.getFullHand(s))),
+      allMelds: room.seats.map((s) => s.melds),
+      qishouRecords: room.qishouRecords,
+      isMatchOver: room.roundNumber >= room.settings.totalRounds,
+    };
+    for (const s of room.seats) {
+      if (s.userId && !s.isAI) {
+        teahouseStore.recordRoundStats(s.userId, { won: false, daHu: false, scoreDelta: 0 });
+      }
+    }
+    this.broadcastState(room);
+  }
+
+  private removeTiles(hand: TileCode[], toRemove: TileCode[]): void {
+    for (const t of toRemove) {
+      const idx = hand.indexOf(t);
+      if (idx !== -1) hand.splice(idx, 1);
+    }
+  }
+
+  // ==================== CAT FIGHTS, TAUNTS & SPECTATOR ROAMING ====================
+
+  triggerFight(
+    roomCode: string,
+    userId: string,
+    move: FightMoveId,
+    targetType: 'seat' | 'spectator',
+    targetId: string,
+  ): void {
+    const room = this.getRoom(roomCode);
+    if (!room) return;
+
+    const seat = room.seats.find((s) => s.userId === userId);
+    const attackerType: 'seat' | 'spectator' = seat ? 'seat' : 'spectator';
+    const attackerId = seat ? String(seat.seatIndex) : userId;
+
+    if (attackerType === targetType && attackerId === targetId) return;
+
+    // Cooldown guard (2.0s) to prevent overlapping chaos
+    const now = Date.now();
+    const last = room.fightCooldowns.get(attackerId) ?? 0;
+    if (now - last < 1800) return;
+
+    // Limit concurrent active fights to 2 to avoid visual pileup
+    if (room.activeFights.size >= 2) return;
+
+    room.fightCooldowns.set(attackerId, now);
+    teahouseStore.recordFightStat(userId, 'started');
+
+    const parryWindowMs = move === 'dust_brawl' ? 900 : 1400;
+    const fight: FightEvent = {
+      id: `f_${crypto.randomBytes(4).toString('hex')}`,
+      move,
+      attackerType,
+      attackerId,
+      targetType,
+      targetId,
+      startedAt: now,
+      parryWindowMs,
+      outcome: move === 'dust_brawl' ? 'brawl' : 'pending',
+    };
+
+    room.activeFights.set(fight.id, fight);
+    this.broadcastEvent(room, { type: 'fight:start', fight });
+
+    // Check if target is an AI seat -> AI may counter/parry or trigger dust brawl!
+    if (fight.outcome === 'pending') {
+      const targetSeatObj =
+        targetType === 'seat' ? room.seats[Number(targetId)] : undefined;
+      if (targetSeatObj && (targetSeatObj.isAI || targetSeatObj.isManaged)) {
+        const roll = Math.random();
+        if (roll < 0.3) {
+          setTimeout(() => {
+            this.resolveFightOutcome(room, fight.id, roll < 0.14 ? 'brawl' : 'blocked');
+          }, 720);
+        }
+      }
+
+      // Auto-resolve to 'hit' after parry window expires
+      setTimeout(() => {
+        const active = room.activeFights.get(fight.id);
+        if (active && active.outcome === 'pending') {
+          this.resolveFightOutcome(room, fight.id, 'hit');
+        }
+      }, parryWindowMs);
+    } else {
+      setTimeout(() => {
+        room.activeFights.delete(fight.id);
+      }, 3600);
+    }
+  }
+
+  parryFight(roomCode: string, userId: string, fightId: string, counterBrawl: boolean): void {
+    const room = this.getRoom(roomCode);
+    if (!room) return;
+    const fight = room.activeFights.get(fightId);
+    if (!fight || fight.outcome !== 'pending') return;
+
+    const seat = room.seats.find((s) => s.userId === userId);
+    const myType = seat ? 'seat' : 'spectator';
+    const myId = seat ? String(seat.seatIndex) : userId;
+    if (fight.targetType !== myType || fight.targetId !== myId) return;
+
+    teahouseStore.recordFightStat(userId, 'parried');
+    this.resolveFightOutcome(room, fightId, counterBrawl ? 'brawl' : 'blocked');
+  }
+
+  private resolveFightOutcome(
+    room: InternalRoom,
+    fightId: string,
+    outcome: 'hit' | 'blocked' | 'brawl',
+  ): void {
+    const fight = room.activeFights.get(fightId);
+    if (!fight || fight.outcome !== 'pending') return;
+    fight.outcome = outcome;
+    fight.resolvedAt = Date.now();
+    this.broadcastEvent(room, { type: 'fight:resolve', fight });
+    setTimeout(() => {
+      room.activeFights.delete(fightId);
+    }, 3200);
+  }
+
+  triggerTaunt(roomCode: string, userId: string, tauntId: TauntId, bubbleText: string | null): void {
+    const room = this.getRoom(roomCode);
+    if (!room) return;
+    const seat = room.seats.find((s) => s.userId === userId);
+    const actorType: 'seat' | 'spectator' = seat ? 'seat' : 'spectator';
+    const actorId = seat ? String(seat.seatIndex) : userId;
+
+    const safeText = bubbleText ? bubbleText.trim().slice(0, 32) : null;
+    const event: TauntEvent = {
+      id: `t_${crypto.randomBytes(4).toString('hex')}`,
+      actorType,
+      actorId,
+      tauntId,
+      bubbleText: safeText,
+      timestamp: Date.now(),
+    };
+
+    if (actorType === 'spectator') {
+      const sp = room.spectators.get(userId);
+      if (sp) {
+        sp.tauntId = tauntId;
+        sp.bubbleText = safeText;
+        sp.bubbleUntil = Date.now() + 3400;
+      }
+    }
+
+    this.broadcastEvent(room, { type: 'taunt:trigger', taunt: event });
+  }
+
+  updateSpectatorMove(
+    roomCode: string,
+    userId: string,
+    payload: { x: number; z: number; rotY: number; jumping?: boolean },
+  ): void {
+    const room = this.getRoom(roomCode);
+    if (!room) return;
+    const sp = room.spectators.get(userId);
+    if (!sp) return;
+    const clamped = clampSpectatorPosition(Number(payload.x) || 0, Number(payload.z) || 0);
+    sp.x = clamped.x;
+    sp.z = clamped.z;
+    sp.rotY = Number.isFinite(Number(payload.rotY)) ? Number(payload.rotY) : sp.rotY;
+    sp.jumping = Boolean(payload.jumping);
+
+    this.broadcastEvent(room, {
+      type: 'spectator:moved',
+      spectator: sp,
+    });
+  }
+
+  triggerSpectatorAction(
+    roomCode: string,
+    userId: string,
+    action: 'punch' | 'flurry' | 'cheer' | 'whistle' | 'tease' | 'brawl',
+    targetId?: string,
+  ): void {
+    const room = this.getRoom(roomCode);
+    if (!room) return;
+    const sp = room.spectators.get(userId);
+    if (!sp) return;
+    sp.action = action;
+    sp.actionUntil = Date.now() + 1600;
+
+    const targetSeatStr =
+      targetId && ['0', '1', '2', '3'].includes(targetId)
+        ? targetId
+        : String(normalizeWatchedSeat(sp.watchedSeat));
+
+    // Launch real physical run-out-and-hit moves so spectator interactions are lively & tangible!
+    if (action === 'punch') {
+      this.triggerFight(roomCode, userId, 'table_punch', 'seat', targetSeatStr);
+      return;
+    }
+    if (action === 'flurry' || action === 'tease') {
+      this.triggerFight(roomCode, userId, 'throw_mouse', 'seat', targetSeatStr);
+      return;
+    }
+    if (action === 'brawl') {
+      let peer: SpectatorEntity | undefined;
+      if (targetId && room.spectators.has(targetId) && targetId !== userId) {
+        peer = room.spectators.get(targetId);
+      } else {
+        for (const other of room.spectators.values()) {
+          if (other.id !== userId) {
+            peer = other;
+            break;
+          }
+        }
+      }
+      if (peer) {
+        this.triggerFight(roomCode, userId, 'dust_brawl', 'spectator', peer.id);
+      } else {
+        this.triggerFight(roomCode, userId, 'dust_brawl', 'seat', targetSeatStr);
+      }
+      return;
+    }
+
+    if (action === 'cheer') {
+      this.triggerTaunt(roomCode, userId, 'cheer_confetti', '好牌！这把稳哒！');
+      return;
+    }
+    if (action === 'whistle') {
+      this.triggerTaunt(roomCode, userId, 'whistle_hype', '嘘——快出快出！');
+      return;
+    }
+
+    this.broadcastEvent(room, {
+      type: 'spectator:action',
+      spectatorId: userId,
+      action,
+      teasedSeat: Number(targetSeatStr),
+      timestamp: Date.now(),
+    });
+  }
+
+  // ==================== SNAPSHOT BUILDING & BROADCASTING ====================
+
+  buildSnapshotForUser(room: InternalRoom, userId: string): RoomStateSnapshot {
+    const playerSeatObj = room.seats.find((s) => s.userId === userId);
+    const viewerRole: 'player' | 'spectator' = playerSeatObj ? 'player' : 'spectator';
+    const specObj = room.spectators.get(userId);
+    const viewerSeat = playerSeatObj
+      ? playerSeatObj.seatIndex
+      : normalizeWatchedSeat(specObj?.watchedSeat ?? 0);
+
+    const players: ClientPlayerView[] = room.seats.map((s) => {
+      const reveal = shouldRevealSeatHand({
+        phase: room.phase,
+        viewerRole,
+        viewerSeat,
+        targetSeat: s.seatIndex,
+        spectatorCanPeek: room.settings.spectatorCanPeek,
+        isWatchAIOnly: room.isWatchAIOnly,
+      });
+      return {
+        seatIndex: s.seatIndex,
+        userId: s.userId,
+        username: s.username,
+        isAI: s.isAI,
+        isConnected: s.isConnected,
+        isManaged: s.isManaged,
+        catConfig: s.catConfig,
+        score: s.score,
+        handCount: s.hand.length + (s.drawnTile !== null ? 1 : 0),
+        hand: reveal ? [...s.hand] : null,
+        drawnTile: reveal ? s.drawnTile : null,
+        hasDrawnTile: s.drawnTile !== null,
+        melds: s.melds,
+        discards: s.discards,
+        qishouDeclared: s.qishouDeclared,
+        mustDiscardDrawnTile: reveal ? s.mustDiscardDrawnTile : false,
+        gangRevealTiles: s.gangRevealTiles.length > 0 ? [...s.gangRevealTiles] : undefined,
+      };
+    });
+
+    const myReaction =
+      viewerRole === 'player' && room.turnPhase === 'react'
+        ? room.pendingReactions.get(viewerSeat) ?? null
+        : null;
+
+    const mySelfActions =
+      viewerRole === 'player' ? this.computeSelfActions(room, viewerSeat) : null;
+
+    return {
+      roomCode: room.roomCode,
+      hostUserId: room.hostUserId,
+      isSinglePlayer: room.isSinglePlayer,
+      isWatchAIOnly: room.isWatchAIOnly,
+      phase: room.phase,
+      settings: { ...room.settings },
+      roundNumber: room.roundNumber,
+      dealerSeat: room.dealerSeat,
+      dice: room.dice,
+      wallRemaining: room.wall.length,
+      totalWall: room.totalWall,
+      currentTurnSeat: room.currentTurnSeat,
+      turnPhase: room.turnPhase,
+      turnDeadline: room.turnDeadline,
+      turnDurationSec: room.turnDurationSec,
+      players,
+      spectators: Array.from(room.spectators.values()),
+      viewerRole,
+      viewerSeat,
+      myReaction,
+      mySelfActions,
+      lastDiscard: room.lastDiscard,
+      lastAnim: room.lastAnim,
+      settlement: room.settlement,
+    };
+  }
+
+  private broadcastState(room: InternalRoom): void {
+    for (const [uid, client] of room.clients.entries()) {
+      if (client.ws.readyState === 1) {
+        const snapshot = this.buildSnapshotForUser(room, uid);
+        client.ws.send(JSON.stringify({ type: 'room:state', state: snapshot }));
+      }
+    }
+  }
+
+  private broadcastEvent(room: InternalRoom, payload: unknown): void {
+    const raw = JSON.stringify(payload);
+    for (const client of room.clients.values()) {
+      if (client.ws.readyState === 1) {
+        client.ws.send(raw);
+      }
+    }
+  }
+}
+
+export const roomManager = new RoomManager();

@@ -1,0 +1,44 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-display: 'Noto Serif SC', 'Songti SC', 'STSong', Georgia, serif;
+    --font-sans: 'Noto Sans SC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  }
+
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    font-family: var(--font-sans);
+    background-color: #1a110b;
+    color: #f5ead6;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.teahouse-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.teahouse-scroll::-webkit-scrollbar-track {
+  background: rgba(24, 15, 10, 0.5);
+}
+.teahouse-scroll::-webkit-scrollbar-thumb {
+  background: rgba(201, 162, 92, 0.45);
+  border-radius: 3px;
+}
+.teahouse-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(201, 162, 92, 0.75);
+}

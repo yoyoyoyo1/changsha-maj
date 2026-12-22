@@ -1,0 +1,1075 @@
+import * as THREE from 'three';
+import type { CatRig } from './catModel';
+import { teahouseAudio } from './audio';
+import type { FightEvent, TauntId } from '../shared/types';
+
+export interface ActiveFightState {
+  event: FightEvent;
+  elapsed: number;
+  attackerLocalSeat: number | null; // 0..3 or null if spectator
+  targetLocalSeat: number | null;
+  attackerSpecId?: string;
+  targetSpecId?: string;
+  impactFired: boolean;
+  flurryCount: number;
+  brawlStarted: boolean;
+  lastStepTime: number;
+}
+
+export interface ActiveTauntState {
+  actorKey: string; // 'seat:0'..'seat:3' or 'spec:<id>'
+  tauntId: TauntId;
+  elapsed: number;
+  duration: number;
+}
+
+interface SplashParticle {
+  mesh: THREE.Mesh;
+  vx: number;
+  vy: number;
+  vz: number;
+  life: number;
+  maxLife: number;
+}
+
+interface ComicBurst {
+  group: THREE.Group;
+  life: number;
+  maxLife: number;
+}
+
+// Seat resting positions in local rotated coordinates (0=bottom, 1=right, 2=top, 3=left)
+export const SEAT_POSITIONS: [number, number, number][] = [
+  [0, 0.64, 1.98],
+  [1.98, 0.64, 0],
+  [0, 0.64, -1.98],
+  [-1.98, 0.64, 0],
+];
+
+export const SEAT_FACING_Y: number[] = [
+  Math.PI, // Bottom faces -Z
+  -Math.PI / 2, // Right faces -X
+  0, // Top faces +Z
+  Math.PI / 2, // Left faces +X
+];
+
+// Rim waypoints strictly along the outer mahogany rail (radius 1.24, NEVER entering green felt < 1.12!)
+const RIM_ANCHORS: THREE.Vector3[] = [
+  new THREE.Vector3(0, 1.13, 1.24), // 0: South rim center
+  new THREE.Vector3(1.24, 1.13, 1.24), // 1: SE corner
+  new THREE.Vector3(1.24, 1.13, 0), // 2: East rim center
+  new THREE.Vector3(1.24, 1.13, -1.24), // 3: NE corner
+  new THREE.Vector3(0, 1.13, -1.24), // 4: North rim center
+  new THREE.Vector3(-1.24, 1.13, -1.24), // 5: NW corner
+  new THREE.Vector3(-1.24, 1.13, 0), // 6: West rim center
+  new THREE.Vector3(-1.24, 1.13, 1.24), // 7: SW corner
+];
+
+function buildRimPath(fromSeat: number, toSeat: number): THREE.Vector3[] {
+  const startIdx = fromSeat * 2;
+  const endIdx = toSeat * 2;
+  const cwDist = (endIdx - startIdx + 8) % 8;
+  const ccwDist = (startIdx - endIdx + 8) % 8;
+  const step = cwDist <= ccwDist ? 1 : -1;
+  const count = Math.min(cwDist, ccwDist);
+  const pts: THREE.Vector3[] = [];
+  for (let i = 0; i <= count; i++) {
+    const idx = (startIdx + i * step + 8) % 8;
+    pts.push(RIM_ANCHORS[idx]);
+  }
+  return pts;
+}
+
+function samplePolyline(pts: THREE.Vector3[], t: number, out: THREE.Vector3): THREE.Vector3 {
+  if (pts.length === 0) return out.set(0, 1.13, 1.24);
+  if (pts.length === 1) return out.copy(pts[0]);
+  const clamped = Math.max(0, Math.min(1, t));
+  const scaled = clamped * (pts.length - 1);
+  const idx = Math.min(pts.length - 2, Math.floor(scaled));
+  const localT = scaled - idx;
+  return out.lerpVectors(pts[idx], pts[idx + 1], localT);
+}
+
+function createComicSymbolSprite(symbol: string, color: string): THREE.Sprite {
+  const c = document.createElement('canvas');
+  c.width = 96;
+  c.height = 96;
+  const ctx = c.getContext('2d')!;
+  ctx.font = '900 68px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.lineWidth = 10;
+  ctx.strokeStyle = '#1b110c';
+  ctx.strokeText(symbol, 48, 52);
+  ctx.fillStyle = color;
+  ctx.fillText(symbol, 48, 52);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
+  const sprite = new THREE.Sprite(mat);
+  sprite.scale.set(0.45, 0.45, 1);
+  return sprite;
+}
+
+export class FightChoreographer {
+  private scene: THREE.Scene;
+  private activeFights: ActiveFightState[] = [];
+  private activeTaunts = new Map<string, ActiveTauntState>();
+  private dizzyTimers = new Map<string, number>(); // catKey -> remaining seconds
+  private wetTimers = new Map<string, number>();
+  private cupTipTimers: [number, number, number, number] = [0, 0, 0, 0];
+
+  // Pooled 3D VFX meshes
+  private splashPool: SplashParticle[] = [];
+  private comicBursts: ComicBurst[] = [];
+  private dustCloudGroup: THREE.Group;
+  private dustPuffs: THREE.Mesh[] = [];
+  private dustLimbs: THREE.Mesh[] = [];
+  private dustSymbols: THREE.Sprite[] = [];
+  private dustTimer = 0;
+
+  // Reusable 3D cartoon mouse prop for "丢大老鼠" (throw_mouse)
+  private mouseProp: THREE.Group;
+  private mouseTailPivot: THREE.Group;
+
+  private _v1 = new THREE.Vector3();
+  private _v2 = new THREE.Vector3();
+  public cameraTrauma = 0;
+
+  constructor(scene: THREE.Scene) {
+    this.scene = scene;
+
+    // Pre-allocate tea splash / confetti particle pool
+    const dropGeo = new THREE.SphereGeometry(0.038, 6, 6);
+    for (let i = 0; i < 42; i++) {
+      const mat = new THREE.MeshBasicMaterial({ color: 0xc27b26 });
+      const mesh = new THREE.Mesh(dropGeo, mat);
+      mesh.visible = false;
+      this.scene.add(mesh);
+      this.splashPool.push({ mesh, vx: 0, vy: 0, vz: 0, life: 0, maxLife: 0.7 });
+    }
+
+    // Build reusable Cartoon White Dust-Cloud Brawl Sphere (卡通烟尘球扭打!)
+    this.dustCloudGroup = new THREE.Group();
+    this.dustCloudGroup.visible = false;
+    const puffMat = new THREE.MeshStandardMaterial({
+      color: 0xf6f3ec,
+      roughness: 0.92,
+      metalness: 0,
+    });
+    const puffGeo = new THREE.SphereGeometry(0.46, 12, 10);
+    for (let i = 0; i < 11; i++) {
+      const p = new THREE.Mesh(puffGeo, puffMat);
+      const a = (i / 11) * Math.PI * 2;
+      p.position.set(Math.cos(a) * 0.42, (i % 3) * 0.24 - 0.12, Math.sin(a) * 0.42);
+      p.scale.setScalar(0.75 + (i % 4) * 0.16);
+      this.dustCloudGroup.add(p);
+      this.dustPuffs.push(p);
+    }
+    // Jutting flailing cat paws & tails poking out of the dust cloud!
+    const limbGeo = new THREE.CapsuleGeometry(0.08, 0.36, 6, 8);
+    const limbColors = [0xe59442, 0xf6f2eb, 0x3b3532, 0x768290];
+    for (let i = 0; i < 6; i++) {
+      const lm = new THREE.Mesh(
+        limbGeo,
+        new THREE.MeshStandardMaterial({ color: limbColors[i % limbColors.length], roughness: 0.85 }),
+      );
+      this.dustCloudGroup.add(lm);
+      this.dustLimbs.push(lm);
+    }
+    // Floating comic brawl symbols (# ! ? *)
+    const symConfigs: [string, string][] = [
+      ['#', '#ff4d4f'],
+      ['!', '#ffd644'],
+      ['?', '#4fc3f7'],
+      ['*', '#ff8a3d'],
+      ['啪', '#ff5c77'],
+    ];
+    for (const [sym, col] of symConfigs) {
+      const sp = createComicSymbolSprite(sym, col);
+      this.dustCloudGroup.add(sp);
+      this.dustSymbols.push(sp);
+    }
+    this.scene.add(this.dustCloudGroup);
+
+    // Build reusable 3D Cartoon Grey Mouse Prop (丢大老鼠!)
+    this.mouseProp = new THREE.Group();
+    this.mouseProp.visible = false;
+    const mouseFurMat = new THREE.MeshStandardMaterial({ color: 0x868d98, roughness: 0.88, metalness: 0 });
+    const mousePinkMat = new THREE.MeshStandardMaterial({ color: 0xf093a7, roughness: 0.78, metalness: 0 });
+    const mouseEyeMat = new THREE.MeshStandardMaterial({ color: 0x161414, roughness: 0.35, metalness: 0 });
+
+    const body = new THREE.Mesh(new THREE.SphereGeometry(0.115, 14, 12), mouseFurMat);
+    body.scale.set(0.95, 0.78, 1.38);
+    this.mouseProp.add(body);
+
+    const snout = new THREE.Mesh(new THREE.ConeGeometry(0.068, 0.14, 12), mouseFurMat);
+    snout.rotation.x = Math.PI / 2;
+    snout.position.set(0, -0.01, 0.165);
+    this.mouseProp.add(snout);
+
+    const nose = new THREE.Mesh(new THREE.SphereGeometry(0.024, 10, 8), mousePinkMat);
+    nose.position.set(0, -0.01, 0.235);
+    this.mouseProp.add(nose);
+
+    const earGeo = new THREE.SphereGeometry(0.064, 12, 10);
+    const innerEarGeo = new THREE.SphereGeometry(0.044, 10, 8);
+    for (const side of [-1, 1]) {
+      const ear = new THREE.Mesh(earGeo, mouseFurMat);
+      ear.scale.set(1, 1, 0.38);
+      ear.position.set(side * 0.088, 0.085, 0.055);
+      ear.rotation.y = side * 0.28;
+      this.mouseProp.add(ear);
+
+      const inner = new THREE.Mesh(innerEarGeo, mousePinkMat);
+      inner.scale.set(1, 1, 0.42);
+      inner.position.set(side * 0.088, 0.085, 0.068);
+      inner.rotation.y = side * 0.28;
+      this.mouseProp.add(inner);
+
+      const eye = new THREE.Mesh(new THREE.SphereGeometry(0.018, 8, 8), mouseEyeMat);
+      eye.position.set(side * 0.052, 0.025, 0.132);
+      this.mouseProp.add(eye);
+    }
+
+    this.mouseTailPivot = new THREE.Group();
+    this.mouseTailPivot.position.set(0, -0.015, -0.145);
+    const tailSeg1 = new THREE.Mesh(new THREE.CapsuleGeometry(0.014, 0.15, 4, 8), mousePinkMat);
+    tailSeg1.rotation.x = Math.PI / 2 + 0.25;
+    tailSeg1.position.set(0, 0.02, -0.08);
+    this.mouseTailPivot.add(tailSeg1);
+    const tailSeg2 = new THREE.Mesh(new THREE.CapsuleGeometry(0.01, 0.14, 4, 8), mousePinkMat);
+    tailSeg2.rotation.x = Math.PI / 2 - 0.35;
+    tailSeg2.position.set(0.03, 0.05, -0.2);
+    this.mouseTailPivot.add(tailSeg2);
+    this.mouseProp.add(this.mouseTailPivot);
+    this.mouseProp.scale.setScalar(1.22);
+    this.scene.add(this.mouseProp);
+  }
+
+  isSeatBusy(localSeat: number): boolean {
+    const key = `seat:${localSeat}`;
+    if (this.activeTaunts.has(key)) return true;
+    for (const f of this.activeFights) {
+      if (f.attackerLocalSeat === localSeat || f.targetLocalSeat === localSeat) return true;
+    }
+    return false;
+  }
+
+  isSpectatorBusy(specId: string): boolean {
+    const key = `spec:${specId}`;
+    if (this.activeTaunts.has(key)) return true;
+    for (const f of this.activeFights) {
+      if (f.attackerSpecId === specId || f.targetSpecId === specId) return true;
+    }
+    return false;
+  }
+
+  startFight(
+    event: FightEvent,
+    attackerLocalSeat: number | null,
+    targetLocalSeat: number | null,
+    attackerSpecId?: string,
+    targetSpecId?: string,
+  ): void {
+    // Avoid duplicates
+    if (this.activeFights.some((f) => f.event.id === event.id)) return;
+    this.activeFights.push({
+      event: { ...event },
+      elapsed: 0,
+      attackerLocalSeat,
+      targetLocalSeat,
+      attackerSpecId,
+      targetSpecId,
+      impactFired: false,
+      flurryCount: 0,
+      brawlStarted: false,
+      lastStepTime: 0,
+    });
+    teahouseAudio.playPawStep();
+  }
+
+  resolveFight(event: FightEvent): void {
+    const f = this.activeFights.find((x) => x.event.id === event.id);
+    if (f) {
+      f.event.outcome = event.outcome;
+      f.event.resolvedAt = event.resolvedAt;
+    }
+  }
+
+  startTaunt(actorKey: string, tauntId: TauntId, worldPos?: THREE.Vector3): void {
+    this.activeTaunts.set(actorKey, {
+      actorKey,
+      tauntId,
+      elapsed: 0,
+      duration: 2.3,
+    });
+    teahouseAudio.playTauntSound(tauntId);
+    if ((tauntId === 'cheer_confetti' || tauntId === 'win_spin') && worldPos) {
+      this.spawnConfetti(worldPos);
+    }
+  }
+
+  spawnComicStarburst(pos: THREE.Vector3, colorHex = 0xffd147): void {
+    const g = new THREE.Group();
+    g.position.copy(pos);
+    const mat = new THREE.MeshBasicMaterial({ color: colorHex });
+    const innerMat = new THREE.MeshBasicMaterial({ color: 0xe63946 });
+    const spikeGeo = new THREE.ConeGeometry(0.075, 0.34, 4);
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * Math.PI * 2;
+      const spike = new THREE.Mesh(spikeGeo, i % 2 === 0 ? mat : innerMat);
+      spike.position.set(Math.cos(a) * 0.12, Math.sin(a) * 0.12, 0);
+      spike.rotation.z = a - Math.PI / 2;
+      g.add(spike);
+    }
+    this.scene.add(g);
+    this.comicBursts.push({ group: g, life: 0, maxLife: 0.42 });
+  }
+
+  spawnTeaSplash(origin: THREE.Vector3, targetPos: THREE.Vector3): void {
+    const dir = this._v1.subVectors(targetPos, origin).normalize();
+    let spawned = 0;
+    for (const p of this.splashPool) {
+      if (p.life > 0) continue;
+      (p.mesh.material as THREE.MeshBasicMaterial).color.setHex(0xc47e28);
+      p.mesh.position.copy(origin);
+      p.mesh.position.y += 0.12;
+      p.vx = dir.x * (2.6 + Math.random() * 1.4) + (Math.random() - 0.5) * 0.7;
+      p.vy = 1.6 + Math.random() * 1.1;
+      p.vz = dir.z * (2.6 + Math.random() * 1.4) + (Math.random() - 0.5) * 0.7;
+      p.life = 0.001;
+      p.maxLife = 0.65;
+      p.mesh.visible = true;
+      spawned++;
+      if (spawned >= 18) break;
+    }
+  }
+
+  spawnConfetti(origin: THREE.Vector3): void {
+    const colors = [0xff4d6d, 0xffd166, 0x06d6a0, 0x4ea8de, 0xf77f00];
+    let spawned = 0;
+    for (const p of this.splashPool) {
+      if (p.life > 0) continue;
+      (p.mesh.material as THREE.MeshBasicMaterial).color.setHex(colors[spawned % colors.length]);
+      p.mesh.position.set(origin.x, origin.y + 1.35, origin.z);
+      const a = Math.random() * Math.PI * 2;
+      const spd = 1.2 + Math.random() * 1.8;
+      p.vx = Math.cos(a) * spd;
+      p.vy = 2.4 + Math.random() * 1.8;
+      p.vz = Math.sin(a) * spd;
+      p.life = 0.001;
+      p.maxLife = 1.1;
+      p.mesh.visible = true;
+      spawned++;
+      if (spawned >= 20) break;
+    }
+  }
+
+  update(
+    dt: number,
+    elapsed: number,
+    seatRigs: (CatRig | null)[],
+    spectatorRigs: Map<string, CatRig>,
+    teacups: THREE.Group[],
+    camera: THREE.Camera,
+    spectatorHomes?: Map<string, THREE.Vector3>,
+  ): void {
+    // Decay camera shake trauma & hide reusable mouse prop until an active throw_mouse positions it
+    this.cameraTrauma = Math.max(0, this.cameraTrauma - dt * 1.8);
+    this.mouseProp.visible = false;
+
+    // Reset default resting transforms for all seated cats before layering fights/taunts
+    for (let i = 0; i < 4; i++) {
+      const rig = seatRigs[i];
+      if (!rig) continue;
+      rig.root.visible = true;
+      rig.root.position.set(...SEAT_POSITIONS[i]);
+      rig.root.rotation.set(0, SEAT_FACING_Y[i], 0);
+      rig.bodyPivot.position.set(0, 0, 0);
+      rig.bodyPivot.rotation.set(0, 0, 0);
+      rig.headGroup.rotation.x = 0;
+      rig.headGroup.rotation.y = 0;
+      rig.leftArm.rotation.set(0.15, 0, 0.12);
+      rig.rightArm.rotation.set(0.15, 0, -0.12);
+      rig.leftEar.rotation.x = 0;
+      rig.rightEar.rotation.x = 0;
+      rig.angerMark.visible = false;
+      rig.heartMark.visible = false;
+
+      // Dizzy & cheek paw-print timers
+      const key = `seat:${i}`;
+      const dizzy = this.dizzyTimers.get(key) ?? 0;
+      if (dizzy > 0) {
+        this.dizzyTimers.set(key, Math.max(0, dizzy - dt));
+        rig.dizzyStars.visible = true;
+        rig.dizzyStars.rotation.y = elapsed * 5.2;
+        rig.cheekPawPrint.visible = true;
+        rig.leftEar.rotation.x = -0.65; // Airplane ears!
+        rig.rightEar.rotation.x = -0.65;
+      } else {
+        rig.dizzyStars.visible = false;
+        rig.cheekPawPrint.visible = false;
+      }
+
+      // Wet fur shake timer (after tea_splash!)
+      const wet = this.wetTimers.get(key) ?? 0;
+      if (wet > 0) {
+        this.wetTimers.set(key, Math.max(0, wet - dt));
+        rig.headGroup.rotation.z += Math.sin(elapsed * 38) * 0.25;
+        rig.torsoGroup.rotation.z = Math.sin(elapsed * 34) * 0.14;
+      } else {
+        rig.torsoGroup.rotation.z = 0;
+      }
+    }
+
+    // Update teacup tip/auto-recovery timers
+    for (let i = 0; i < 4; i++) {
+      const cup = teacups[i];
+      if (!cup) continue;
+      if (this.cupTipTimers[i] > 0) {
+        this.cupTipTimers[i] = Math.max(0, this.cupTipTimers[i] - dt);
+        const t = this.cupTipTimers[i];
+        const targetTip = t > 0.5 ? 1.48 : (t / 0.5) * 1.48;
+        cup.rotation.z = THREE.MathUtils.damp(cup.rotation.z, targetTip, 10, dt);
+      } else {
+        cup.rotation.z = THREE.MathUtils.damp(cup.rotation.z, 0, 8, dt);
+      }
+    }
+
+    // ==================== ACTIVE TAUNTS ====================
+    for (const [key, taunt] of this.activeTaunts.entries()) {
+      taunt.elapsed += dt;
+      if (taunt.elapsed >= taunt.duration) {
+        this.activeTaunts.delete(key);
+        continue;
+      }
+      const rig = key.startsWith('seat:')
+        ? seatRigs[Number(key.slice(5))]
+        : spectatorRigs.get(key.slice(5));
+      if (!rig) continue;
+
+      const t = taunt.elapsed;
+      switch (taunt.tauntId) {
+        case 'wiggle_butt':
+          rig.root.rotation.y += Math.PI;
+          rig.bodyPivot.position.y = Math.abs(Math.sin(t * 14)) * 0.14;
+          rig.torsoGroup.rotation.z = Math.sin(t * 16) * 0.28;
+          rig.tailPivot.rotation.y = Math.sin(t * 20) * 0.7;
+          break;
+        case 'hiss_arch':
+          rig.angerMark.visible = true;
+          rig.bodyPivot.position.y = 0.12;
+          rig.torsoGroup.rotation.x = 0.28;
+          rig.leftEar.rotation.x = -0.8;
+          rig.rightEar.rotation.x = -0.8;
+          rig.leftArm.rotation.x = -1.2;
+          rig.rightArm.rotation.x = -1.2;
+          break;
+        case 'laugh_cover':
+          rig.leftArm.rotation.set(-1.35, 0.35, -0.35);
+          rig.rightArm.rotation.set(-1.35, -0.35, 0.35);
+          rig.bodyPivot.position.y = Math.abs(Math.sin(t * 16)) * 0.08;
+          rig.headGroup.rotation.x = -0.15 + Math.sin(t * 16) * 0.1;
+          break;
+        case 'tap_table':
+          rig.rightArm.rotation.x = -0.75 + Math.sin(t * 18) * 0.45;
+          rig.headGroup.rotation.x = 0.18;
+          break;
+        case 'yawn_eyeroll':
+          rig.headGroup.rotation.x = -0.32;
+          rig.leftEyelid.rotation.x = -0.15;
+          rig.rightEyelid.rotation.x = -0.15;
+          rig.leftArm.rotation.x = -1.1;
+          break;
+        case 'sip_tea':
+          rig.rightArm.rotation.set(-1.2, -0.25, 0.2);
+          rig.headGroup.rotation.x = -0.18;
+          break;
+        case 'scorn_paws':
+          rig.leftArm.rotation.set(-0.5, 0, 0.85);
+          rig.rightArm.rotation.set(-0.5, 0, -0.85);
+          rig.headGroup.rotation.y = Math.sin(t * 6) * 0.35;
+          break;
+        case 'cry_crouch':
+          rig.bodyPivot.position.y = -0.18;
+          rig.torsoGroup.rotation.x = 0.42;
+          rig.leftArm.rotation.set(-1.5, 0.25, -0.2);
+          rig.rightArm.rotation.set(-1.5, -0.25, 0.2);
+          break;
+        case 'win_spin':
+          rig.root.rotation.y += t * 8.5;
+          rig.bodyPivot.position.y = Math.abs(Math.sin(t * 10)) * 0.28;
+          rig.leftArm.rotation.x = -2.1;
+          rig.rightArm.rotation.x = -2.1;
+          break;
+        case 'lick_innocent':
+          rig.rightArm.rotation.set(-1.4, -0.3, 0.35);
+          rig.headGroup.rotation.z = 0.22 + Math.sin(t * 10) * 0.12;
+          break;
+        case 'heart_pose':
+          rig.heartMark.visible = true;
+          rig.heartMark.position.y = 0.48 + Math.sin(t * 6) * 0.06;
+          rig.leftArm.rotation.set(-2.2, 0, -0.45);
+          rig.rightArm.rotation.set(-2.2, 0, 0.45);
+          break;
+        case 'cheer_confetti':
+        case 'whistle_hype':
+          rig.bodyPivot.position.y = Math.abs(Math.sin(t * 12)) * 0.24;
+          rig.leftArm.rotation.x = -2.2 + Math.sin(t * 14) * 0.3;
+          rig.rightArm.rotation.x = -2.2 - Math.sin(t * 14) * 0.3;
+          break;
+      }
+    }
+
+    // ==================== ACTIVE PHYSICAL CAT FIGHTS ====================
+    for (let idx = this.activeFights.length - 1; idx >= 0; idx--) {
+      const f = this.activeFights[idx];
+      f.elapsed += dt;
+
+      const attRig =
+        f.attackerLocalSeat !== null
+          ? seatRigs[f.attackerLocalSeat]
+          : f.attackerSpecId
+            ? spectatorRigs.get(f.attackerSpecId) ?? null
+            : null;
+      const tgtRig =
+        f.targetLocalSeat !== null
+          ? seatRigs[f.targetLocalSeat]
+          : f.targetSpecId
+            ? spectatorRigs.get(f.targetSpecId) ?? null
+            : null;
+
+      if (!attRig || !tgtRig) {
+        this.activeFights.splice(idx, 1);
+        continue;
+      }
+
+      const move = f.event.move;
+      const outcome = f.event.outcome;
+
+      // DUST CLOUD BRAWL (triggered directly OR when target counters into brawl!)
+      if (move === 'dust_brawl' || (outcome === 'brawl' && f.elapsed >= 1.15)) {
+        const brawlStart = move === 'dust_brawl' ? 0.35 : 1.15;
+        const brawlDur = 2.1;
+        const t = f.elapsed - brawlStart;
+
+        // Open teahouse floor corner far from mahjong tiles (r = 3.15)
+        const brawlCenter = this._v2.set(2.5, 0.58, 2.5);
+        if (f.targetLocalSeat === 1) brawlCenter.set(2.5, 0.58, -2.5);
+        else if (f.targetLocalSeat === 2) brawlCenter.set(-2.5, 0.58, -2.5);
+        else if (f.targetLocalSeat === 3) brawlCenter.set(-2.5, 0.58, 2.5);
+        else if (f.attackerSpecId && f.targetSpecId) {
+          brawlCenter.lerpVectors(attRig.root.position, tgtRig.root.position, 0.5);
+          brawlCenter.y = 0.58;
+        }
+
+        if (t < 0) {
+          // Both leap toward corner
+          const p = Math.max(0, f.elapsed / brawlStart);
+          attRig.root.position.lerp(brawlCenter, p);
+          attRig.root.position.y += Math.sin(p * Math.PI) * 0.9;
+          tgtRig.root.position.lerp(brawlCenter, p);
+          tgtRig.root.position.y += Math.sin(p * Math.PI) * 0.85;
+        } else if (t < brawlDur) {
+          if (!f.brawlStarted) {
+            f.brawlStarted = true;
+            teahouseAudio.playDustBrawl();
+            this.cameraTrauma = 0.65;
+          }
+          attRig.root.visible = false;
+          tgtRig.root.visible = false;
+          this.dustCloudGroup.visible = true;
+          this.dustCloudGroup.position.copy(brawlCenter);
+          this.dustCloudGroup.position.x += Math.sin(elapsed * 18) * 0.22;
+          this.dustCloudGroup.position.z += Math.cos(elapsed * 16) * 0.22;
+          this.dustTimer = 0.2;
+        } else if (t < brawlDur + 0.85) {
+          // Pop out ruffled and bounce back to seats / spectator viewing stools!
+          const p = (t - brawlDur) / 0.85;
+          attRig.root.visible = true;
+          tgtRig.root.visible = true;
+          if (f.attackerLocalSeat !== null) {
+            this._v1.set(...SEAT_POSITIONS[f.attackerLocalSeat]);
+            attRig.root.position.lerpVectors(brawlCenter, this._v1, p);
+            attRig.root.position.y += Math.sin(p * Math.PI) * 0.8;
+          } else if (f.attackerSpecId && spectatorHomes?.has(f.attackerSpecId)) {
+            this._v1.copy(spectatorHomes.get(f.attackerSpecId)!);
+            attRig.root.position.lerpVectors(brawlCenter, this._v1, p);
+            attRig.root.position.y += Math.sin(p * Math.PI) * 0.75;
+          }
+          if (f.targetLocalSeat !== null) {
+            this._v1.set(...SEAT_POSITIONS[f.targetLocalSeat]);
+            tgtRig.root.position.lerpVectors(brawlCenter, this._v1, p);
+            tgtRig.root.position.y += Math.sin(p * Math.PI) * 0.8;
+            this.dizzyTimers.set(`seat:${f.targetLocalSeat}`, 1.6);
+          } else if (f.targetSpecId && spectatorHomes?.has(f.targetSpecId)) {
+            this._v1.copy(spectatorHomes.get(f.targetSpecId)!);
+            tgtRig.root.position.lerpVectors(brawlCenter, this._v1, p);
+            tgtRig.root.position.y += Math.sin(p * Math.PI) * 0.75;
+          }
+        } else {
+          attRig.root.visible = true;
+          tgtRig.root.visible = true;
+          this.activeFights.splice(idx, 1);
+        }
+        continue;
+      }
+
+      // ==================== RIM-CRAWL MOVES (table_punch, tea_splash) ====================
+      if (
+        (move === 'table_punch' || move === 'tea_splash') &&
+        f.attackerLocalSeat !== null &&
+        f.targetLocalSeat !== null
+      ) {
+        const rimPath = buildRimPath(f.attackerLocalSeat, f.targetLocalSeat);
+        const crawlDur = 1.15;
+        const strikeDur = 0.58;
+        const returnDur = 0.95;
+        const totalDur = 0.25 + crawlDur + strikeDur + returnDur;
+
+        if (f.elapsed < 0.25) {
+          const p = f.elapsed / 0.25;
+          attRig.angerMark.visible = true;
+          this._v1.set(...SEAT_POSITIONS[f.attackerLocalSeat]);
+          attRig.root.position.lerpVectors(this._v1, rimPath[0], p);
+          attRig.root.position.y += Math.sin(p * Math.PI) * 0.32;
+        } else if (f.elapsed < 0.25 + crawlDur) {
+          const p = (f.elapsed - 0.25) / crawlDur;
+          samplePolyline(rimPath, p, this._v1);
+          attRig.root.position.copy(this._v1);
+          attRig.root.position.y += Math.abs(Math.sin(f.elapsed * 18)) * 0.08;
+          attRig.torsoGroup.rotation.x = 0.48;
+          attRig.leftArm.rotation.x = -0.8 + Math.sin(f.elapsed * 20) * 0.5;
+          attRig.rightArm.rotation.x = -0.8 - Math.sin(f.elapsed * 20) * 0.5;
+          attRig.root.lookAt(tgtRig.root.position.x, attRig.root.position.y, tgtRig.root.position.z);
+          if (f.elapsed - f.lastStepTime > 0.16) {
+            f.lastStepTime = f.elapsed;
+            teahouseAudio.playPawStep();
+          }
+        } else if (f.elapsed < 0.25 + crawlDur + strikeDur) {
+          const p = (f.elapsed - 0.25 - crawlDur) / strikeDur;
+          const strikePos = rimPath[rimPath.length - 1];
+          attRig.root.position.copy(strikePos);
+          attRig.root.lookAt(tgtRig.root.position.x, strikePos.y, tgtRig.root.position.z);
+
+          if (outcome === 'blocked') {
+            if (!f.impactFired && p > 0.15) {
+              f.impactFired = true;
+              teahouseAudio.playBlockParry();
+              this.spawnComicStarburst(
+                this._v2.lerpVectors(strikePos, tgtRig.root.position, 0.5).setY(1.65),
+                0x63d2ff,
+              );
+            }
+            tgtRig.leftArm.rotation.set(-1.45, 0.45, -0.5);
+            tgtRig.rightArm.rotation.set(-1.45, -0.45, 0.5);
+            attRig.bodyPivot.position.z = -Math.sin(p * Math.PI) * 0.25;
+          } else if (move === 'table_punch') {
+            attRig.rightArm.rotation.set(-1.9 + Math.sin(p * Math.PI) * 1.4, 0, -0.35);
+            if (!f.impactFired && p > 0.35) {
+              f.impactFired = true;
+              teahouseAudio.playSlap(1.1);
+              this.cameraTrauma = 0.45;
+              this.dizzyTimers.set(`seat:${f.targetLocalSeat}`, 2.4);
+              this.spawnComicStarburst(
+                this._v2.copy(tgtRig.root.position).setY(1.68),
+                0xffd147,
+              );
+            }
+            if (p > 0.35) {
+              const recoil = Math.sin(((p - 0.35) / 0.65) * Math.PI);
+              tgtRig.torsoGroup.rotation.x = -recoil * 0.45;
+              tgtRig.headGroup.rotation.y = recoil * 0.55;
+            }
+          } else if (move === 'tea_splash') {
+            attRig.rightArm.rotation.set(-1.1, 0, -0.5 + Math.sin(p * Math.PI) * 0.8);
+            if (!f.impactFired && p > 0.22) {
+              f.impactFired = true;
+              teahouseAudio.playTeaSplash();
+              this.cupTipTimers[f.targetLocalSeat] = 3.2;
+              this.wetTimers.set(`seat:${f.targetLocalSeat}`, 2.5);
+              const cup = teacups[f.targetLocalSeat];
+              if (cup) {
+                this.spawnTeaSplash(
+                  cup.position,
+                  this._v2.copy(tgtRig.root.position).setY(1.65),
+                );
+              }
+            }
+          }
+        } else if (f.elapsed < totalDur) {
+          const p = (f.elapsed - 0.25 - crawlDur - strikeDur) / returnDur;
+          const revPath = [...rimPath].reverse();
+          samplePolyline(revPath, Math.min(1, p * 1.15), this._v1);
+          if (p > 0.82) {
+            const seatP = (p - 0.82) / 0.18;
+            this._v2.set(...SEAT_POSITIONS[f.attackerLocalSeat]);
+            attRig.root.position.lerpVectors(this._v1, this._v2, seatP);
+          } else {
+            attRig.root.position.copy(this._v1);
+            attRig.root.position.y += Math.abs(Math.sin(f.elapsed * 18)) * 0.07;
+          }
+        } else {
+          this.activeFights.splice(idx, 1);
+        }
+        continue;
+      }
+
+      // ==================== THROW BIG MOUSE (丢大老鼠 — 高抛越过牌桌砸脸吓炸毛！) ====================
+      if (move === 'throw_mouse' && f.attackerLocalSeat !== null && f.targetLocalSeat !== null) {
+        const attHome = this._v1.set(...SEAT_POSITIONS[f.attackerLocalSeat]);
+        const tgtHome = this._v2.set(...SEAT_POSITIONS[f.targetLocalSeat]);
+        const windupDur = 0.38;
+        const flightDur = 0.56;
+        const panicDur = 0.96;
+        const total = windupDur + flightDur + panicDur;
+
+        attRig.root.lookAt(tgtHome.x, attHome.y, tgtHome.z);
+        this.mouseProp.visible = true;
+        this.mouseProp.scale.setScalar(1.22);
+        this.mouseTailPivot.rotation.y = Math.sin(elapsed * 32) * 0.65;
+
+        if (f.elapsed < windupDur) {
+          // Attacker hoists wiggly grey mouse overhead with both paws!
+          const p = f.elapsed / windupDur;
+          attRig.angerMark.visible = true;
+          attRig.bodyPivot.position.y = p * 0.16;
+          attRig.leftArm.rotation.set(-2.35, 0.25, -0.2);
+          attRig.rightArm.rotation.set(-2.35, -0.25, 0.2);
+          this.mouseProp.position.set(attHome.x, attHome.y + 1.12 + p * 0.18, attHome.z);
+          this.mouseProp.rotation.set(0, elapsed * 8, Math.sin(elapsed * 24) * 0.25);
+        } else if (f.elapsed < windupDur + flightDur) {
+          // High parabolic arc toss strictly above mahjong tiles!
+          const p = (f.elapsed - windupDur) / flightDur;
+          attRig.leftArm.rotation.set(-0.95 + p * 0.5, 0, 0.2);
+          attRig.rightArm.rotation.set(-0.95 + p * 0.5, 0, -0.2);
+          attRig.torsoGroup.rotation.x = 0.28 * (1 - p);
+
+          const mx = THREE.MathUtils.lerp(attHome.x, tgtHome.x, p);
+          const mz = THREE.MathUtils.lerp(attHome.z, tgtHome.z, p);
+          const my = THREE.MathUtils.lerp(attHome.y + 1.28, tgtHome.y + 0.92, p) + Math.sin(p * Math.PI) * 1.15;
+          this.mouseProp.position.set(mx, my, mz);
+          this.mouseProp.rotation.set(p * Math.PI * 3.5, Math.atan2(tgtHome.x - attHome.x, tgtHome.z - attHome.z), 0);
+        } else if (f.elapsed < total) {
+          const p = (f.elapsed - windupDur - flightDur) / panicDur;
+          if (!f.impactFired) {
+            f.impactFired = true;
+            if (outcome === 'blocked') {
+              teahouseAudio.playBlockParry();
+              this.spawnComicStarburst(new THREE.Vector3(tgtHome.x, tgtHome.y + 1.05, tgtHome.z), 0x63d2ff);
+            } else {
+              teahouseAudio.playStartleJump();
+              this.cameraTrauma = 0.36;
+              this.dizzyTimers.set(`seat:${f.targetLocalSeat}`, 2.0);
+              this.spawnComicStarburst(new THREE.Vector3(tgtHome.x, tgtHome.y + 1.12, tgtHome.z), 0xff8a3d);
+            }
+          }
+
+          if (outcome === 'blocked') {
+            tgtRig.leftArm.rotation.set(-1.45, 0.45, -0.5);
+            tgtRig.rightArm.rotation.set(-1.45, -0.45, 0.5);
+            const bounceOut = new THREE.Vector3(tgtHome.x, 0, tgtHome.z).normalize();
+            this.mouseProp.position.set(
+              tgtHome.x + bounceOut.x * (0.3 + p * 1.1),
+              Math.max(0.12, tgtHome.y + 0.85 * (1 - p) + Math.sin(p * Math.PI) * 0.4),
+              tgtHome.z + bounceOut.z * (0.3 + p * 1.1),
+            );
+            this.mouseProp.scale.setScalar(1.22 * (1 - p * 0.8));
+          } else {
+            // Target cat jumps sky-high in hilarious startled panic while the mouse scurries off!
+            tgtRig.bodyPivot.position.y = Math.sin(Math.min(1, p * 1.35) * Math.PI) * 0.9;
+            tgtRig.torsoGroup.rotation.x = 0.36;
+            tgtRig.leftEar.rotation.x = -0.8;
+            tgtRig.rightEar.rotation.x = -0.8;
+            tgtRig.leftArm.rotation.set(-1.95 + Math.sin(elapsed * 28) * 0.4, 0, 0.45);
+            tgtRig.rightArm.rotation.set(-1.95 - Math.sin(elapsed * 28) * 0.4, 0, -0.45);
+            tgtRig.tailPivot.rotation.x = -0.95;
+            tgtRig.angerMark.visible = true;
+
+            // Mouse bounces to outer floor beside target and zigzags away!
+            const outDir = new THREE.Vector3(tgtHome.x, 0, tgtHome.z).normalize();
+            const sideDir = new THREE.Vector3(-outDir.z, 0, outDir.x);
+            const scurryDist = 0.25 + p * 1.35;
+            const zig = Math.sin(p * Math.PI * 5) * 0.28;
+            this.mouseProp.position.set(
+              tgtHome.x + outDir.x * scurryDist + sideDir.x * zig,
+              p < 0.25 ? THREE.MathUtils.lerp(tgtHome.y + 0.85, 0.11, p / 0.25) : 0.11 + Math.abs(Math.sin(elapsed * 24)) * 0.05,
+              tgtHome.z + outDir.z * scurryDist + sideDir.z * zig,
+            );
+            this.mouseProp.rotation.set(0, Math.atan2(outDir.x, outDir.z) + Math.cos(p * Math.PI * 5) * 0.5, 0);
+            this.mouseProp.scale.setScalar(p > 0.72 ? 1.22 * (1 - (p - 0.72) / 0.28) : 1.22);
+          }
+        } else {
+          this.activeFights.splice(idx, 1);
+        }
+        continue;
+      }
+
+      // ==================== SPECTATOR RUN-OUT-AND-ATTACK (下凳绕桌打猫 / 丢大老鼠！) ====================
+      if (f.attackerLocalSeat === null && f.attackerSpecId && f.targetLocalSeat !== null) {
+        const home = spectatorHomes?.get(f.attackerSpecId) ?? new THREE.Vector3(0.92, 0.56, 2.56);
+        const startAngle = Math.atan2(home.x, home.z);
+        const targetPos = SEAT_POSITIONS[f.targetLocalSeat];
+        const endAngle = Math.atan2(targetPos[0], targetPos[2]);
+        let deltaAngle = endAngle - startAngle;
+        while (deltaAngle > Math.PI) deltaAngle -= Math.PI * 2;
+        while (deltaAngle < -Math.PI) deltaAngle += Math.PI * 2;
+
+        // Special spectator throw_mouse: hop off stool -> step out -> hurl 3D mouse -> target startled jump -> return!
+        if (move === 'throw_mouse') {
+          const hopDur = 0.24;
+          const windupDur = 0.34;
+          const flightDur = 0.52;
+          const panicDur = 0.85;
+          const returnDur = 0.42;
+          const total = hopDur + windupDur + flightDur + panicDur + returnDur;
+          const throwSpot = new THREE.Vector3(home.x * 0.94, 0.04, home.z * 0.94);
+
+          if (f.elapsed < hopDur) {
+            const p = f.elapsed / hopDur;
+            attRig.angerMark.visible = true;
+            attRig.root.position.set(
+              THREE.MathUtils.lerp(home.x, throwSpot.x, p),
+              home.y * (1 - p) + Math.sin(p * Math.PI) * 0.24,
+              THREE.MathUtils.lerp(home.z, throwSpot.z, p),
+            );
+            attRig.root.lookAt(targetPos[0], 0.6, targetPos[2]);
+          } else if (f.elapsed < hopDur + windupDur) {
+            const p = (f.elapsed - hopDur) / windupDur;
+            attRig.root.position.copy(throwSpot);
+            attRig.root.lookAt(targetPos[0], 0.6, targetPos[2]);
+            attRig.angerMark.visible = true;
+            attRig.leftArm.rotation.set(-2.35, 0.25, -0.2);
+            attRig.rightArm.rotation.set(-2.35, -0.25, 0.2);
+            this.mouseProp.visible = true;
+            this.mouseProp.scale.setScalar(1.22);
+            this.mouseProp.position.set(throwSpot.x, 1.18 + p * 0.16, throwSpot.z);
+            this.mouseProp.rotation.set(0, elapsed * 9, Math.sin(elapsed * 24) * 0.25);
+            this.mouseTailPivot.rotation.y = Math.sin(elapsed * 32) * 0.65;
+          } else if (f.elapsed < hopDur + windupDur + flightDur) {
+            const p = (f.elapsed - hopDur - windupDur) / flightDur;
+            attRig.root.position.copy(throwSpot);
+            attRig.root.lookAt(targetPos[0], 0.6, targetPos[2]);
+            attRig.torsoGroup.rotation.x = 0.28 * (1 - p);
+            attRig.leftArm.rotation.set(-0.9 + p * 0.5, 0, 0.2);
+            attRig.rightArm.rotation.set(-0.9 + p * 0.5, 0, -0.2);
+
+            this.mouseProp.visible = true;
+            this.mouseProp.scale.setScalar(1.22);
+            const mx = THREE.MathUtils.lerp(throwSpot.x, targetPos[0], p);
+            const mz = THREE.MathUtils.lerp(throwSpot.z, targetPos[2], p);
+            const my = THREE.MathUtils.lerp(1.3, targetPos[1] + 0.92, p) + Math.sin(p * Math.PI) * 1.1;
+            this.mouseProp.position.set(mx, my, mz);
+            this.mouseProp.rotation.set(p * Math.PI * 3.5, Math.atan2(targetPos[0] - throwSpot.x, targetPos[2] - throwSpot.z), 0);
+            this.mouseTailPivot.rotation.y = Math.sin(elapsed * 32) * 0.65;
+          } else if (f.elapsed < hopDur + windupDur + flightDur + panicDur) {
+            const p = (f.elapsed - hopDur - windupDur - flightDur) / panicDur;
+            attRig.root.position.copy(throwSpot);
+            attRig.root.lookAt(targetPos[0], 0.6, targetPos[2]);
+            attRig.bodyPivot.position.y = Math.abs(Math.sin(elapsed * 14)) * 0.1;
+
+            if (!f.impactFired) {
+              f.impactFired = true;
+              teahouseAudio.playStartleJump();
+              this.cameraTrauma = 0.34;
+              this.dizzyTimers.set(`seat:${f.targetLocalSeat}`, 2.0);
+              this.spawnComicStarburst(new THREE.Vector3(targetPos[0], targetPos[1] + 1.1, targetPos[2]), 0xff8a3d);
+            }
+            tgtRig.bodyPivot.position.y = Math.sin(Math.min(1, p * 1.35) * Math.PI) * 0.88;
+            tgtRig.torsoGroup.rotation.x = 0.35;
+            tgtRig.leftEar.rotation.x = -0.8;
+            tgtRig.rightEar.rotation.x = -0.8;
+            tgtRig.leftArm.rotation.set(-1.95 + Math.sin(elapsed * 28) * 0.4, 0, 0.45);
+            tgtRig.rightArm.rotation.set(-1.95 - Math.sin(elapsed * 28) * 0.4, 0, -0.45);
+            tgtRig.tailPivot.rotation.x = -0.95;
+            tgtRig.angerMark.visible = true;
+
+            this.mouseProp.visible = true;
+            const outDir = new THREE.Vector3(targetPos[0], 0, targetPos[2]).normalize();
+            const sideDir = new THREE.Vector3(-outDir.z, 0, outDir.x);
+            const scurryDist = 0.22 + p * 1.3;
+            const zig = Math.sin(p * Math.PI * 5) * 0.26;
+            this.mouseProp.position.set(
+              targetPos[0] + outDir.x * scurryDist + sideDir.x * zig,
+              p < 0.24 ? THREE.MathUtils.lerp(targetPos[1] + 0.85, 0.11, p / 0.24) : 0.11 + Math.abs(Math.sin(elapsed * 24)) * 0.05,
+              targetPos[2] + outDir.z * scurryDist + sideDir.z * zig,
+            );
+            this.mouseProp.rotation.set(0, Math.atan2(outDir.x, outDir.z), 0);
+            this.mouseProp.scale.setScalar(p > 0.72 ? 1.22 * (1 - (p - 0.72) / 0.28) : 1.22);
+            this.mouseTailPivot.rotation.y = Math.sin(elapsed * 32) * 0.65;
+          } else if (f.elapsed < total) {
+            const p = (f.elapsed - hopDur - windupDur - flightDur - panicDur) / returnDur;
+            attRig.root.position.set(
+              THREE.MathUtils.lerp(throwSpot.x, home.x, p),
+              home.y * p + Math.sin(p * Math.PI) * 0.26,
+              THREE.MathUtils.lerp(throwSpot.z, home.z, p),
+            );
+            attRig.root.lookAt(home.x, home.y, home.z);
+          } else {
+            attRig.root.position.copy(home);
+            this.activeFights.splice(idx, 1);
+          }
+          continue;
+        }
+
+        const homeR = Math.hypot(home.x, home.z);
+        const strikeR = 2.52;
+        const hopDur = 0.24;
+        const dashDur = Math.max(0.55, Math.min(1.05, Math.abs(deltaAngle) * 0.45 + 0.42));
+        const strikeDur = 0.62;
+        const returnDur = Math.max(0.55, dashDur * 0.85);
+        const total = hopDur + dashDur + strikeDur + returnDur;
+
+        if (f.elapsed < hopDur) {
+          const p = f.elapsed / hopDur;
+          attRig.angerMark.visible = true;
+          attRig.root.position.set(home.x, home.y * (1 - p) + Math.sin(p * Math.PI) * 0.25, home.z);
+          attRig.root.lookAt(targetPos[0], attRig.root.position.y, targetPos[2]);
+        } else if (f.elapsed < hopDur + dashDur) {
+          const p = (f.elapsed - hopDur) / dashDur;
+          const a = startAngle + deltaAngle * p;
+          const r = THREE.MathUtils.lerp(homeR, strikeR, p) + Math.sin(p * Math.PI) * 0.26;
+          attRig.root.position.set(Math.sin(a) * r, 0.02 + Math.abs(Math.sin(f.elapsed * 20)) * 0.06, Math.cos(a) * r);
+          attRig.torsoGroup.rotation.x = 0.34;
+          attRig.root.lookAt(targetPos[0], 0.3, targetPos[2]);
+          attRig.leftLeg.rotation.x = Math.sin(f.elapsed * 18) * 0.65;
+          attRig.rightLeg.rotation.x = -Math.sin(f.elapsed * 18) * 0.65;
+          attRig.leftArm.rotation.x = -0.6 + Math.sin(f.elapsed * 18) * 0.45;
+          attRig.rightArm.rotation.x = -0.6 - Math.sin(f.elapsed * 18) * 0.45;
+          if (f.elapsed - f.lastStepTime > 0.16) {
+            f.lastStepTime = f.elapsed;
+            teahouseAudio.playPawStep();
+          }
+        } else if (f.elapsed < hopDur + dashDur + strikeDur) {
+          const p = (f.elapsed - hopDur - dashDur) / strikeDur;
+          const a = startAngle + deltaAngle;
+          attRig.root.position.set(Math.sin(a) * strikeR, 0.06, Math.cos(a) * strikeR);
+          attRig.root.lookAt(targetPos[0], 0.6, targetPos[2]);
+          attRig.torsoGroup.rotation.x = 0.18;
+
+          if (outcome === 'blocked') {
+            if (!f.impactFired && p > 0.15) {
+              f.impactFired = true;
+              teahouseAudio.playBlockParry();
+              this.spawnComicStarburst(
+                this._v2.set(targetPos[0], 1.62, targetPos[2]),
+                0x63d2ff,
+              );
+            }
+            tgtRig.leftArm.rotation.set(-1.45, 0.45, -0.5);
+            tgtRig.rightArm.rotation.set(-1.45, -0.45, 0.5);
+            attRig.bodyPivot.position.z = -Math.sin(p * Math.PI) * 0.25;
+          } else if (move === 'table_punch') {
+            attRig.rightArm.rotation.set(-1.95 + Math.sin(p * Math.PI) * 1.45, 0, -0.35);
+            if (!f.impactFired && p > 0.3) {
+              f.impactFired = true;
+              teahouseAudio.playSlap(1.1);
+              this.cameraTrauma = 0.42;
+              this.dizzyTimers.set(`seat:${f.targetLocalSeat}`, 2.4);
+              this.spawnComicStarburst(this._v2.set(targetPos[0], 1.66, targetPos[2]), 0xffd147);
+            }
+            if (p > 0.3) {
+              const recoil = Math.sin(((p - 0.3) / 0.7) * Math.PI);
+              tgtRig.torsoGroup.rotation.x = -recoil * 0.45;
+              tgtRig.headGroup.rotation.y = recoil * 0.55;
+            }
+          } else if (move === 'tea_splash') {
+            attRig.rightArm.rotation.set(-1.15, 0, -0.5 + Math.sin(p * Math.PI) * 0.8);
+            if (!f.impactFired && p > 0.22) {
+              f.impactFired = true;
+              teahouseAudio.playTeaSplash();
+              this.cupTipTimers[f.targetLocalSeat] = 3.2;
+              this.wetTimers.set(`seat:${f.targetLocalSeat}`, 2.5);
+              const cup = teacups[f.targetLocalSeat];
+              if (cup) {
+                this.spawnTeaSplash(cup.position, this._v2.set(targetPos[0], 1.64, targetPos[2]));
+              }
+            }
+          }
+        } else if (f.elapsed < total) {
+          const p = (f.elapsed - hopDur - dashDur - strikeDur) / returnDur;
+          const a = startAngle + deltaAngle * (1 - p);
+          const r = THREE.MathUtils.lerp(strikeR, homeR, p);
+          const hopY = p > 0.75 ? home.y * ((p - 0.75) / 0.25) + Math.sin(((p - 0.75) / 0.25) * Math.PI) * 0.26 : 0.02;
+          attRig.root.position.set(Math.sin(a) * r, hopY, Math.cos(a) * r);
+          attRig.root.lookAt(home.x, hopY + 0.2, home.z);
+          attRig.torsoGroup.rotation.x = 0.16;
+          attRig.leftLeg.rotation.x = Math.sin(f.elapsed * 18) * 0.55;
+          attRig.rightLeg.rotation.x = -Math.sin(f.elapsed * 18) * 0.55;
+        } else {
+          attRig.root.position.copy(home);
+          this.activeFights.splice(idx, 1);
+        }
+        continue;
+      }
+
+      // Fallback cleanup
+      if (f.elapsed > 2.2) {
+        this.activeFights.splice(idx, 1);
+      }
+    }
+
+    // ==================== UPDATE DUST CLOUD SPHERE ====================
+    if (this.dustTimer > 0) {
+      this.dustTimer = Math.max(0, this.dustTimer - dt);
+      this.dustCloudGroup.visible = true;
+      this.dustCloudGroup.rotation.y = elapsed * 4.5;
+      this.dustPuffs.forEach((p, i) => {
+        const s = 0.72 + Math.sin(elapsed * 14 + i * 1.1) * 0.24;
+        p.scale.setScalar(s);
+      });
+      this.dustLimbs.forEach((lm, i) => {
+        const a = elapsed * 6.5 + i * 1.05;
+        const r = 0.62 + Math.sin(elapsed * 16 + i) * 0.24;
+        lm.position.set(Math.cos(a) * r, Math.sin(elapsed * 12 + i) * 0.35, Math.sin(a) * r);
+        lm.rotation.set(a, a * 0.7, elapsed * 8);
+      });
+      this.dustSymbols.forEach((sp, i) => {
+        const a = elapsed * 4 + i * 1.3;
+        sp.position.set(Math.cos(a) * 0.95, 0.55 + Math.sin(elapsed * 8 + i) * 0.35, Math.sin(a) * 0.95);
+      });
+    } else {
+      this.dustCloudGroup.visible = false;
+    }
+
+    // ==================== UPDATE SPLASH / CONFETTI PARTICLES ====================
+    for (const p of this.splashPool) {
+      if (p.life <= 0) continue;
+      p.life += dt;
+      if (p.life >= p.maxLife) {
+        p.life = 0;
+        p.mesh.visible = false;
+        continue;
+      }
+      p.vy -= 6.8 * dt;
+      p.mesh.position.x += p.vx * dt;
+      p.mesh.position.y += p.vy * dt;
+      p.mesh.position.z += p.vz * dt;
+      const scale = 1 - p.life / p.maxLife;
+      p.mesh.scale.setScalar(Math.max(0.15, scale));
+    }
+
+    // ==================== UPDATE COMIC STARBURSTS ====================
+    for (let i = this.comicBursts.length - 1; i >= 0; i--) {
+      const b = this.comicBursts[i];
+      b.life += dt;
+      if (b.life >= b.maxLife) {
+        this.scene.remove(b.group);
+        b.group.traverse((obj) => {
+          if ((obj as THREE.Mesh).isMesh) {
+            const m = obj as THREE.Mesh;
+            m.geometry.dispose();
+            (m.material as THREE.Material).dispose();
+          }
+        });
+        this.comicBursts.splice(i, 1);
+        continue;
+      }
+      const p = b.life / b.maxLife;
+      const s = 0.4 + Math.sin(p * Math.PI) * 1.15;
+      b.group.scale.setScalar(s);
+      b.group.lookAt(camera.position);
+    }
+  }
+}

@@ -1,0 +1,260 @@
+{
+  "users": [
+    {
+      "id": "u_83606613f68ff956",
+      "username": "yuelu_cat1",
+      "passwordSalt": "afd3103b5a1d147bff3dbc8ddba84a93",
+      "passwordHash": "b7a6e0e794b5b7f8f72ecf1c9897894650e2c8aa1b93df63216c81a3bc4089d20c07a6e9e2f97803c339502d9d893ecf8d430c237fe04e849f0784c92140ddd1",
+      "catConfig": {
+        "name": "岳麓霸王猫",
+        "breed": "orange",
+        "pattern": "tuxedo",
+        "blush": true,
+        "isWhiteMold": false,
+        "colors": {
+          "body": "#d4c3aa",
+          "belly": "#f5efe4",
+          "ears": "#bda98e",
+          "innerEars": "#e8b5b2",
+          "limbs": "#d4c3aa",
+          "paws": "#faf6ee",
+          "pads": "#f0a4ab",
+          "tail": "#beab90",
+          "eyes": "#c98829",
+          "outfitPrimary": "#a13b35",
+          "outfitTrim": "#ead087"
+        },
+        "paintStrokes": []
+      },
+      "stats": {
+        "gamesPlayed": 0,
+        "wins": 0,
+        "daHuWins": 0,
+        "totalScore": 0,
+        "fightsStarted": 1,
+        "parriesWon": 0
+      },
+      "createdAt": "2026-12-22T11:18:46.301Z",
+      "isAdmin": true
+    },
+    {
+      "id": "u_demo_37e0108f",
+      "username": "岳麓茶客",
+      "passwordSalt": "239c9f6ff51ac0a6126ea14433d81649",
+      "passwordHash": "8d7607600da952e5dea680ff923205b98f8644186d3e3c59d1db41fe93e3d6549c15b8bdbb891a6f5687adecf087fe477306fb3dd41d862d54048ca0799e24c1",
+      "catConfig": {
+        "name": "岳麓橘座",
+        "breed": "orange",
+        "pattern": "tabby",
+        "blush": true,
+        "isWhiteMold": false,
+        "colors": {
+          "body": "#e59442",
+          "belly": "#faf1e1",
+          "ears": "#d87d2e",
+          "innerEars": "#f3b0a6",
+          "limbs": "#e59442",
+          "paws": "#fbf5ea",
+          "pads": "#f29ea3",
+          "tail": "#d67c2c",
+          "eyes": "#c87a1d",
+          "outfitPrimary": "#9e2622",
+          "outfitTrim": "#d8b05c"
+        },
+        "paintStrokes": []
+      },
+      "stats": {
+        "gamesPlayed": 5,
+        "wins": 1,
+        "daHuWins": 0,
+        "totalScore": -52,
+        "fightsStarted": 2,
+        "parriesWon": 0
+      },
+      "createdAt": "2026-12-22T11:24:59.883Z",
+      "isAdmin": true
+    },
+    {
+      "id": "u_e4393ff28ecaae5e",
+      "username": "xiaojun",
+      "passwordSalt": "5c5b3a0136177d462ccc26c101a9fe5a",
+      "passwordHash": "4a0ef6b65ee044c45f278b534827e7da710eb89cc40726dd74c2548bd1151bb88a93573468646b629b4ddbb00e97a2354953f6650ca7ad3b2a570e0bd95e9c68",
+      "catConfig": {
+        "name": "小俊",
+        "breed": "siamese",
+        "pattern": "point",
+        "blush": false,
+        "isWhiteMold": false,
+        "colors": {
+          "body": "#ebe0cc",
+          "belly": "#f5ede0",
+          "ears": "#3a2c26",
+          "innerEars": "#8b7068",
+          "limbs": "#4a3830",
+          "paws": "#332520",
+          "pads": "#5b4540",
+          "tail": "#352722",
+          "eyes": "#3a8ad9",
+          "outfitPrimary": "#253d63",
+          "outfitTrim": "#d9b96f"
+        },
+        "paintStrokes": []
+      },
+      "stats": {
+        "gamesPlayed": 5,
+        "wins": 1,
+        "daHuWins": 1,
+        "totalScore": -86,
+        "fightsStarted": 21,
+        "parriesWon": 0
+      },
+      "createdAt": "2026-12-22T11:30:37.019Z",
+      "isAdmin": false
+    }
+  ],
+  "inviteCodes": [
+    {
+      "code": "YL-EFARJ3",
+      "used": false,
+      "isPreset": false
+    },
+    {
+      "code": "YUELU-2026",
+      "used": true,
+      "isPreset": true,
+      "usedBy": "yuelu_cat1",
+      "usedAt": "2026-12-22T11:18:46.301Z"
+    },
+    {
+      "code": "CHANGSHA-888",
+      "used": true,
+      "isPreset": true,
+      "usedBy": "xiaojun",
+      "usedAt": "2026-12-22T11:30:37.019Z"
+    },
+    {
+      "code": "MAHJONG-CAT1",
+      "used": false,
+      "isPreset": true
+    },
+    {
+      "code": "MAHJONG-CAT2",
+      "used": false,
+      "isPreset": true
+    },
+    {
+      "code": "MAHJONG-CAT3",
+      "used": false,
+      "isPreset": true
+    },
+    {
+      "code": "TEAHOUSE-VIP",
+      "used": false,
+      "isPreset": true
+    }
+  ],
+  "sessions": [
+    {
+      "token": "8dab386a35f515b0986271993dfc3eeb3a07da77bb5685af671849022ad213d4",
+      "userId": "u_83606613f68ff956",
+      "createdAt": 1797938326301,
+      "expiresAt": 1799147926301
+    },
+    {
+      "token": "fd680486073cc663f07224bdd755bc6b34232fc83420e93c306972c9e6f25c9c",
+      "userId": "u_demo_37e0108f",
+      "createdAt": 1797938699883,
+      "expiresAt": 1799148299883
+    },
+    {
+      "token": "b2899e79fc67e4d8456b8b086bdc03ae60bf603cb4b54477b1cb65b3a8318bf8",
+      "userId": "u_demo_37e0108f",
+      "createdAt": 1797939230172,
+      "expiresAt": 1799148830172
+    },
+    {
+      "token": "17cf5ee072a9dcc4021eae5f6995db12c028c193e8585d387ead3b1d9b418f00",
+      "userId": "u_demo_37e0108f",
+      "createdAt": 1797939327709,
+      "expiresAt": 1799148927709
+    },
+    {
+      "token": "4b462d4b3b7ecb1888e2de5ec44037360f4ea0790661ca119a814392ca4d0f92",
+      "userId": "u_demo_37e0108f",
+      "createdAt": 1797939688170,
+      "expiresAt": 1799149288170
+    },
+    {
+      "token": "7e47f85e7a266b47d59fe5608ac8de738e629a70ad571908bfb2e1df1968bfde",
+      "userId": "u_demo_37e0108f",
+      "createdAt": 1797940162645,
+      "expiresAt": 1799149762645
+    },
+    {
+      "token": "c80fc4336cac492ee86a298a28f4b82981a8c8e0aac3cdd517c767f7d9a2a0d8",
+      "userId": "u_demo_37e0108f",
+      "createdAt": 1797940713784,
+      "expiresAt": 1799150313784
+    },
+    {
+      "token": "427567f68a0976103e4b401aa2949466651eb86036bc947be91ddc30dec2b990",
+      "userId": "u_e4393ff28ecaae5e",
+      "createdAt": 1797940754306,
+      "expiresAt": 1799150354306
+    },
+    {
+      "token": "10dd9f5b32f54b554853796846754f25cfefb48953e287304ec4409fccef9f63",
+      "userId": "u_demo_37e0108f",
+      "createdAt": 1797941065430,
+      "expiresAt": 1799150665430
+    },
+    {
+      "token": "c44e7069c4cfd8ece17ec240d20a40e72da86eaf4fb1daed2deec766e701738b",
+      "userId": "u_demo_37e0108f",
+      "createdAt": 1797941154222,
+      "expiresAt": 1799150754222
+    },
+    {
+      "token": "9e701d80e3136fdcd365e04a390a83689ea9afe48f121de7636e14f61a9004fc",
+      "userId": "u_demo_37e0108f",
+      "createdAt": 1797941397120,
+      "expiresAt": 1799150997120
+    },
+    {
+      "token": "e3986637f2e0ae57fb3b871afcf40cd39e413a9f1d4b58028957169a78e760a2",
+      "userId": "u_demo_37e0108f",
+      "createdAt": 1797942864676,
+      "expiresAt": 1799152464676
+    },
+    {
+      "token": "2fb251867b42615d849119968d79670772aa5ab63597f51fb5f5fb547d97595a",
+      "userId": "u_demo_37e0108f",
+      "createdAt": 1797943560586,
+      "expiresAt": 1799153160586
+    },
+    {
+      "token": "64960eca4c805316cd01ab23c109d2a5bb3885399e6bc6f4b70db7af43862344",
+      "userId": "u_demo_37e0108f",
+      "createdAt": 1797943696542,
+      "expiresAt": 1799153296542
+    },
+    {
+      "token": "dc53bae66a6acffc20a12c8bbf1de793d18802d41c789a669a44ad1945b6cf33",
+      "userId": "u_demo_37e0108f",
+      "createdAt": 1797946240043,
+      "expiresAt": 1799155840043
+    },
+    {
+      "token": "f1dfa07f703f771c978c34c738fea8d1187b6467eb4a819c50caffe97c2a2500",
+      "userId": "u_demo_37e0108f",
+      "createdAt": 1797946427410,
+      "expiresAt": 1799156027410
+    },
+    {
+      "token": "df8b757aba3b014eed38dc81850299b532aee67e45d0cdc4d7980e7a82f16fdc",
+      "userId": "u_demo_37e0108f",
+      "createdAt": 1797947553816,
+      "expiresAt": 1799157153816
+    }
+  ]
+}

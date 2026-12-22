@@ -1,0 +1,217 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ==================== GLOBAL DEFAULT-DENY SAFETY NET ====================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ==================== PHASE 3: HARDENED GLOBAL PRIMITIVES ====================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidMatchId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        request.auth.token.email == '1399772300@qq.com'
+      );
+    }
+
+    // ==================== VALIDATION BLUEPRINTS (SYNCED WITH firebase-blueprint.json) ====================
+    function isValidHexColor(val) {
+      return val is string && val.size() == 7 && val.matches('^#[0-9a-fA-F]{6}$');
+    }
+
+    function isValidCatColors(colors) {
+      return colors is map
+        && colors.keys().hasAll([
+          'body', 'belly', 'ears', 'innerEars', 'limbs', 'paws', 'pads', 'tail', 'eyes', 'outfitPrimary', 'outfitTrim'
+        ])
+        && colors.keys().hasOnly([
+          'body', 'belly', 'ears', 'innerEars', 'limbs', 'paws', 'pads', 'tail', 'eyes', 'outfitPrimary', 'outfitTrim'
+        ])
+        && isValidHexColor(colors.body)
+        && isValidHexColor(colors.belly)
+        && isValidHexColor(colors.ears)
+        && isValidHexColor(colors.innerEars)
+        && isValidHexColor(colors.limbs)
+        && isValidHexColor(colors.paws)
+        && isValidHexColor(colors.pads)
+        && isValidHexColor(colors.tail)
+        && isValidHexColor(colors.eyes)
+        && isValidHexColor(colors.outfitPrimary)
+        && isValidHexColor(colors.outfitTrim);
+    }
+
+    function isValidCatConfig(cfg) {
+      return cfg is map
+        && cfg.keys().hasAll(['breed', 'name', 'pattern', 'blush', 'isWhiteMold', 'colors', 'paintStrokes'])
+        && cfg.keys().hasOnly(['breed', 'name', 'pattern', 'blush', 'isWhiteMold', 'colors', 'paintStrokes'])
+        && cfg.breed is string
+        && cfg.breed.size() >= 1 && cfg.breed.size() <= 32
+        && cfg.breed in ['orange', 'siamese', 'ragdoll', 'american_shorthair', 'sphynx']
+        && cfg.name is string
+        && cfg.name.size() >= 1 && cfg.name.size() <= 20
+        && cfg.pattern is string
+        && cfg.pattern.size() >= 1 && cfg.pattern.size() <= 24
+        && cfg.pattern in ['solid', 'tabby', 'calico', 'cow', 'point', 'tuxedo']
+        && cfg.blush is bool
+        && cfg.isWhiteMold is bool
+        && isValidCatColors(cfg.colors)
+        && cfg.paintStrokes is list
+        && cfg.paintStrokes.size() <= 40
+        && (cfg.paintStrokes.size() == 0 || cfg.paintStrokes[0] is map);
+    }
+
+    function isValidStats(st) {
+      return st is map
+        && st.keys().hasAll(['gamesPlayed', 'wins', 'daHuWins', 'totalScore', 'fightsStarted', 'parriesWon'])
+        && st.keys().hasOnly(['gamesPlayed', 'wins', 'daHuWins', 'totalScore', 'fightsStarted', 'parriesWon'])
+        && st.gamesPlayed is int && st.gamesPlayed >= 0 && st.gamesPlayed <= 1000000
+        && st.wins is int && st.wins >= 0 && st.wins <= 1000000
+        && st.daHuWins is int && st.daHuWins >= 0 && st.daHuWins <= 1000000
+        && st.totalScore is int && st.totalScore >= -9999999 && st.totalScore <= 9999999
+        && st.fightsStarted is int && st.fightsStarted >= 0 && st.fightsStarted <= 1000000
+        && st.parriesWon is int && st.parriesWon >= 0 && st.parriesWon <= 1000000;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data is map
+        && data.keys().hasAll(['uid', 'displayName', 'catConfig', 'stats', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'catConfig', 'stats', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.displayName is string
+        && data.displayName.size() >= 1 && data.displayName.size() <= 40
+        && isValidCatConfig(data.catConfig)
+        && isValidStats(data.stats)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMatchHistory(data, userId, matchId) {
+      return data is map
+        && data.keys().hasAll([
+          'matchId', 'ownerId', 'roomCode', 'roundNumber', 'won', 'daHu', 'scoreDelta', 'fanSummary', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'matchId', 'ownerId', 'roomCode', 'roundNumber', 'won', 'daHu', 'scoreDelta', 'fanSummary', 'createdAt'
+        ])
+        && isValidMatchId(data.matchId)
+        && data.matchId == matchId
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.roomCode is string
+        && data.roomCode.size() >= 2 && data.roomCode.size() <= 16
+        && data.roomCode.matches('^[A-Z0-9]+$')
+        && data.roundNumber is int && data.roundNumber >= 1 && data.roundNumber <= 100
+        && data.won is bool
+        && data.daHu is bool
+        && data.scoreDelta is int && data.scoreDelta >= -10000 && data.scoreDelta <= 10000
+        && data.fanSummary is string && data.fanSummary.size() <= 120
+        && data.createdAt is timestamp;
+    }
+
+    // ==================== COLLECTION: /admins/{userId} ====================
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if false;
+      allow create, update, delete: if false;
+    }
+
+    // ==================== COLLECTION: /users/{userId} ====================
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isSignedIn() && (existing().uid == request.auth.uid || isAdmin());
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            isVerifiedOwner(userId) && (
+              // Action 1: Update displayName and/or 3D cat customization
+              incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'catConfig', 'updatedAt']) ||
+              // Action 2: Update catConfig only
+              incoming().diff(existing()).affectedKeys().hasOnly(['catConfig', 'updatedAt']) ||
+              // Action 3: Record completed match statistics
+              incoming().diff(existing()).affectedKeys().hasOnly(['stats', 'updatedAt'])
+            )
+          )
+        );
+
+      allow delete: if isValidId(userId) && isAdmin();
+
+      // ==================== SUBCOLLECTION: /users/{userId}/matchHistory/{matchId} ====================
+      match /matchHistory/{matchId} {
+        allow get: if isValidId(userId) && isValidMatchId(matchId) && (isOwner(userId) || isAdmin());
+        allow list: if isSignedIn() && (
+          (request.auth.uid == userId && existing().ownerId == request.auth.uid) ||
+          isAdmin()
+        );
+
+        // Master Gate: verify parent /users/{userId} exists and belongs to request.auth.uid
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidMatchId(matchId)
+          && isValidMatchHistory(incoming(), userId, matchId)
+          && incoming().ownerId == request.auth.uid
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && get(/databases/$(database)/documents/users/$(userId)).data.uid == request.auth.uid;
+
+        // Terminal record: immutable to regular users; admin override preserved
+        allow update: if isAdmin()
+          && isValidId(userId)
+          && isValidMatchId(matchId)
+          && isValidMatchHistory(incoming(), userId, matchId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().matchId == existing().matchId
+          && incoming().createdAt == existing().createdAt;
+
+        allow delete: if isValidId(userId) && isValidMatchId(matchId) && (isVerifiedOwner(userId) || isAdmin());
+      }
+    }
+  }
+}
