@@ -1680,9 +1680,15 @@ export class MahjongSceneController {
         .intersectObjects(visibleHandGroups, true)
         .filter((h) => this.isNodeTrulyVisible(h.object));
       if (hits.length > 0) {
+        // tile_face 自身带有用于悬停高亮的 handKey，必须沿父链上溯到携带完整 tileCode/index/isDrawn 的手牌 Group
         let obj: THREE.Object3D | null = hits[0].object;
-        while (obj && !obj.userData.handKey) obj = obj.parent;
-        if (obj && obj.userData.handKey) {
+        while (obj && obj.userData.tileCode === undefined) obj = obj.parent;
+        if (
+          obj &&
+          typeof obj.userData.handKey === 'string' &&
+          Number.isInteger(obj.userData.tileCode) &&
+          Number.isInteger(obj.userData.index)
+        ) {
           const mySeatPlayer = this.roomState.players[this.roomState.viewerSeat];
           if (
             this.roomState.turnPhase === 'haidi' ||
