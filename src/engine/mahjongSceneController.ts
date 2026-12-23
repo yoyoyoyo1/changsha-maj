@@ -34,6 +34,13 @@ export interface ProjectedLabel {
   isTurn?: boolean;
 }
 
+export interface ProjectedHandTileAnchor {
+  key: string;
+  code: TileCode;
+  x: number;
+  y: number;
+}
+
 export interface SceneCallbacks {
   onSelectHandTile: (tileIndex: number, tileCode: TileCode, isDrawnSlot: boolean) => void;
   onCancelSelection?: () => void;
@@ -42,6 +49,9 @@ export interface SceneCallbacks {
   onClickSpectatorCat: (spectatorId: string, screenX: number, screenY: number) => void;
   onSpectatorMoveEmit: (x: number, z: number, rotY: number, jumping: boolean) => void;
   onLabelsProjected: (labels: ProjectedLabel[]) => void;
+  onHandTopProjected?: (bottomPx: number | null) => void;
+  onHandTilesProjected?: (anchors: ProjectedHandTileAnchor[]) => void;
+  onHoverHandTile?: (handKey: string | null) => void;
 }
 
 export interface SceneRenderStats {
@@ -174,6 +184,7 @@ export class MahjongSceneController {
   private myUserId: string | null = null;
   private selectedHandKey: string | null = null;
   private hoveredHandKey: string | null = null;
+  private lastNotifiedHoverKey: string | null = null;
   private lastAnimIdSeen = -1;
   private lastDiscardId = -1;
   private lastDiscardAt = 0;
@@ -191,6 +202,9 @@ export class MahjongSceneController {
   private discardAnimTimers: [number, number, number, number] = [0, 0, 0, 0];
   private meldAnimTimers: [number, number, number, number] = [0, 0, 0, 0];
   private isPortrait = false;
+  private lastHandActionBottom: number | null = null;
+  private lastHandAnchorsKey = '';
+  private tingMarkerActive = false;
   private activePointers = new Set<number>();
   private pointerDownInfo: { id: number; x: number; y: number } | null = null;
 
@@ -646,7 +660,15 @@ export class MahjongSceneController {
   }
 
   setSelectedHandKey(key: string | null): void {
+    if (this.selectedHandKey === key) return;
     this.selectedHandKey = key;
+    this.lastLabelEmit = 0;
+  }
+
+  setTingMarkersVisible(active: boolean): void {
+    if (this.tingMarkerActive === active) return;
+    this.tingMarkerActive = active;
+    this.lastLabelEmit = 0;
   }
 
   setVirtualStick(x: number, y: number): void {
@@ -1534,10 +1556,18 @@ export class MahjongSceneController {
     this.highlighted = null;
   }
 
+  private setHoveredHandKey(key: string | null): void {
+    this.hoveredHandKey = key;
+    if (this.lastNotifiedHoverKey !== key) {
+      this.lastNotifiedHoverKey = key;
+      this.callbacks.onHoverHandTile?.(key);
+    }
+  }
+
   private clearHover = () => {
     cancelAnimationFrame(this.hoverFrame);
     this.hoverFrame = 0;
-    this.hoveredHandKey = null;
+    this.setHoveredHandKey(null);
     this.hoverTip.style.display = 'none';
     this.renderer.domElement.style.cursor = 'default';
     this.clearSameTileHighlights();
@@ -1592,7 +1622,7 @@ export class MahjongSceneController {
       if (hand) {
         this.hoverTip.style.display = 'none';
         const matchEntry = this.handTileMeshes.find((h) => h.mesh.userData.handKey === handKey);
-        this.hoveredHandKey = matchEntry?.playable ? (handKey ?? null) : null;
+        this.setHoveredHandKey(matchEntry?.playable ? (handKey ?? null) : null);
         this.renderer.domElement.style.cursor = matchEntry?.playable ? 'pointer' : 'not-allowed';
 
         if (this.sameTileHighlightEnabled) {
@@ -1618,7 +1648,7 @@ export class MahjongSceneController {
           }
         }
       } else {
-        this.hoveredHandKey = null;
+        this.setHoveredHandKey(null);
         this.renderer.domElement.style.cursor = 'default';
         this.clearSameTileHighlights();
         // 显示高清真实 2D 麻将牌预览（自动避开边缘与底部操作区）
@@ -2168,6 +2198,113 @@ export class MahjongSceneController {
     }
   }
 
+  private clearHandProjections(): void {
+    if (this.lastHandActionBottom !== null) {
+      this.lastHandActionBottom = null;
+      this.callbacks.onHandTopProjected?.(null);
+    }
+    if (this.lastHandAnchorsKey) {
+      this.lastHandAnchorsKey = '';
+      this.callbacks.onHandTilesProjected?.([]);
+    }
+  }
+
+  private emitHandActionAnchor(w: number, h: number): void {
+    const state = this.roomState;
+    if (!state || state.phase !== 'playing' || state.viewerRole !== 'player') {
+      this.clearHandProjections();
+      return;
+    }
+
+    const tilt = this.getTargetHandTiltX();
+    const cosT = Math.cos(tilt);
+    const sinT = Math.sin(tilt);
+    let minScreenY = h;
+    const anchors: ProjectedHandTileAnchor[] = [];
+    let anchorsKey = '';
+
+    if (this.handTileMeshes.length > 0) {
+      for (let i = 0; i < this.handTileMeshes.length; i++) {
+        const entry = this.handTileMeshes[i];
+        const scale = entry.mesh.scale.y || 1;
+        const hh = (this.tilePool.tileH * scale) / 2;
+        const hd = (this.tilePool.tileD * scale) / 2;
+        const px = entry.mesh.position.x;
+        const baseY = entry.baseY;
+        const pz = entry.mesh.position.z;
+        const key = (entry.mesh.userData.handKey as string) ?? `h:${i}`;
+        const lift = key === this.selectedHandKey ? 0.068 : 0;
+
+        let tileMinY = h;
+        let tileCenterX = 0;
+        let tileVisible = false;
+
+        for (let k = 0; k < 2; k++) {
+          const sz = k === 0 ? -hd : hd;
+          const dy = hh * cosT - sz * sinT;
+          const dz = hh * sinT + sz * cosT;
+
+          // 基准静态高度用于操作栏，避免点选/悬停牌时操作栏上下抖动
+          this._proj.set(px, baseY + dy, pz + dz);
+          this._proj.project(this.camera);
+          if (this._proj.z >= -1 && this._proj.z <= 1) {
+            const syBase = (-(this._proj.y - 1) / 2) * h;
+            if (syBase < minScreenY) minScreenY = syBase;
+          }
+
+          // 单张牌头顶标记跟随选中抬升
+          this._proj.set(px, baseY + lift + dy, pz + dz);
+          this._proj.project(this.camera);
+          if (this._proj.z >= -1 && this._proj.z <= 1) {
+            const sy = (-(this._proj.y - 1) / 2) * h;
+            if (sy < tileMinY) {
+              tileMinY = sy;
+              tileCenterX = ((this._proj.x + 1) / 2) * w;
+              tileVisible = true;
+            }
+          }
+        }
+
+        if (tileVisible && entry.playable) {
+          const qx = Math.round(tileCenterX / 2) * 2;
+          const qy = Math.round(tileMinY / 2) * 2;
+          anchors.push({ key, code: entry.code, x: qx, y: qy });
+          anchorsKey += `${key}:${entry.code}:${qx},${qy}|`;
+        }
+      }
+    } else {
+      const frontScale = HAND_SCALE_MAP[this.handScalePreset] ?? 1.05;
+      const activeScale = this.isPortrait ? Math.min(frontScale, 0.92) : frontScale;
+      const baseY = this.teahouse.tableTopY + this.tilePool.tileH * activeScale * 0.58;
+      const hh = (this.tilePool.tileH * activeScale) / 2;
+      const hd = (this.tilePool.tileD * activeScale) / 2;
+      this._proj.set(0, baseY + hh * cosT - hd * sinT, 0.996 + hh * sinT + hd * cosT);
+      this._proj.project(this.camera);
+      if (this._proj.z >= -1 && this._proj.z <= 1) {
+        minScreenY = (-(this._proj.y - 1) / 2) * h;
+      }
+    }
+
+    if (this.lastHandAnchorsKey !== anchorsKey) {
+      this.lastHandAnchorsKey = anchorsKey;
+      this.callbacks.onHandTilesProjected?.(anchors);
+    }
+
+    if (minScreenY >= h) return;
+
+    const baseGap = Math.round(Math.max(10, Math.min(18, h * 0.016)));
+    const gapPx = baseGap + (this.tingMarkerActive ? 20 : 0);
+    const rawBottom = Math.round(h - minScreenY + gapPx);
+    const minBottom = Math.round(h * 0.16);
+    const maxBottom = Math.round(Math.min(h * 0.58, Math.max(minBottom, h - 110)));
+    const clamped = Math.max(minBottom, Math.min(maxBottom, rawBottom));
+    const quantized = Math.round(clamped / 2) * 2;
+    if (this.lastHandActionBottom !== quantized) {
+      this.lastHandActionBottom = quantized;
+      this.callbacks.onHandTopProjected?.(quantized);
+    }
+  }
+
   /**
    * 仅投影方言吐槽气泡与观战者头顶标；对局中四家玩家名牌改由 HUD 统一稳健锚定，
    * 彻底杜绝名牌重复、抖动及遮挡猫咪脸部/耳朵的问题！
@@ -2176,11 +2313,14 @@ export class MahjongSceneController {
     if (this.mode !== 'game' || !this.roomState) {
       if (this.labelKey) this.callbacks.onLabelsProjected([]);
       this.labelKey = '';
+      this.clearHandProjections();
       return;
     }
 
+    this.camera.updateMatrixWorld();
     const w = this.container.clientWidth || window.innerWidth;
     const h = this.container.clientHeight || window.innerHeight;
+    this.emitHandActionAnchor(w, h);
     const labels: ProjectedLabel[] = [];
     const baseSeat = this.roomState.viewerSeat;
 

@@ -190,7 +190,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               />
               <ToggleRow
                 label="听牌辅助提示"
-                desc="默认关闭；开启后依据公开牌估算可胡牌与剩余张数，仅供辅助参考"
+                desc="可听牌时在手牌上方标记可打牌张，并显示灯泡按钮点击查看完整听口"
                 checked={settings.showTingHelper}
                 onToggle={() => onChange({ showTingHelper: !settings.showTingHelper })}
               />

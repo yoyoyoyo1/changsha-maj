@@ -8,6 +8,7 @@ import {
   evaluateHu,
   evaluateQishouHu,
   calculateTingInfo,
+  calculateDiscardTingOptions,
   getChiOptions,
   canPeng,
   canMingGang,
@@ -311,7 +312,7 @@ test('开骰按墩定位，短墙改小点数，允许零至三张，保留海�
   assert.equal(drawGangReplacementTiles([1], false), null);
 });
 
-test('开骰必须杠前已听且杠后仍听', () => {
+test('开骰按排除开杠牌后的杠后听牌判定，兼容吃碰后加杠与滞后暗杠', () => {
   const ready = [0,0,0,9,10,11,18,19,20,13,14,4,4];
   assert.equal(canKaiShai(ready, 0, [], 0, 'an_gang'), true);
   // 杠前一万兼作顺子，摸进九筒后若暗杠会拆掉听口。
@@ -319,7 +320,63 @@ test('开骰必须杠前已听且杠后仍听', () => {
   assert.ok(calculateTingInfo(broken, [], [], false).length);
   assert.equal(canKaiShai(broken, 26, [], 0, 'an_gang'), false);
   assert.equal(canKaiShai(ready, null, [], 0, 'ming_gang'), true);
-  assert.equal(canKaiShai([0,0,0,0,9,10,11,18,19,20,13,4,4], 14, [], 0, 'an_gang'), false);
+  assert.equal(canKaiShai(ready, 0, [], 0, 'ming_gang'), false);
+  // 手中早有四张一万，摸进六条后排除暗杠牌即成听牌，允许开骰。
+  assert.equal(canKaiShai([0,0,0,0,9,10,11,18,19,20,13,4,4], 14, [], 0, 'an_gang'), true);
+  // 吃碰后未摸牌（drawn=null），手牌含七万与九万且副露已有九万碰，排除加杠九万后全球人单吊七万。
+  const fourMelds: Meld[] = [
+    { type: 'peng', tiles: [0, 0, 0], fromSeat: 1 },
+    { type: 'peng', tiles: [8, 8, 8], fromSeat: 2 },
+    { type: 'chi', tiles: [9, 10, 11], fromSeat: 3 },
+    { type: 'chi', tiles: [3, 4, 5], fromSeat: 3 },
+  ];
+  assert.equal(canKaiShai([6, 8], null, fourMelds, 8, 'bu_gang'), true);
+  // 原本手里握着第四张九万，新摸七万后加杠九万同样成立。
+  assert.equal(canKaiShai([8], 6, fourMelds, 8, 'bu_gang'), true);
+  // 吃碰后暗杠（drawn=null）且杠后听牌，允许开骰。
+  const oneMeld: Meld[] = [{ type: 'chi', tiles: [9, 10, 11], fromSeat: 3 }];
+  assert.equal(canKaiShai([0,0,0,0,18,19,20,13,14,4,4], null, oneMeld, 0, 'an_gang'), true);
+  // 若杠后唯一听口只剩已占满四张的开杠牌本身，仍不得开骰。
+  const threeMeldsWith3Wan: Meld[] = [
+    { type: 'peng', tiles: [2, 2, 2], fromSeat: 1 },
+    { type: 'chi', tiles: [9, 10, 11], fromSeat: 3 },
+    { type: 'chi', tiles: [12, 13, 14], fromSeat: 3 },
+  ];
+  assert.equal(canKaiShai([0, 1, 2, 4, 4], null, threeMeldsWith3Wan, 2, 'bu_gang'), false);
+});
+
+test('calculateDiscardTingOptions 枚举 14 张可听打张并按总余张排序', () => {
+  // 手牌含 123万、123条、123筒、55万 + 5条、6条 + 9筒(26)
+  // 打 9筒(26) -> 听 4条(12)/7条(15) 两门（共 8 张）；打 5条/6条 均无法听牌
+  const hand14 = [0, 1, 2, 9, 10, 11, 18, 19, 20, 4, 4, 13, 14, 26];
+  const opts = calculateDiscardTingOptions(hand14, [], [], true);
+  assert.equal(opts.length, 1);
+  assert.equal(opts[0].discardTile, 26);
+  assert.deepEqual(
+    opts[0].waits.map((w) => w.tile),
+    [12, 15],
+  );
+  assert.equal(opts[0].totalRemaining, 8);
+  assert.equal(opts[0].waits.every((w) => w.modeTag === 'self_draw_only'), true);
+
+  // 全球人：4组副露 + [七万(6), 九万(8)]，两张各自打出都能单吊另一张，公开池已现 3 张九万时优先推荐打九万听七万
+  const fourMelds: Meld[] = [
+    { type: 'peng', tiles: [0, 0, 0], fromSeat: 1 },
+    { type: 'peng', tiles: [8, 8, 8], fromSeat: 2 },
+    { type: 'chi', tiles: [9, 10, 11], fromSeat: 3 },
+    { type: 'chi', tiles: [3, 4, 5], fromSeat: 3 },
+  ];
+  const visible = [0, 0, 0, 8, 8, 8, 9, 10, 11, 3, 4, 5];
+  const qqrOpts = calculateDiscardTingOptions([6, 8], fourMelds, visible, true);
+  // 打七万(6) 后手里剩第四张九万(8)，无法再听第五张九万 -> 仅打九万(8) 可听七万(6)
+  assert.equal(qqrOpts.length, 1);
+  assert.equal(qqrOpts[0].discardTile, 8);
+  assert.deepEqual(qqrOpts[0].waits.map((w) => w.tile), [6]);
+  assert.equal(qqrOpts[0].waits[0].remaining, 3);
+  assert.equal(qqrOpts[0].hasDaHu, true);
+
+  // 非 14 张手牌返回空
+  assert.deepEqual(calculateDiscardTingOptions(hand14.slice(0, 13), [], [], false), []);
 });
 
 test('海底七条双鸟，各方位与连中按赢家旋转', () => {

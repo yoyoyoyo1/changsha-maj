@@ -22,6 +22,7 @@ export interface GameSettings {
 }
 
 const STORAGE_KEY = 'yuelu_teahouse_settings_v1';
+const SETTINGS_VERSION = 2;
 const IS_DEV_ENV = Boolean((import.meta as { env?: { DEV?: boolean } }).env?.DEV);
 
 /** 根据当前设备性能智能选择首开画质，高性能设备维持高清，老旧设备适当降特效保 60 帧。 */
@@ -41,7 +42,7 @@ export const DEFAULT_GAME_SETTINGS: GameSettings = {
   muted: false,
   dialect: 'changsha',
   showDiscardPreview: false,
-  showTingHelper: false,
+  showTingHelper: true,
   sameTileHighlight: true,
   handScale: 'standard',
   quality: 'high',
@@ -82,7 +83,13 @@ export function loadGameSettings(): GameSettings {
         quality: detectRecommendedQuality(),
       };
     }
-    const parsed = JSON.parse(raw) as Partial<GameSettings>;
+    const parsed = JSON.parse(raw) as Partial<GameSettings> & { settingsVersion?: number };
+    const migratedTingHelper =
+      typeof parsed.settingsVersion === 'number' && parsed.settingsVersion >= SETTINGS_VERSION
+        ? typeof parsed.showTingHelper === 'boolean'
+          ? parsed.showTingHelper
+          : DEFAULT_GAME_SETTINGS.showTingHelper
+        : true;
     return {
       masterVolume: clamp01(parsed.masterVolume, DEFAULT_GAME_SETTINGS.masterVolume),
       sfxVolume: clamp01(parsed.sfxVolume, DEFAULT_GAME_SETTINGS.sfxVolume),
@@ -95,10 +102,7 @@ export function loadGameSettings(): GameSettings {
         typeof parsed.showDiscardPreview === 'boolean'
           ? parsed.showDiscardPreview
           : DEFAULT_GAME_SETTINGS.showDiscardPreview,
-      showTingHelper:
-        typeof parsed.showTingHelper === 'boolean'
-          ? parsed.showTingHelper
-          : DEFAULT_GAME_SETTINGS.showTingHelper,
+      showTingHelper: migratedTingHelper,
       sameTileHighlight:
         typeof parsed.sameTileHighlight === 'boolean'
           ? parsed.sameTileHighlight
@@ -132,7 +136,10 @@ export function loadGameSettings(): GameSettings {
 export function saveGameSettings(settings: GameSettings): void {
   if (typeof window === 'undefined' || !window.localStorage) return;
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+    window.localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({ ...settings, settingsVersion: SETTINGS_VERSION }),
+    );
   } catch {
     // 隐私模式或空间不足时静默忽略
   }

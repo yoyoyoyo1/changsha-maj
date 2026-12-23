@@ -8,7 +8,11 @@ import {
   signOutFirebase,
 } from './services/firebaseProfile';
 import { api, createGameWebSocket, getAuthToken, setAuthToken } from './services/api';
-import { MahjongSceneController, type ProjectedLabel } from './engine/mahjongSceneController';
+import {
+  MahjongSceneController,
+  type ProjectedHandTileAnchor,
+  type ProjectedLabel,
+} from './engine/mahjongSceneController';
 import { voiceManager } from './engine/VoiceManager';
 import { teahouseAudio } from './engine/audio';
 import { AuthGatePanel } from './components/AuthGatePanel';
@@ -91,7 +95,10 @@ export default function App() {
   // 对局状态
   const [roomState, setRoomState] = useState<RoomStateSnapshot | null>(null);
   const [labels, setLabels] = useState<ProjectedLabel[]>([]);
+  const [handActionBottomPx, setHandActionBottomPx] = useState<number | null>(null);
+  const [handTileAnchors, setHandTileAnchors] = useState<ProjectedHandTileAnchor[]>([]);
   const [selectedHandKey, setSelectedHandKey] = useState<string | null>(null);
+  const [hoveredHandKey, setHoveredHandKey] = useState<string | null>(null);
   const [focusMode, setFocusMode] = useState(false);
   const [serverClockOffsetMs, setServerClockOffsetMs] = useState(0);
 
@@ -123,6 +130,10 @@ export default function App() {
   useEffect(() => {
     sceneRef.current?.setSelectedHandKey(selectedHandKey);
   }, [selectedHandKey]);
+
+  const handleTingMarkersChange = useCallback((active: boolean) => {
+    sceneRef.current?.setTingMarkersVisible(active);
+  }, []);
 
   const mySeatHandCount =
     roomState?.phase === 'playing' && roomState.viewerRole === 'player'
@@ -234,6 +245,15 @@ export default function App() {
       },
       onLabelsProjected: (nextLabels) => {
         setLabels(nextLabels);
+      },
+      onHandTopProjected: (bottomPx) => {
+        setHandActionBottomPx(bottomPx);
+      },
+      onHandTilesProjected: (anchors) => {
+        setHandTileAnchors(anchors);
+      },
+      onHoverHandTile: (handKey) => {
+        setHoveredHandKey(handKey);
       },
     });
     // 挂载后立刻同步一次初始本地设置
@@ -1201,7 +1221,11 @@ export default function App() {
           room={roomState}
           myUserId={user.id}
           labels={labels}
+          handActionBottomPx={handActionBottomPx}
+          handTileAnchors={handTileAnchors}
           selectedHandKey={selectedHandKey}
+          hoveredHandKey={hoveredHandKey}
+          onTingMarkersChange={handleTingMarkersChange}
           cameraPreset={settings.cameraPreset}
           tileBackStyle={settings.tileBackStyle}
           focusMode={focusMode}
@@ -1279,7 +1303,7 @@ export default function App() {
                 <strong className="text-[#ffe8b3]">大胡</strong>：将将胡（全 2/5/8 无需成顺刻）、七小对、清一色、碰碰胡、全求人、杠上开花、杠上炮、抢杠胡、海底捞月均无需 2/5/8 作将。
               </div>
               <div>
-                <strong className="text-[#ffe8b3]">补张与开骰</strong>：补张从尾墩摸一张可换打；杠前后均听牌可开骰亮 0–4 张，过胡后锁听。
+                <strong className="text-[#ffe8b3]">补张与开骰</strong>：补张从尾墩摸一张可换打；开杠后听牌即可开骰亮 0–4 张，过胡后锁听。
               </div>
               <div>
                 <strong className="text-[#ffe8b3]">海底与抓鸟</strong>：仅听牌者可摸海底，海底胡 4 分并以海底牌计双鸟；1/5/9 命中赢家，2/6 下家，3/7 对家，4/8 上家。

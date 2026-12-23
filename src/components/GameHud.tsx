@@ -1,9 +1,18 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { calculateTingInfo, sortTiles, tileLabel } from '../shared/mahjongRules';
+import {
+  calculateDiscardTingOptions,
+  calculateTingInfo,
+  sortTiles,
+  tileLabel,
+  type DiscardTingOption,
+} from '../shared/mahjongRules';
 import { teahouseAudio } from '../engine/audio';
 import { CatAvatar } from './CatAvatar';
 import { MahjongTile } from './MahjongTile';
-import type { ProjectedLabel } from '../engine/mahjongSceneController';
+import type {
+  ProjectedHandTileAnchor,
+  ProjectedLabel,
+} from '../engine/mahjongSceneController';
 import type {
   SelfAction,
   ReactionAction,
@@ -30,7 +39,7 @@ import {
   Check,
   Pause,
   Sliders,
-  Sparkles,
+  Lightbulb,
   Hand,
   Lock,
   X,
@@ -40,7 +49,11 @@ interface GameHudProps {
   room: RoomStateSnapshot;
   myUserId: string;
   labels: ProjectedLabel[];
+  handActionBottomPx?: number | null;
+  handTileAnchors?: ProjectedHandTileAnchor[];
   selectedHandKey: string | null;
+  hoveredHandKey?: string | null;
+  onTingMarkersChange?: (active: boolean) => void;
   cameraPreset: CameraPreset;
   tileBackStyle: TileBackStyle;
   focusMode: boolean;
@@ -455,7 +468,11 @@ const SeatNameplate: React.FC<{
 export const GameHud: React.FC<GameHudProps> = ({
   room,
   labels,
+  handActionBottomPx = null,
+  handTileAnchors = [],
   selectedHandKey,
+  hoveredHandKey = null,
+  onTingMarkersChange,
   cameraPreset,
   tileBackStyle,
   focusMode,
@@ -484,6 +501,7 @@ export const GameHud: React.FC<GameHudProps> = ({
   const [discard, setDiscard] = useState<RoomStateSnapshot['lastDiscard']>(null);
   const [visibleAnimId, setVisibleAnimId] = useState<number | null>(null);
   const [showTauntWheel, setShowTauntWheel] = useState(false);
+  const [showTingPopover, setShowTingPopover] = useState(false);
   const [showCamMenu, setShowCamMenu] = useState(false);
   const [copiedRoom, setCopiedRoom] = useState(false);
 
@@ -522,38 +540,119 @@ export const GameHud: React.FC<GameHudProps> = ({
     room.viewerRole === 'player' &&
     room.currentTurnSeat === room.viewerSeat;
 
-  // 听牌辅助默认关闭，仅玩家在设置中开启后才计算（节省 CPU 并保持纯粹手感）
-  const tingList = useMemo(() => {
-    if (!showTingHelper || !myPlayer?.hand || myPlayer.gangRevealTiles?.length) return [];
+  const hasKaiShaiReveal = Boolean(
+    isMyDiscardTurn && myPlayer?.gangRevealTiles && myPlayer.gangRevealTiles.length > 0,
+  );
+
+  // 听牌辅助：14 张自由出牌阶段枚举全部「打哪张可听牌」，13 张/锁听阶段计算当前听口
+  const { currentTingList, discardTingOptions, discardTingMap } = useMemo(() => {
+    const emptyMap = new Map<TileCode, DiscardTingOption>();
+    if (
+      !showTingHelper ||
+      room.phase !== 'playing' ||
+      room.viewerRole !== 'player' ||
+      !myPlayer?.hand ||
+      hasKaiShaiReveal
+    ) {
+      return { currentTingList: [], discardTingOptions: [], discardTingMap: emptyMap };
+    }
+
     const visible: TileCode[] = [];
     for (const p of room.players) {
       visible.push(...p.discards, ...(p.gangRevealTiles ?? []));
       for (const m of p.melds) visible.push(...m.tiles);
     }
+
     const baseHand = [...myPlayer.hand];
     const fullHand = myPlayer.drawnTile !== null ? [...baseHand, myPlayer.drawnTile] : baseHand;
-    if (fullHand.length % 3 === 2) {
-      if (selectedHandKey) {
-        let dropIdx = -1;
-        if (selectedHandKey === 'drawn' && myPlayer.drawnTile !== null) {
-          dropIdx = fullHand.length - 1;
-        } else if (selectedHandKey.startsWith('h:')) {
-          dropIdx = Number(selectedHandKey.slice(2));
-        }
-        if (dropIdx >= 0 && dropIdx < fullHand.length) {
-          const nextHand = fullHand.slice();
-          visible.push(...nextHand.splice(dropIdx, 1));
-          return calculateTingInfo(nextHand, myPlayer.melds, visible, room.settings.kamoMode);
-        }
-      }
-      return [];
-    }
-    return calculateTingInfo(fullHand, myPlayer.melds, visible, room.settings.kamoMode);
-  }, [showTingHelper, myPlayer, room.players, room.settings.kamoMode, selectedHandKey]);
+    const lockedHand = Boolean(myPlayer.mustDiscardDrawnTile || myPlayer.isKaiShaiLocked);
 
+    if (
+      isMyDiscardTurn &&
+      !lockedHand &&
+      !room.mySelfActions?.canHu &&
+      fullHand.length % 3 === 2
+    ) {
+      const options = calculateDiscardTingOptions(
+        fullHand,
+        myPlayer.melds,
+        visible,
+        room.settings.kamoMode,
+      );
+      const map = new Map<TileCode, DiscardTingOption>();
+      for (const opt of options) map.set(opt.discardTile, opt);
+      return { currentTingList: [], discardTingOptions: options, discardTingMap: map };
+    }
+
+    if (baseHand.length % 3 === 1 && (lockedHand || fullHand.length % 3 === 1)) {
+      const waits = calculateTingInfo(baseHand, myPlayer.melds, visible, room.settings.kamoMode);
+      return { currentTingList: waits, discardTingOptions: [], discardTingMap: emptyMap };
+    }
+
+    return { currentTingList: [], discardTingOptions: [], discardTingMap: emptyMap };
+  }, [
+    showTingHelper,
+    room.phase,
+    room.viewerRole,
+    room.players,
+    room.settings.kamoMode,
+    room.mySelfActions?.canHu,
+    myPlayer,
+    isMyDiscardTurn,
+    hasKaiShaiReveal,
+  ]);
+
+  const isCurrentTingMode = currentTingList.length > 0;
+  const hasTingMarkers = discardTingOptions.length > 0;
+  const hasTingLightbulb = isCurrentTingMode || hasTingMarkers;
   const isAllJiangJiangTing =
-    tingList.length > 0 && tingList.every((t) => t.fanNames.includes('将将胡'));
-  const totalTingRemaining = tingList.reduce((sum, t) => sum + t.remaining, 0);
+    isCurrentTingMode && currentTingList.every((t) => t.fanNames.includes('将将胡'));
+  const currentTingTotalRemaining = currentTingList.reduce((sum, t) => sum + t.remaining, 0);
+  const bestDiscardRemaining = discardTingOptions[0]?.totalRemaining ?? 0;
+
+  const activeDiscardOption = useMemo(() => {
+    if (!hasTingMarkers || !myPlayer?.hand) return null;
+    const focusKey = selectedHandKey ?? hoveredHandKey;
+    if (!focusKey) return null;
+    let code: TileCode | null = null;
+    if (focusKey === 'drawn') code = myPlayer.drawnTile;
+    else if (focusKey.startsWith('h:')) code = myPlayer.hand[Number(focusKey.slice(2))] ?? null;
+    if (code === null) return null;
+    return discardTingMap.get(code) ?? null;
+  }, [hasTingMarkers, myPlayer, selectedHandKey, hoveredHandKey, discardTingMap]);
+
+  useEffect(() => {
+    onTingMarkersChange?.(hasTingMarkers);
+    return () => onTingMarkersChange?.(false);
+  }, [hasTingMarkers, onTingMarkersChange]);
+
+  useEffect(() => {
+    if (!hasTingLightbulb) setShowTingPopover(false);
+  }, [hasTingLightbulb]);
+
+  const selectDiscardOptionTile = (code: TileCode) => {
+    if (!myPlayer?.hand) return;
+    if (myPlayer.drawnTile === code) {
+      onSelectHandKey('drawn');
+      return;
+    }
+    const idx = myPlayer.hand.indexOf(code);
+    if (idx !== -1) onSelectHandKey(`h:${idx}`);
+  };
+
+  const formatWaitBadge = (wait: { isDaHu: boolean; fanNames: string[]; modeTag: string }) => {
+    if (wait.isDaHu) {
+      const primary = wait.fanNames[0] ? displayFan(wait.fanNames[0]) : '大胡';
+      return {
+        text: wait.fanNames.length > 1 ? `${primary}+` : primary,
+        cls: 'text-[#72cf97]',
+      };
+    }
+    if (room.settings.kamoMode && wait.modeTag === 'self_draw_only') {
+      return { text: '仅自摸', cls: 'text-[#ef9b7c]' };
+    }
+    return { text: '平胡', cls: 'text-[#ccb693]' };
+  };
 
   const handleCopyInvite = () => {
     const url = `${window.location.origin}${window.location.pathname}?room=${room.roomCode}`;
@@ -585,10 +684,6 @@ export const GameHud: React.FC<GameHudProps> = ({
         ];
 
   const activeCameraLabel = CAMERA_LABEL_MAP[cameraPreset] ?? '经典视角';
-
-  const hasKaiShaiReveal = Boolean(
-    isMyDiscardTurn && myPlayer?.gangRevealTiles && myPlayer.gangRevealTiles.length > 0,
-  );
 
   const hasBottomActionRow = Boolean(
     room.viewerRole === 'player' &&
@@ -859,7 +954,53 @@ export const GameHud: React.FC<GameHudProps> = ({
         )}
       </div>
 
-      {/* ==================== 中上部提示带：开骰亮 0~4 张牌 / 海底锁听 / 听牌辅助（绝不占用底部操作栏高度！） ==================== */}
+      {/* ==================== 手牌上方可听打张角标（直指打哪张即可听牌） ==================== */}
+      {hasTingMarkers && handTileAnchors.length > 0 && (
+        <div className="pointer-events-none fixed inset-0 z-[22] overflow-hidden">
+          {handTileAnchors.map((anchor) => {
+            const opt = discardTingMap.get(anchor.code);
+            if (!opt) return null;
+            const isActive = anchor.key === selectedHandKey || anchor.key === hoveredHandKey;
+            const isBest =
+              discardTingOptions.length > 1 &&
+              opt.totalRemaining > 0 &&
+              opt.totalRemaining === bestDiscardRemaining;
+            return (
+              <div
+                key={anchor.key}
+                style={{
+                  transform: `translate3d(${anchor.x}px, ${anchor.y}px, 0) translate(-50%, calc(-100% - 3px))`,
+                }}
+                className="absolute left-0 top-0 flex flex-col items-center"
+              >
+                <span
+                  className={`inline-flex items-center gap-0.5 rounded-full border px-1.5 py-[2px] text-[10px] leading-none font-extrabold tracking-tight shadow-md transition-transform [@media(max-height:520px)]:px-1 [@media(max-height:520px)]:text-[9px] ${
+                    isActive
+                      ? 'scale-110 border-[#fff1b8] bg-gradient-to-b from-[#e4b34a] to-[#a97217] text-[#1c1005] shadow-[0_0_12px_rgba(246,208,112,0.8)]'
+                      : isBest
+                        ? 'border-[#f5d57c] bg-gradient-to-b from-[#b98126]/95 to-[#794d0e]/95 text-[#fff6dc] shadow-[0_2px_8px_rgba(240,196,90,0.45)]'
+                        : 'border-[#d6b164]/85 bg-[#291b0c]/92 text-[#f6dc93]'
+                  }`}
+                >
+                  听
+                </span>
+                <span
+                  aria-hidden="true"
+                  className={`h-0 w-0 border-x-[4px] border-t-[4px] border-x-transparent ${
+                    isActive
+                      ? 'border-t-[#fff1b8]'
+                      : isBest
+                        ? 'border-t-[#f5d57c]'
+                        : 'border-t-[#d6b164]/85'
+                  }`}
+                />
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* ==================== 中上部提示带：开骰亮 0~4 张牌 / 海底锁听（绝不遮挡对家猫咪与底部操作栏） ==================== */}
       {room.viewerRole === 'player' && room.phase === 'playing' && (
         <div className="pointer-events-none fixed inset-x-4 top-[56px] z-20 flex flex-col items-center gap-1.5 max-sm:top-[90px] [@media(max-height:520px)]:top-[40px]">
           {hasKaiShaiReveal && (
@@ -902,37 +1043,6 @@ export const GameHud: React.FC<GameHudProps> = ({
                 <MahjongTile code={myPlayer.drawnTile} size="xs" backStyle={tileBackStyle} />
               </div>
             )}
-
-          {!hasKaiShaiReveal && tingList.length > 0 && (
-            <div className="th-panel th-animate-callout pointer-events-auto flex max-w-3xl flex-wrap items-center justify-center gap-2 rounded-xl px-3 py-1.5 text-xs">
-              <span className="inline-flex items-center gap-1 font-display font-bold text-[#f0cf7b]">
-                <Sparkles className="h-3.5 w-3.5" />
-                {isAllJiangJiangTing ? `将将胡听牌（共余 ${totalTingRemaining} 张）` : '听牌'}
-              </span>
-              <div className="flex flex-wrap items-end gap-1.5">
-                {tingList.slice(0, 9).map((t) => (
-                  <div
-                    key={t.tile}
-                    className="flex items-center gap-1 rounded-md border border-[#523925] bg-[#160e09] px-1.5 py-1"
-                  >
-                    <MahjongTile code={t.tile} size="xs" backStyle={tileBackStyle} />
-                    <div className="leading-tight">
-                      <div className="font-num text-[10px] font-bold text-[#f0dfc0]">余{t.remaining}</div>
-                      {!isAllJiangJiangTing && room.settings.kamoMode && (
-                        <div
-                          className={`text-[9px] font-bold ${
-                            t.modeTag === 'dahu_can_catch' ? 'text-[#72cf97]' : 'text-[#ef9b7c]'
-                          }`}
-                        >
-                          {t.modeTag === 'dahu_can_catch' ? '大胡' : '自摸'}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
         </div>
       )}
 
@@ -941,7 +1051,6 @@ export const GameHud: React.FC<GameHudProps> = ({
         {room.lastAnim?.label &&
           room.lastAnim.type !== 'discard' &&
           visibleAnimId === room.lastAnim.id &&
-          !tingList.length &&
           !hasKaiShaiReveal && (
             <div className="th-animate-callout absolute left-1/2 top-16 -translate-x-1/2 rounded-lg border border-[#e0be6d]/75 bg-[#6d1c16]/94 px-4 py-1.5 font-display text-base font-bold tracking-wider text-[#fff4dc] shadow-xl">
               {room.players[room.lastAnim.seat]?.catConfig.name} · {room.lastAnim.label}
@@ -1045,9 +1154,20 @@ export const GameHud: React.FC<GameHudProps> = ({
         )}
       </div>
 
-      {/* ==================== 单行统一基线底部操作栏（严格贴底不遮挡 3D 手牌与角落名牌） ==================== */}
+      {/* ==================== 手牌上方操作栏（吃/碰/胡/补张/开骰/过，动态贴合 3D 手牌上沿不遮挡牌面） ==================== */}
       {hasBottomActionRow && (
-        <div className="pointer-events-none fixed inset-x-2 bottom-2.5 z-30 flex justify-center max-sm:bottom-11 md:inset-x-[195px] [@media(max-height:520px)]:inset-x-[112px] [@media(max-height:520px)]:bottom-1">
+        <div
+          style={
+            handActionBottomPx !== null
+              ? { bottom: `${handActionBottomPx}px` }
+              : undefined
+          }
+          className={`pointer-events-none fixed inset-x-3 z-[25] flex justify-center sm:inset-x-8 md:inset-x-[120px] [@media(max-height:520px)]:inset-x-10 ${
+            handActionBottomPx === null
+              ? 'bottom-[33%] max-sm:bottom-[45%] [@media(max-height:520px)]:bottom-[33%]'
+              : ''
+          }`}
+        >
           <div className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-2 sm:gap-2.5 max-sm:gap-1.5 [@media(max-height:520px)]:gap-1">
             {room.turnPhase === 'haidi' && room.currentTurnSeat === room.viewerSeat && (
               <>
@@ -1103,7 +1223,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                           subLabel={enabled ? '杠上锁听' : '需先听牌'}
                           tone="kaishai"
                           disabled={!enabled}
-                          disabledReason="杠前后均需处于听牌状态方可开骰"
+                          disabledReason="开杠后需处于听牌状态方可开骰"
                           onClick={() => onSelfAction('kai_shai', tile)}
                         >
                           <MahjongTile code={tile} size="xs" backStyle={tileBackStyle} disabled={!enabled} />
@@ -1164,7 +1284,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                     subLabel={room.myReaction.canKaiShai ? '明杠锁听' : '需先听牌'}
                     tone="kaishai"
                     disabled={!room.myReaction.canKaiShai}
-                    disabledReason="杠前后均需听牌方可开骰"
+                    disabledReason="开杠后需处于听牌状态方可开骰"
                     onClick={() => onReact('kai_shai')}
                   />
                 )}
@@ -1229,7 +1349,214 @@ export const GameHud: React.FC<GameHudProps> = ({
               compact
             />
 
-            <div className="pointer-events-auto flex items-center gap-1.5">
+            <div className="pointer-events-auto relative flex items-center gap-1.5">
+              {/* 悬停或选中「可听」手牌时的即时听口预览卡片（灯泡面板关闭时自动展示） */}
+              {!showTingPopover && !showTauntWheel && activeDiscardOption && (
+                <div className="th-panel th-animate-callout pointer-events-none absolute bottom-full right-0 z-30 mb-2 w-[min(calc(100vw-24px),380px)] rounded-xl border-[#e5c16a]/80 px-3 py-2 shadow-2xl">
+                  <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px]">
+                    <span className="inline-flex items-center gap-1 font-bold text-[#f5d887]">
+                      打 <span className="text-[#fff5dc]">{tileLabel(activeDiscardOption.discardTile)}</span> 后听口
+                    </span>
+                    <span className="font-num rounded bg-[#f0cf7b]/15 px-1.5 py-0.5 text-[10px] font-bold text-[#f4d78b]">
+                      共余 {activeDiscardOption.totalRemaining} 张
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {activeDiscardOption.waits.map((w) => {
+                      const badge = formatWaitBadge(w);
+                      return (
+                        <div
+                          key={w.tile}
+                          className={`flex items-center gap-1 rounded-md border px-1.5 py-1 ${
+                            w.remaining > 0
+                              ? 'border-[#5c4128] bg-[#19100a]'
+                              : 'border-[#3a2a1e] bg-[#140d09]/70 opacity-60'
+                          }`}
+                        >
+                          <MahjongTile code={w.tile} size="xs" backStyle={tileBackStyle} />
+                          <div className="leading-tight">
+                            <div className="font-num text-[10px] font-bold text-[#f0dfc0]">
+                              余{w.remaining}
+                            </div>
+                            <div className={`text-[9px] font-bold ${badge.cls}`}>{badge.text}</div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* 点击灯泡弹出的完整听口 / 可听打张面板 */}
+              {showTingPopover && hasTingLightbulb && (
+                <div className="th-panel th-animate-callout pointer-events-auto absolute bottom-full right-0 z-30 mb-2 max-h-[min(56vh,420px)] w-[min(calc(100vw-24px),410px)] overflow-y-auto rounded-xl border-[#e8c670]/85 p-3 shadow-2xl">
+                  <div className="mb-2 flex items-center justify-between gap-2 border-b border-[#4c3422] pb-2">
+                    <div className="flex items-center gap-1.5">
+                      <Lightbulb className="h-4 w-4 fill-[#f5d26f]/45 text-[#ffe182]" />
+                      <span className="font-display text-xs font-bold text-[#f6d98a]">
+                        {isCurrentTingMode
+                          ? isAllJiangJiangTing
+                            ? '将将胡听牌'
+                            : '当前听口'
+                          : '打哪张可听牌'}
+                      </span>
+                      <span className="font-num rounded bg-[#f0cf7b]/15 px-1.5 py-0.5 text-[10px] font-bold text-[#f5da93]">
+                        {isCurrentTingMode
+                          ? `共余 ${currentTingTotalRemaining} 张`
+                          : `${discardTingOptions.length} 种打法`}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowTingPopover(false)}
+                      aria-label="关闭听口提示"
+                      className="rounded p-0.5 text-[#bfa786] hover:text-white"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+
+                  {isCurrentTingMode ? (
+                    <div className="flex flex-wrap gap-2">
+                      {currentTingList.map((t) => {
+                        const badge = formatWaitBadge(t);
+                        return (
+                          <div
+                            key={t.tile}
+                            className={`flex items-center gap-1.5 rounded-lg border px-2 py-1.5 ${
+                              t.remaining > 0
+                                ? 'border-[#5a3f28] bg-[#1a110b]'
+                                : 'border-[#3a2a1e] bg-[#140d09]/70 opacity-60'
+                            }`}
+                          >
+                            <MahjongTile code={t.tile} size="sm" backStyle={tileBackStyle} />
+                            <div className="leading-snug">
+                              <div className="text-[11px] font-bold text-[#fff1d4]">
+                                {tileLabel(t.tile)}
+                              </div>
+                              <div className="font-num text-[10px] font-bold text-[#f0d080]">
+                                余 {t.remaining} 张
+                              </div>
+                              <div className={`text-[10px] font-bold ${badge.cls}`}>{badge.text}</div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      <div className="text-[10px] text-[#b49c7d]">
+                        点击任意一行即可选中对应手牌，确认后再点出牌
+                      </div>
+                      {discardTingOptions.map((opt) => {
+                        const isBest =
+                          discardTingOptions.length > 1 &&
+                          opt.totalRemaining > 0 &&
+                          opt.totalRemaining === bestDiscardRemaining;
+                        const isFocused = activeDiscardOption?.discardTile === opt.discardTile;
+                        return (
+                          <button
+                            key={opt.discardTile}
+                            type="button"
+                            onClick={() => selectDiscardOptionTile(opt.discardTile)}
+                            className={`flex w-full items-center gap-2 rounded-lg border px-2 py-1.5 text-left transition-colors ${
+                              isFocused
+                                ? 'border-[#f2cf75] bg-[#362210]'
+                                : 'border-[#4a3220] bg-[#1a110b] hover:border-[#cfa859] hover:bg-[#27190f]'
+                            }`}
+                          >
+                            <div className="flex shrink-0 flex-col items-center gap-0.5">
+                              <div className="flex items-center gap-1">
+                                <span className="text-[10px] font-bold text-[#cbb28f]">打</span>
+                                <MahjongTile
+                                  code={opt.discardTile}
+                                  size="xs"
+                                  backStyle={tileBackStyle}
+                                  highlighted={isFocused}
+                                />
+                              </div>
+                              <div className="flex items-center gap-1">
+                                <span className="font-num text-[9px] font-bold text-[#f0cf7b]">
+                                  余{opt.totalRemaining}
+                                </span>
+                                {isBest && (
+                                  <span className="rounded bg-[#c89331] px-1 text-[8px] font-extrabold text-[#1a0f06]">
+                                    优
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            <span className="shrink-0 text-xs font-bold text-[#a98d68]">→</span>
+
+                            <div className="flex flex-1 flex-wrap items-center gap-1">
+                              {opt.waits.map((w) => {
+                                const badge = formatWaitBadge(w);
+                                return (
+                                  <div
+                                    key={w.tile}
+                                    className={`flex items-center gap-1 rounded border px-1 py-0.5 ${
+                                      w.remaining > 0
+                                        ? 'border-[#543a24] bg-[#130c08]'
+                                        : 'border-[#33241a] bg-[#120b07]/60 opacity-55'
+                                    }`}
+                                  >
+                                    <MahjongTile code={w.tile} size="xs" backStyle={tileBackStyle} />
+                                    <div className="leading-tight">
+                                      <div className="font-num text-[9px] font-bold text-[#efdec0]">
+                                        余{w.remaining}
+                                      </div>
+                                      <div className={`text-[8px] font-bold ${badge.cls}`}>
+                                        {badge.text}
+                                      </div>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {hasTingLightbulb && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowTauntWheel(false);
+                    setShowTingPopover((v) => !v);
+                  }}
+                  aria-label={isCurrentTingMode ? '查看当前听口' : '查看可听牌方案'}
+                  title={isCurrentTingMode ? '点击查看听口' : '点击查看打哪张可听牌及听口'}
+                  className={`th-animate-callout inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-bold transition-all whitespace-nowrap [@media(max-height:520px)]:px-2 [@media(max-height:520px)]:py-1 [@media(max-height:520px)]:text-[10px] ${
+                    showTingPopover
+                      ? 'border-[#ffe49c] bg-gradient-to-b from-[#d19a38] to-[#906218] text-[#1a0f07] shadow-[0_0_18px_rgba(245,208,112,0.65)]'
+                      : 'border-[#f0cf7b]/85 bg-gradient-to-b from-[#614215]/95 to-[#2d1d09]/95 text-[#ffe9ad] shadow-[0_0_14px_rgba(240,207,123,0.4)] hover:border-[#ffe59e] hover:brightness-110'
+                  }`}
+                >
+                  <Lightbulb
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      showTingPopover
+                        ? 'fill-[#fff5cc] text-[#1a0f07]'
+                        : 'fill-[#f6d26e]/45 text-[#ffe17e]'
+                    }`}
+                  />
+                  <span>{isCurrentTingMode ? '听口' : '可听'}</span>
+                  <span
+                    className={`font-num rounded px-1 py-[1px] text-[10px] leading-none font-extrabold [@media(max-height:520px)]:hidden ${
+                      showTingPopover
+                        ? 'bg-[#1a0f07]/20 text-[#1a0f07]'
+                        : 'bg-[#f0cf7b]/20 text-[#ffe9ad]'
+                    }`}
+                  >
+                    {isCurrentTingMode ? `余${currentTingTotalRemaining}` : `${discardTingOptions.length}张`}
+                  </span>
+                </button>
+              )}
+
               {isMyDiscardTurn &&
                 !room.mySelfActions?.canHu &&
                 !myPlayer.mustDiscardDrawnTile &&
@@ -1255,7 +1582,10 @@ export const GameHud: React.FC<GameHudProps> = ({
                 )}
               <button
                 type="button"
-                onClick={() => setShowTauntWheel((v) => !v)}
+                onClick={() => {
+                  setShowTingPopover(false);
+                  setShowTauntWheel((v) => !v);
+                }}
                 className="th-pill inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-[#f3dfb6] hover:border-[#dfc070] whitespace-nowrap [@media(max-height:520px)]:px-2 [@media(max-height:520px)]:py-1 [@media(max-height:520px)]:text-[10px]"
               >
                 <Smile className="h-3.5 w-3.5 text-[#dfc070]" />

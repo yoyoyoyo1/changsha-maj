@@ -372,6 +372,50 @@ export function calculateTingInfo(
   return candidates;
 }
 
+export interface DiscardTingOption {
+  discardTile: TileCode;
+  waits: TingCandidate[];
+  totalRemaining: number;
+  hasDaHu: boolean;
+}
+
+/** 14 张出牌阶段枚举所有打出后即可听牌的候选打张与听口，按总余张与大胡优先排序。 */
+export function calculateDiscardTingOptions(
+  fullHand: TileCode[],
+  melds: Meld[],
+  visibleTiles: TileCode[],
+  kamoMode: boolean,
+): DiscardTingOption[] {
+  if (fullHand.length % 3 !== 2 || fullHand.length + melds.length * 3 !== 14) return [];
+
+  const seen = new Set<TileCode>();
+  const options: DiscardTingOption[] = [];
+
+  for (let i = 0; i < fullHand.length; i++) {
+    const discardTile = fullHand[i];
+    if (seen.has(discardTile)) continue;
+    seen.add(discardTile);
+
+    const nextHand = fullHand.slice();
+    nextHand.splice(i, 1);
+    const waits = calculateTingInfo(nextHand, melds, [...visibleTiles, discardTile], kamoMode);
+    if (waits.length === 0) continue;
+
+    const totalRemaining = waits.reduce((sum, w) => sum + w.remaining, 0);
+    const hasDaHu = waits.some((w) => w.isDaHu);
+    options.push({ discardTile, waits, totalRemaining, hasDaHu });
+  }
+
+  options.sort(
+    (a, b) =>
+      b.totalRemaining - a.totalRemaining ||
+      Number(b.hasDaHu) - Number(a.hasDaHu) ||
+      b.waits.length - a.waits.length ||
+      a.discardTile - b.discardTile,
+  );
+  return options;
+}
+
 /** 枚举上家弃牌可吃的全部组合。 */
 export function getChiOptions(hand: TileCode[], discarded: TileCode): [TileCode, TileCode][] {
   const counts = countTiles(hand);
@@ -441,14 +485,16 @@ export function isTing(hand: TileCode[], melds: Meld[]): boolean {
   return false;
 }
 
-/** 验证原听牌和杠后听牌，模拟副露时不修改实际手牌。 */
+/** 验证开杠（排除开杠牌并落成杠副露）后处于听牌状态，模拟副露时不修改实际手牌。 */
 export function canKaiShai(
   hand: TileCode[], drawn: TileCode | null, melds: Meld[], tile: TileCode,
   type: 'an_gang' | 'ming_gang' | 'bu_gang',
 ): boolean {
   if (type !== 'an_gang' && type !== 'ming_gang' && type !== 'bu_gang') return false;
-  if ((type === 'ming_gang') !== (drawn === null) || !isTing(hand, melds)) return false;
+  if (type === 'ming_gang' && drawn !== null) return false;
   const after = drawn === null ? [...hand] : [...hand, drawn];
+  const expectedBefore = type === 'ming_gang' ? 13 : 14;
+  if (after.length + melds.length * 3 !== expectedBefore) return false;
   const needed = type === 'an_gang' ? 4 : type === 'ming_gang' ? 3 : 1;
   for (let i = 0; i < needed; i++) {
     const index = after.indexOf(tile);

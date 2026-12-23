@@ -148,6 +148,38 @@ test('普通自摸过后可选打，锁牌时禁止换打、杠牌和吃碰，�
   assert.ok(!view(0).myReaction?.canPeng && !view(0).myReaction?.chiOptions.length);
 });
 
+test('吃碰后加杠或持第四张摸进听张时，排除开杠牌听牌允许开骰并完成杠开/锁听', t => {
+  const { room, manager, code, view } = fixture(t);
+  room.seats[0].melds = [
+    { type: 'peng', tiles: [0, 0, 0], fromSeat: 1 },
+    { type: 'peng', tiles: [8, 8, 8], fromSeat: 2 },
+    { type: 'chi', tiles: [9, 10, 11], fromSeat: 3 },
+    { type: 'chi', tiles: [3, 4, 5], fromSeat: 3 },
+  ];
+  // 场景 1：刚吃/碰出第四组副露（drawnTile=null），手牌 [七万, 九万]，加杠九万后全球人单吊七万
+  room.seats[0].hand = [6, 8];
+  room.seats[0].drawnTile = null;
+  assert.deepEqual(view(0).mySelfActions?.buGangTiles, [8]);
+  assert.deepEqual(view(0).mySelfActions?.kaiShaiTiles, [8]);
+
+  // 场景 2：原本手握第四张九万，新摸七万，同样应排除开杠牌九万并允许开骰
+  room.seats[0].hand = [8];
+  room.seats[0].drawnTile = 6;
+  assert.deepEqual(view(0).mySelfActions?.kaiShaiTiles, [8]);
+
+  // 执行加杠开骰（亮牌含七万 6 时直接可杠上开花 + 全球人）
+  room.wall = [20, 21, 6, 17, 18, 19];
+  room.wallSlots = [0, 1, 2, 3, 4, 5];
+  t.mock.method(crypto, 'randomInt', () => 1);
+  manager.handlePlayerSelfAction(code, host.id, 'kai_shai', 8);
+  assert.equal(room.seats[0].melds[1].type, 'bu_gang');
+  assert.deepEqual(room.seats[0].hand, [6]);
+  assert.equal(view(0).mySelfActions?.canHu, true);
+  assert.equal(view(0).mySelfActions?.gangHuTile, 6);
+  assert.ok(view(0).mySelfActions?.huFans?.includes('全球人'));
+  assert.ok(view(0).mySelfActions?.huFans?.includes('杠上开花'));
+});
+
 test('未听不得开骰，点炮过后其他家仍可碰', t => {
   const {room,manager,code,view} = fixture(t);
   room.seats[0].hand = [0,0,0,...loose.slice(3)];
