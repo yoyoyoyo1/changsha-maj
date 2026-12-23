@@ -8,36 +8,41 @@ export interface TeahouseRefs {
   centerDialCanvas: HTMLCanvasElement;
   centerDialTexture: THREE.CanvasTexture;
   diceMeshes: [THREE.Mesh, THREE.Mesh];
-  teacups: THREE.Group[]; // index 0..3 matching local rotated seats (0=bottom, 1=right, 2=top, 3=left)
+  teacups: THREE.Group[]; // 0..3 matching local rotated seats
   lanterns: THREE.Group[];
-  updateCenterDial: (round: number, remaining: number, activeSeat: number, kamoMode: boolean) => void;
+  updateCenterDial: (
+    round: number,
+    remaining: number,
+    activeSeat: number,
+    kamoMode: boolean,
+    viewerSeat?: number,
+  ) => void;
   setDiceValues: (d1: number, d2: number) => void;
   triggerDiceRoll: (d1: number, d2: number) => void;
   updateDiceRoll: (dt: number) => void;
+  updateAtmosphere: (elapsed: number, animated: boolean) => void;
+  setShadowsEnabled: (enabled: boolean) => void;
   dispose: () => void;
 }
 
-/**
- * Warm muted horizontal walnut floor planks matching the cozy reference teahouse.
- */
+/** 暖胡桃木茶馆地板纹理 */
 function createWoodPlankTexture(): { colorTex: THREE.CanvasTexture; bumpTex: THREE.CanvasTexture } {
   const c = document.createElement('canvas');
   c.width = 512;
   c.height = 512;
   const ctx = c.getContext('2d')!;
 
-  ctx.fillStyle = '#4c3e35';
+  ctx.fillStyle = '#473930';
   ctx.fillRect(0, 0, 512, 512);
 
   const plankH = 64;
   for (let row = 0; row < 8; row++) {
     const y = row * plankH;
-    const tone = 72 + ((row * 13) % 14);
-    ctx.fillStyle = `rgb(${tone + 14}, ${tone + 1}, ${tone - 10})`;
+    const tone = 68 + ((row * 13) % 14);
+    ctx.fillStyle = `rgb(${tone + 15}, ${tone + 2}, ${tone - 9})`;
     ctx.fillRect(0, y + 2, 512, plankH - 3);
 
-    // Horizontal brushed wood fibers
-    ctx.strokeStyle = 'rgba(30, 20, 14, 0.22)';
+    ctx.strokeStyle = 'rgba(26, 17, 11, 0.24)';
     ctx.lineWidth = 1.4;
     for (let g = 0; g < 7; g++) {
       ctx.beginPath();
@@ -47,8 +52,7 @@ function createWoodPlankTexture(): { colorTex: THREE.CanvasTexture; bumpTex: THR
       ctx.stroke();
     }
 
-    // Plank seam
-    ctx.fillStyle = '#2d221b';
+    ctx.fillStyle = '#281e18';
     ctx.fillRect(0, y, 512, 2.5);
     const jointX = ((row * 197) % 360) + 70;
     ctx.fillRect(jointX, y, 2, plankH);
@@ -66,90 +70,113 @@ function createWoodPlankTexture(): { colorTex: THREE.CanvasTexture; bumpTex: THR
   return { colorTex, bumpTex };
 }
 
-/**
- * Rich striped rosewood / mahogany wood-grain texture for the carved table rails (like reference!).
- */
-function createMahoganyGrainTexture(): THREE.CanvasTexture {
+/** 细腻酸枝红木纹理（支持横竖双方向避免拉伸） */
+function createMahoganyGrainTexture(vertical = false): THREE.CanvasTexture {
   const c = document.createElement('canvas');
-  c.width = 512;
-  c.height = 128;
+  c.width = vertical ? 128 : 512;
+  c.height = vertical ? 512 : 128;
   const ctx = c.getContext('2d')!;
 
+  if (vertical) {
+    ctx.translate(64, 256);
+    ctx.rotate(Math.PI / 2);
+    ctx.translate(-256, -64);
+  }
+
   const baseGrad = ctx.createLinearGradient(0, 0, 0, 128);
-  baseGrad.addColorStop(0, '#783c26');
-  baseGrad.addColorStop(0.32, '#8b4a30');
-  baseGrad.addColorStop(0.68, '#6c331e');
-  baseGrad.addColorStop(1, '#582716');
+  baseGrad.addColorStop(0, '#723822');
+  baseGrad.addColorStop(0.32, '#86452b');
+  baseGrad.addColorStop(0.68, '#662f1b');
+  baseGrad.addColorStop(1, '#522313');
   ctx.fillStyle = baseGrad;
   ctx.fillRect(0, 0, 512, 128);
 
-  // Flowing dark & amber rosewood grain streaks
-  for (let i = 0; i < 34; i++) {
-    const y = (i / 34) * 128;
-    const isHighlight = i % 4 === 0;
-    ctx.strokeStyle = isHighlight
-      ? 'rgba(182, 114, 72, 0.28)'
-      : 'rgba(42, 16, 8, 0.36)';
-    ctx.lineWidth = isHighlight ? 2.2 : 1.8 + (i % 3);
+  for (let i = 0; i < 36; i++) {
+    const y = (i / 36) * 128;
+    const isHighlight = i % 5 === 0;
+    ctx.strokeStyle = isHighlight ? 'rgba(186, 120, 76, 0.25)' : 'rgba(38, 14, 7, 0.34)';
+    ctx.lineWidth = isHighlight ? 2 : 1.6 + (i % 3);
     ctx.beginPath();
     ctx.moveTo(0, y);
-    const wave = ((i % 5) - 2) * 3.5;
+    const wave = ((i % 5) - 2) * 3.2;
     ctx.bezierCurveTo(160, y + wave, 350, y - wave, 512, y);
     ctx.stroke();
   }
 
-  // Subtle top/bottom beveled highlight border along rail length
-  ctx.fillStyle = 'rgba(210, 148, 102, 0.22)';
+  ctx.fillStyle = 'rgba(216, 156, 108, 0.2)';
   ctx.fillRect(0, 4, 512, 3);
-  ctx.fillStyle = 'rgba(32, 12, 6, 0.4)';
+  ctx.fillStyle = 'rgba(28, 10, 5, 0.42)';
   ctx.fillRect(0, 122, 512, 6);
 
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
   return tex;
 }
 
-/**
- * Sage-emerald matte velvet tabletop baize with delicate gold double-border & center dial halo (like reference!).
- */
+/** 1024×1024 墨翠绒面麻将桌布（内边柔和暗角 + 精致回纹细金边 + 中央同心圆环） */
 function createFeltTexture(): THREE.CanvasTexture {
   const c = document.createElement('canvas');
-  c.width = 512;
-  c.height = 512;
+  c.width = 1024;
+  c.height = 1024;
   const ctx = c.getContext('2d')!;
 
-  // Soft warm radial felt vignette
-  const grad = ctx.createRadialGradient(256, 256, 40, 256, 256, 360);
-  grad.addColorStop(0, '#367e5f');
-  grad.addColorStop(0.7, '#2d6f53');
-  grad.addColorStop(1, '#235a43');
+  const grad = ctx.createRadialGradient(512, 512, 70, 512, 512, 720);
+  grad.addColorStop(0, '#367d5e');
+  grad.addColorStop(0.68, '#2b6c50');
+  grad.addColorStop(0.92, '#225841');
+  grad.addColorStop(1, '#18402f');
   ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, 512, 512);
+  ctx.fillRect(0, 0, 1024, 1024);
 
-  // Subtle matte felt wool micro-grain
-  for (let i = 0; i < 3600; i++) {
-    const x = (i * 73) % 512;
-    const y = (i * 119) % 512;
-    ctx.fillStyle = i % 2 === 0 ? 'rgba(255,255,255,0.026)' : 'rgba(0,0,0,0.04)';
+  // 细密毛呢织物颗粒感
+  for (let i = 0; i < 9000; i++) {
+    const x = (i * 137) % 1024;
+    const y = (i * 223) % 1024;
+    ctx.fillStyle = i % 2 === 0 ? 'rgba(255,255,255,0.022)' : 'rgba(0,0,0,0.036)';
     ctx.fillRect(x, y, 2, 2);
   }
 
-  // Refined Chinese gold inner framing lines
-  ctx.strokeStyle = 'rgba(218, 186, 114, 0.38)';
-  ctx.lineWidth = 3;
-  ctx.strokeRect(16, 16, 480, 480);
+  // 四周贴近木框的接触暗影渐晕，增强桌槽下沉立体感
+  const edgeShade = 48;
+  const topG = ctx.createLinearGradient(0, 0, 0, edgeShade);
+  topG.addColorStop(0, 'rgba(8, 22, 15, 0.42)');
+  topG.addColorStop(1, 'rgba(8, 22, 15, 0)');
+  ctx.fillStyle = topG;
+  ctx.fillRect(0, 0, 1024, edgeShade);
 
-  ctx.strokeStyle = 'rgba(218, 186, 114, 0.22)';
-  ctx.lineWidth = 1.6;
-  ctx.strokeRect(24, 24, 464, 464);
+  const botG = ctx.createLinearGradient(0, 1024, 0, 1024 - edgeShade);
+  botG.addColorStop(0, 'rgba(8, 22, 15, 0.42)');
+  botG.addColorStop(1, 'rgba(8, 22, 15, 0)');
+  ctx.fillStyle = botG;
+  ctx.fillRect(0, 1024 - edgeShade, 1024, edgeShade);
 
-  // Delicate center concentric gold circle surrounding the electric dial (matches reference!)
-  ctx.strokeStyle = 'rgba(218, 186, 114, 0.34)';
+  const leftG = ctx.createLinearGradient(0, 0, edgeShade, 0);
+  leftG.addColorStop(0, 'rgba(8, 22, 15, 0.42)');
+  leftG.addColorStop(1, 'rgba(8, 22, 15, 0)');
+  ctx.fillStyle = leftG;
+  ctx.fillRect(0, 0, edgeShade, 1024);
+
+  const rightG = ctx.createLinearGradient(1024, 0, 1024 - edgeShade, 0);
+  rightG.addColorStop(0, 'rgba(8, 22, 15, 0.42)');
+  rightG.addColorStop(1, 'rgba(8, 22, 15, 0)');
+  ctx.fillStyle = rightG;
+  ctx.fillRect(1024 - edgeShade, 0, edgeShade, 1024);
+
+  // 克制典雅的双重细金框与四角小回纹
+  ctx.strokeStyle = 'rgba(218, 186, 114, 0.36)';
+  ctx.lineWidth = 4;
+  ctx.strokeRect(32, 32, 960, 960);
+
+  ctx.strokeStyle = 'rgba(218, 186, 114, 0.2)';
   ctx.lineWidth = 2;
+  ctx.strokeRect(46, 46, 932, 932);
+
+  // 中央转盘外同心细金环
+  ctx.strokeStyle = 'rgba(218, 186, 114, 0.32)';
+  ctx.lineWidth = 3;
   ctx.beginPath();
-  ctx.arc(256, 256, 86, 0, Math.PI * 2);
+  ctx.arc(512, 512, 174, 0, Math.PI * 2);
   ctx.stroke();
 
   const tex = new THREE.CanvasTexture(c);
@@ -157,33 +184,187 @@ function createFeltTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-/**
- * Painted 6-face ivory die face texture with authentic Chinese red (1 & 4) and charcoal (2, 3, 5, 6) pips.
- */
-function createDieFaceTexture(pips: number): THREE.CanvasTexture {
+/** 暖光宣纸竹影窗格纹理（呼应参考图北墙竹影窗景） */
+function createBambooWindowTexture(): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 1024;
+  c.height = 512;
+  const ctx = c.getContext('2d')!;
+
+  const bg = ctx.createRadialGradient(512, 230, 60, 512, 256, 560);
+  bg.addColorStop(0, '#f0d59c');
+  bg.addColorStop(0.55, '#d9b574');
+  bg.addColorStop(1, '#a98146');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, 1024, 512);
+
+  // 柔和宣纸纤维
+  ctx.fillStyle = 'rgba(130, 92, 42, 0.05)';
+  for (let i = 0; i < 400; i++) {
+    ctx.fillRect((i * 79) % 1024, (i * 53) % 512, 24, 1.5);
+  }
+
+  // 淡墨窗外竹影
+  ctx.strokeStyle = 'rgba(92, 70, 38, 0.28)';
+  ctx.fillStyle = 'rgba(84, 64, 34, 0.24)';
+  const stalks = [
+    [220, 512, 260, 60],
+    [310, 512, 290, 90],
+    [680, 512, 735, 50],
+    [780, 512, 755, 110],
+  ];
+  for (const [x0, y0, x1, y1] of stalks) {
+    ctx.lineWidth = 9;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.quadraticCurveTo((x0 + x1) / 2 + 12, (y0 + y1) / 2, x1, y1);
+    ctx.stroke();
+
+    for (let k = 0; k < 5; k++) {
+      const t = 0.22 + k * 0.16;
+      const lx = x0 + (x1 - x0) * t;
+      const ly = y0 + (y1 - y0) * t;
+      for (const dir of [-1, 1]) {
+        ctx.save();
+        ctx.translate(lx, ly);
+        ctx.rotate(dir * (0.45 + (k % 2) * 0.25));
+        ctx.beginPath();
+        ctx.ellipse(dir * 42, 0, 44, 10, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/** 长沙湖湘水墨立轴挂画（岳麓清风 / 爱晚听秋） */
+function createChangshaScrollTexture(title: string, accentMaple: boolean): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 512;
+  const ctx = c.getContext('2d')!;
+
+  const grad = ctx.createLinearGradient(0, 0, 0, 512);
+  grad.addColorStop(0, '#dfd1b6');
+  grad.addColorStop(1, '#c5b28e');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 256, 512);
+
+  // 远山淡墨
+  ctx.fillStyle = 'rgba(54, 60, 56, 0.34)';
+  ctx.beginPath();
+  ctx.moveTo(0, 360);
+  ctx.quadraticCurveTo(80, 220, 150, 290);
+  ctx.quadraticCurveTo(210, 230, 256, 310);
+  ctx.lineTo(256, 512);
+  ctx.lineTo(0, 512);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = 'rgba(34, 42, 38, 0.52)';
+  ctx.beginPath();
+  ctx.moveTo(0, 430);
+  ctx.quadraticCurveTo(100, 330, 180, 390);
+  ctx.quadraticCurveTo(225, 360, 256, 400);
+  ctx.lineTo(256, 512);
+  ctx.lineTo(0, 512);
+  ctx.closePath();
+  ctx.fill();
+
+  if (accentMaple) {
+    // 爱晚亭红枫点景
+    ctx.fillStyle = 'rgba(176, 46, 36, 0.68)';
+    for (const [mx, my, mr] of [
+      [176, 178, 22],
+      [198, 198, 16],
+      [154, 196, 15],
+    ]) {
+      ctx.beginPath();
+      ctx.arc(mx, my, mr, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else {
+    ctx.fillStyle = 'rgba(176, 52, 40, 0.65)';
+    ctx.beginPath();
+    ctx.arc(182, 130, 24, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // 竖排题字与朱红印章
+  ctx.fillStyle = '#2a221c';
+  ctx.font = 'bold 28px "Noto Serif SC", "Songti SC", serif';
+  ctx.textAlign = 'center';
+  for (let i = 0; i < title.length; i++) {
+    ctx.fillText(title[i], 52, 86 + i * 36);
+  }
+  ctx.fillStyle = '#a62820';
+  ctx.fillRect(38, 86 + title.length * 36, 28, 28);
+  ctx.fillStyle = '#f5ead6';
+  ctx.font = 'bold 16px "Noto Serif SC", serif';
+  ctx.fillText('湘', 52, 106 + title.length * 36);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/** 柔和热茶蒸汽精灵贴图 */
+function createSteamTexture(): THREE.CanvasTexture {
   const c = document.createElement('canvas');
   c.width = 64;
   c.height = 64;
   const ctx = c.getContext('2d')!;
-
-  ctx.fillStyle = '#f2ece0';
+  const g = ctx.createRadialGradient(32, 32, 4, 32, 32, 30);
+  g.addColorStop(0, 'rgba(255, 248, 236, 0.42)');
+  g.addColorStop(0.55, 'rgba(255, 244, 226, 0.14)');
+  g.addColorStop(1, 'rgba(255, 244, 226, 0)');
+  ctx.fillStyle = g;
   ctx.fillRect(0, 0, 64, 64);
+  return new THREE.CanvasTexture(c);
+}
 
-  ctx.strokeStyle = '#d3c9b4';
-  ctx.lineWidth = 4;
-  ctx.strokeRect(2, 2, 60, 60);
+/** 桌底与木凳柔和接触阴影 */
+function createFloorShadowTexture(): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 256;
+  const ctx = c.getContext('2d')!;
+  const g = ctx.createRadialGradient(128, 128, 28, 128, 128, 124);
+  g.addColorStop(0, 'rgba(8, 5, 3, 0.62)');
+  g.addColorStop(0.62, 'rgba(8, 5, 3, 0.25)');
+  g.addColorStop(1, 'rgba(8, 5, 3, 0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 256, 256);
+  return new THREE.CanvasTexture(c);
+}
+
+function createDieFaceTexture(pips: number): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 96;
+  c.height = 96;
+  const ctx = c.getContext('2d')!;
+
+  ctx.fillStyle = '#f6f0e4';
+  ctx.fillRect(0, 0, 96, 96);
+  ctx.strokeStyle = '#d3c8b2';
+  ctx.lineWidth = 6;
+  ctx.strokeRect(3, 3, 90, 90);
 
   const isRed = pips === 1 || pips === 4;
-  ctx.fillStyle = isRed ? '#c83428' : '#25211e';
-  const r = pips === 1 ? 10 : 6.2;
+  ctx.fillStyle = isRed ? '#c62b22' : '#201d1a';
+  const r = pips === 1 ? 14.5 : 9;
 
   const coords: Record<number, [number, number][]> = {
-    1: [[32, 32]],
-    2: [[18, 18], [46, 46]],
-    3: [[16, 16], [32, 32], [48, 48]],
-    4: [[18, 18], [46, 18], [18, 46], [46, 46]],
-    5: [[17, 17], [47, 17], [32, 32], [17, 47], [47, 47]],
-    6: [[18, 15], [46, 15], [18, 32], [46, 32], [18, 49], [46, 49]],
+    1: [[48, 48]],
+    2: [[27, 27], [69, 69]],
+    3: [[24, 24], [48, 48], [72, 72]],
+    4: [[26, 26], [70, 26], [26, 70], [70, 70]],
+    5: [[26, 26], [70, 26], [48, 48], [26, 70], [70, 70]],
+    6: [[27, 22], [69, 22], [27, 48], [69, 48], [27, 74], [69, 74]],
   };
 
   for (const [px, py] of coords[pips] ?? coords[1]) {
@@ -252,13 +433,13 @@ function createPlaqueTexture(): THREE.CanvasTexture {
   c.width = 512;
   c.height = 160;
   const ctx = c.getContext('2d')!;
-  ctx.fillStyle = '#2a120c';
+  ctx.fillStyle = '#28120c';
   ctx.fillRect(0, 0, 512, 160);
   ctx.strokeStyle = '#d4aa55';
   ctx.lineWidth = 8;
   ctx.strokeRect(10, 10, 492, 140);
 
-  ctx.fillStyle = '#e8c46f';
+  ctx.fillStyle = '#ebd08a';
   ctx.font = '900 72px "Noto Serif SC", "Songti SC", serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
@@ -269,51 +450,87 @@ function createPlaqueTexture(): THREE.CanvasTexture {
   return tex;
 }
 
+const WIND_CHARS = ['东', '南', '西', '北'];
+
+/**
+ * 512×512 高清中央嵌入式茶木转盘：
+ * 含四向风位标（东/南/西/北）、柔和金色当前行动方向灯条、清晰醒目的余牌数与局数。
+ */
 function drawCenterDial(
   canvas: HTMLCanvasElement,
   round: number,
   remaining: number,
   activeSeat: number,
   kamoMode: boolean,
+  viewerSeat = 0,
 ): void {
   const ctx = canvas.getContext('2d')!;
-  ctx.fillStyle = '#272321';
-  ctx.fillRect(0, 0, 256, 256);
+  ctx.fillStyle = '#201b19';
+  ctx.fillRect(0, 0, 512, 512);
 
-  // Double gold bevel frame (matches reference screenshot center square!)
-  ctx.strokeStyle = '#d3b267';
-  ctx.lineWidth = 10;
-  ctx.strokeRect(8, 8, 240, 240);
+  // 温润金属漆面内嵌边框
+  ctx.strokeStyle = '#cfa95e';
+  ctx.lineWidth = 14;
+  ctx.strokeRect(10, 10, 492, 492);
 
-  ctx.strokeStyle = '#8b6d33';
-  ctx.lineWidth = 3;
-  ctx.strokeRect(20, 20, 216, 216);
+  ctx.strokeStyle = 'rgba(182, 146, 78, 0.45)';
+  ctx.lineWidth = 4;
+  ctx.strokeRect(28, 28, 456, 456);
 
-  // Subtle wind indicator bar on the active turn edge
+  // 中心微径向光晕
+  const innerG = ctx.createRadialGradient(256, 256, 24, 256, 256, 210);
+  innerG.addColorStop(0, '#2c2623');
+  innerG.addColorStop(1, '#1a1513');
+  ctx.fillStyle = innerG;
+  ctx.fillRect(32, 32, 448, 448);
+
+  // 四方风位与当前行动柔和灯带（0=下/本地, 1=右, 2=上, 3=左）
   const edgeBars: [number, number, number, number][] = [
-    [56, 232, 144, 8], // 0: bottom
-    [232, 56, 8, 144], // 1: right
-    [56, 16, 144, 8], // 2: top
-    [16, 56, 8, 144], // 3: left
+    [136, 462, 240, 14], // bottom
+    [462, 136, 14, 240], // right
+    [136, 36, 240, 14], // top
+    [36, 136, 14, 240], // left
   ];
-  const bar = edgeBars[activeSeat] ?? edgeBars[0];
-  ctx.fillStyle = '#f3cb68';
-  ctx.fillRect(bar[0], bar[1], bar[2], bar[3]);
+  const windCoords: [number, number][] = [
+    [256, 434], // bottom
+    [434, 256], // right
+    [256, 78], // top
+    [78, 256], // left
+  ];
 
-  // Crisp round header & giant wall remaining counter
+  for (let local = 0; local < 4; local++) {
+    const isActive = local === activeSeat;
+    const bar = edgeBars[local];
+    ctx.fillStyle = isActive ? '#f0c563' : 'rgba(140, 114, 72, 0.24)';
+    ctx.beginPath();
+    ctx.roundRect(bar[0], bar[1], bar[2], bar[3], 6);
+    ctx.fill();
+
+    const windLabel = WIND_CHARS[(viewerSeat + local) % 4];
+    const [wx, wy] = windCoords[local];
+    ctx.fillStyle = isActive ? '#ffe6a3' : '#9c8668';
+    ctx.font = 'bold 34px "Noto Serif SC", "Songti SC", serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(windLabel, wx, wy);
+  }
+
+  // 局数与模式
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillStyle = '#d8bc7d';
-  ctx.font = 'bold 26px "Noto Serif SC", "Noto Sans SC", sans-serif';
-  ctx.fillText(`东风${Math.max(1, round)}局`, 128, 96);
+  ctx.font = 'bold 34px "Noto Serif SC", "Noto Sans SC", sans-serif';
+  ctx.fillText(`第 ${Math.max(1, round)} 局`, 256, 176);
 
-  ctx.fillStyle = '#f8f0dc';
-  ctx.font = '900 66px monospace';
-  ctx.fillText(String(remaining), 128, 154);
+  // 清晰醒目的余牌数
+  ctx.fillStyle = '#faf2e1';
+  ctx.font = '900 116px "DIN Alternate", "Bahnschrift", monospace';
+  ctx.fillText(String(remaining), 256, 268);
 
-  ctx.fillStyle = kamoMode ? '#e68c74' : '#8fd0a8';
-  ctx.font = 'bold 17px "Noto Sans SC", sans-serif';
-  ctx.fillText(kamoMode ? '卡摸' : '常规', 128, 204);
+  // 克制模式小标签
+  ctx.fillStyle = kamoMode ? '#e89578' : '#8fd0a8';
+  ctx.font = 'bold 26px "Noto Sans SC", sans-serif';
+  ctx.fillText(kamoMode ? '卡摸 · 余牌' : '常规 · 余牌', 256, 356);
 }
 
 export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): TeahouseRefs {
@@ -332,7 +549,7 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
     return m;
   };
 
-  // ==================== FLOOR & ARCHITECTURE (18m x 18m Warm Teahouse) ====================
+  // ==================== 茶馆木地板与围护建筑 ====================
   const { colorTex: woodTex, bumpTex: woodBump } = createWoodPlankTexture();
   woodTex.anisotropy = Math.min(8, maxAnisotropy);
   textures.push(woodTex, woodBump);
@@ -345,7 +562,7 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
       bumpScale: 0.014,
       roughness: 0.82,
       metalness: 0.02,
-      envMapIntensity: 0.18,
+      envMapIntensity: 0.16,
     }),
   );
   const floorMesh = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(18, 18)), floorMat);
@@ -354,42 +571,58 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
   floorMesh.name = 'teahouse_floor';
   root.add(floorMesh);
 
-  // Subtle dark teahouse walls & clean timber trim beams matching reference backdrop
+  // 温润茶褐灰墙面 + 实木护墙板（彻底告别纯黑空洞背景）
   const wallMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0x352a22,
-      roughness: 0.92,
+      color: 0x3b2d23,
+      roughness: 0.9,
       metalness: 0,
-      envMapIntensity: 0.08,
+      envMapIntensity: 0.1,
     }),
   );
   const wainscotMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0x291f18,
-      roughness: 0.84,
+      color: 0x2c1f16,
+      roughness: 0.78,
       metalness: 0.03,
-      envMapIntensity: 0.1,
+      envMapIntensity: 0.14,
     }),
   );
   const timberMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0x5c3420,
-      roughness: 0.62,
+      color: 0x5c331e,
+      roughness: 0.58,
       metalness: 0.05,
-      envMapIntensity: 0.25,
+      envMapIntensity: 0.26,
     }),
   );
   const brassMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0xd9b864,
-      roughness: 0.34,
-      metalness: 0.78,
-      envMapIntensity: 0.82,
+      color: 0xdab868,
+      roughness: 0.3,
+      metalness: 0.82,
+      envMapIntensity: 0.85,
     }),
   );
 
-  const wallH = 6.2;
-  const roomHalf = 8.4;
+  const bambooWinTex = createBambooWindowTexture();
+  bambooWinTex.anisotropy = Math.min(8, maxAnisotropy);
+  textures.push(bambooWinTex);
+  const bambooWindowMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: bambooWinTex,
+      emissive: new THREE.Color(0xdba453),
+      emissiveMap: bambooWinTex,
+      emissiveIntensity: 0.42,
+      roughness: 0.92,
+      envMapIntensity: 0.05,
+    }),
+  );
+
+  const wallH = 5.6;
+  // 温馨包厢尺度（5.0m 半径），让北墙暖光竹影格窗与书画立轴自然映入经典与全景视角背景！
+  const roomHalf = 5.0;
   const wallPositions: { pos: [number, number, number]; rotY: number }[] = [
     { pos: [0, wallH / 2, -roomHalf], rotY: 0 },
     { pos: [0, wallH / 2, roomHalf], rotY: Math.PI },
@@ -398,17 +631,8 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
   ];
 
   const wallGeo = trackGeo(new THREE.PlaneGeometry(roomHalf * 2, wallH));
-  const wainscotGeo = trackGeo(new THREE.BoxGeometry(roomHalf * 2, 1.25, 0.12));
-  const beamGeo = trackGeo(new THREE.BoxGeometry(roomHalf * 2, 0.11, 0.14));
-  const latticeGlowMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0xe2be82,
-      emissive: 0xc2883a,
-      emissiveIntensity: 0.28,
-      roughness: 0.94,
-      envMapIntensity: 0.06,
-    }),
-  );
+  const wainscotGeo = trackGeo(new THREE.BoxGeometry(roomHalf * 2, 1.18, 0.12));
+  const beamGeo = trackGeo(new THREE.BoxGeometry(roomHalf * 2, 0.085, 0.14));
 
   for (let wi = 0; wi < wallPositions.length; wi++) {
     const w = wallPositions[wi];
@@ -420,67 +644,95 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
     wg.add(plane);
 
     const wainscot = new THREE.Mesh(wainscotGeo, wainscotMat);
-    wainscot.position.set(0, -wallH / 2 + 0.625, 0.05);
+    wainscot.position.set(0, -wallH / 2 + 0.59, 0.05);
     wg.add(wainscot);
 
-    // Horizontal architectural timber rail across wall (clean reference line right behind the top cat!)
+    // 贯穿茶馆的红木腰线（精确贴合窗台高度，呼应参考图）
     const wallBeam = new THREE.Mesh(beamGeo, timberMat);
-    wallBeam.position.set(0, wi === 0 ? -1.18 : -0.55, 0.12);
+    wallBeam.position.set(0, -wallH / 2 + 1.2, 0.11);
     wg.add(wallBeam);
 
-    // Warm shoji lattice windows (centered prominently on north wall directly behind top cat like reference!)
-    const windowXs = wi === 0 ? [0] : [-4.2, 4.2];
+    // 北墙宽幅暖光竹影雕花格窗（底部 1.22m 直上 3.45m，在经典/全景/大厅视角中均温暖呈现）
+    const windowXs = wi === 0 ? [0] : [-2.6, 2.6];
     for (const wx of windowXs) {
       const isNorthCenter = wi === 0 && wx === 0;
-      const winW = isNorthCenter ? 5.6 : 2.6;
-      const winH = isNorthCenter ? 1.85 : 2.1;
-      const winY = isNorthCenter ? -1.12 : 0.62;
+      const winW = isNorthCenter ? 5.2 : 2.1;
+      const winH = isNorthCenter ? 2.2 : 1.85;
+      const winY = isNorthCenter ? -wallH / 2 + 2.32 : -wallH / 2 + 2.35;
 
-      const winPanel = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(winW, winH)), latticeGlowMat);
-      winPanel.position.set(wx, winY, 0.04);
+      const winPanel = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(winW, winH)), bambooWindowMat);
+      // 必须置于 frame 前表面 (+0.06) 之前，确保暖光竹影宣纸清晰呈现！
+      winPanel.position.set(wx, winY, 0.064);
       wg.add(winPanel);
 
-      const frame = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(winW + 0.18, winH + 0.18, 0.09)), timberMat);
+      const frame = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(winW + 0.18, winH + 0.18, 0.1)), timberMat);
       frame.position.set(wx, winY, 0.01);
       wg.add(frame);
 
-      const vCols = isNorthCenter ? [-2.1, -1.4, -0.7, 0, 0.7, 1.4, 2.1] : [-0.65, 0, 0.65];
+      const vCols = isNorthCenter ? [-2.0, -1.33, -0.66, 0, 0.66, 1.33, 2.0] : [-0.52, 0, 0.52];
       for (const lx of vCols) {
-        const mullion = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.055, winH, 0.08)), timberMat);
-        mullion.position.set(wx + lx, winY, 0.06);
+        const mullion = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.048, winH, 0.05)), timberMat);
+        mullion.position.set(wx + lx, winY, 0.078);
         wg.add(mullion);
       }
       for (const ly of [-winH * 0.28, 0, winH * 0.28]) {
-        const bar = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(winW, 0.055, 0.08)), timberMat);
-        bar.position.set(wx, winY + ly, 0.06);
+        const bar = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(winW, 0.048, 0.05)), timberMat);
+        bar.position.set(wx, winY + ly, 0.078);
         wg.add(bar);
       }
     }
     root.add(wg);
   }
 
-  // Timber Corner Pillars
-  const pillarGeo = trackGeo(new THREE.CylinderGeometry(0.24, 0.28, wallH, 12));
-  for (const px of [-7.9, 7.9]) {
-    for (const pz of [-7.9, 7.9]) {
+  // 长沙特色书画立轴（东西墙对称点缀）
+  const scrollLeftTex = createChangshaScrollTexture('岳麓清风', false);
+  const scrollRightTex = createChangshaScrollTexture('爱晚听秋', true);
+  textures.push(scrollLeftTex, scrollRightTex);
+
+  const buildWallScroll = (
+    tex: THREE.CanvasTexture,
+    pos: [number, number, number],
+    rotY: number,
+  ) => {
+    const g = new THREE.Group();
+    g.position.set(...pos);
+    g.rotation.y = rotY;
+    const mat = trackMat(new THREE.MeshStandardMaterial({ map: tex, roughness: 0.88 }));
+    const body = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(0.95, 1.9)), mat);
+    const rodGeo = trackGeo(new THREE.CylinderGeometry(0.022, 0.022, 1.1, 10));
+    rodGeo.rotateZ(Math.PI / 2);
+    const topRod = new THREE.Mesh(rodGeo, timberMat);
+    topRod.position.y = 0.96;
+    const botRod = new THREE.Mesh(rodGeo, timberMat);
+    botRod.position.y = -0.96;
+    g.add(body, topRod, botRod);
+    root.add(g);
+  };
+  buildWallScroll(scrollLeftTex, [-roomHalf + 0.14, 2.35, 0], Math.PI / 2);
+  buildWallScroll(scrollRightTex, [roomHalf - 0.14, 2.35, 0], -Math.PI / 2);
+
+  // 四角立柱
+  const pillarGeo = trackGeo(new THREE.CylinderGeometry(0.2, 0.23, wallH, 12));
+  for (const px of [-4.72, 4.72]) {
+    for (const pz of [-4.72, 4.72]) {
       const pillar = new THREE.Mesh(pillarGeo, timberMat);
       pillar.position.set(px, wallH / 2, pz);
       root.add(pillar);
     }
   }
 
-  // Calligraphy Plaque ("岳麓茶馆") high on North Wall
+  // 北墙「岳麓茶馆」金字牌匾
   const plaqueTex = createPlaqueTexture();
   textures.push(plaqueTex);
   const plaqueMat = trackMat(
     new THREE.MeshStandardMaterial({
       color: 0xffffff,
       map: plaqueTex,
-      roughness: 0.55,
-      metalness: 0.15,
+      roughness: 0.52,
+      metalness: 0.16,
     }),
   );
-  const plaque = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(3.2, 1.0, 0.12)), [
+  const plaque = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.8, 0.86, 0.1)), [
     timberMat,
     timberMat,
     timberMat,
@@ -488,135 +740,192 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
     plaqueMat,
     timberMat,
   ]);
-  plaque.position.set(0, 5.25, -roomHalf + 0.14);
+  plaque.position.set(0, 4.18, -roomHalf + 0.12);
   root.add(plaque);
 
-  // Chinese Folding Ink-Painting Screens in far corners (unobtrusive in classic view, rich in panoramic/roaming)
+  // 水墨山水折扇屏风
   const screenTex = createScreenInkTexture();
   textures.push(screenTex);
   const screenFaceMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0xffffff,
-      map: screenTex,
-      roughness: 0.9,
-      metalness: 0,
-    }),
+    new THREE.MeshStandardMaterial({ color: 0xffffff, map: screenTex, roughness: 0.88 }),
   );
   const buildFoldingScreen = (x: number, z: number, rotY: number) => {
     const sg = new THREE.Group();
     sg.position.set(x, 0, z);
     sg.rotation.y = rotY;
-    const angles = [-0.28, 0.18, -0.22, 0.25];
+    const angles = [-0.24, 0.16, -0.2, 0.22];
     for (let i = 0; i < 4; i++) {
       const panel = new THREE.Group();
-      panel.position.set((i - 1.5) * 0.72, 1.32, (i % 2) * 0.12);
+      panel.position.set((i - 1.5) * 0.56, 1.08, (i % 2) * 0.09);
       panel.rotation.y = angles[i];
-      const frame = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.74, 2.64, 0.05)), timberMat);
-      const art = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(0.62, 2.38)), screenFaceMat);
-      art.position.z = 0.028;
+      const frame = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.58, 2.16, 0.04)), timberMat);
+      const art = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(0.48, 1.94)), screenFaceMat);
+      art.position.z = 0.024;
       panel.add(frame, art);
       sg.add(panel);
     }
     root.add(sg);
   };
-  buildFoldingScreen(-6.2, -6.4, 0.55);
-  buildFoldingScreen(6.2, -6.4, -0.55);
+  buildFoldingScreen(-3.6, -3.9, 0.62);
+  buildFoldingScreen(3.6, -3.9, -0.62);
 
-  // Hanging Warm Paper Lanterns
+  // 镂空实木博古茶架（真正的多层隔板结构，茶罐与紫砂壶稳稳立于层板之上）
+  const shelfGroup = new THREE.Group();
+  shelfGroup.position.set(-4.58, 0, -1.75);
+  shelfGroup.rotation.y = Math.PI / 2;
+  const shelfBack = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.42, 2.05, 0.04)), wainscotMat);
+  shelfBack.position.set(0, 1.025, -0.14);
+  shelfGroup.add(shelfBack);
+  for (const sx of [-0.68, 0.68]) {
+    const upright = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.06, 2.05, 0.3)), timberMat);
+    upright.position.set(sx, 1.025, 0);
+    shelfGroup.add(upright);
+  }
+  for (const sy of [0.12, 0.72, 1.32, 2.02]) {
+    const plank = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.42, 0.05, 0.32)), timberMat);
+    plank.position.set(0, sy, 0);
+    shelfGroup.add(plank);
+  }
+  const celadonMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x6ba18e, roughness: 0.32, metalness: 0.06 }),
+  );
+  const clayMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x7b3e2b, roughness: 0.54, metalness: 0.04 }),
+  );
+  for (const [jx, jy, mat] of [
+    [-0.36, 0.87, celadonMat],
+    [0.32, 0.87, clayMat],
+    [-0.24, 1.47, clayMat],
+    [0.34, 1.47, celadonMat],
+  ] as const) {
+    const jar = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.115, 14, 10)), mat);
+    jar.scale.set(1, 1.15, 1);
+    jar.position.set(jx, jy, 0.02);
+    shelfGroup.add(jar);
+  }
+  root.add(shelfGroup);
+
+  // 暖红丝绸挂灯笼
   const lanterns: THREE.Group[] = [];
   const lanternBodyMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0xd94826,
-      emissive: 0xe67222,
-      emissiveIntensity: 0.78,
-      roughness: 0.74,
+      color: 0xd64526,
+      emissive: 0xe87324,
+      emissiveIntensity: 0.82,
+      roughness: 0.72,
     }),
   );
   const lanternCoords: [number, number][] = [
-    [-4.6, -4.6],
-    [4.6, -4.6],
-    [-4.6, 4.6],
-    [4.6, 4.6],
+    [-4.1, -4.1],
+    [4.1, -4.1],
+    [-4.1, 4.1],
+    [4.1, 4.1],
   ];
   for (const [lx, lz] of lanternCoords) {
     const lg = new THREE.Group();
-    lg.position.set(lx, 5.6, lz);
-    const cord = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.015, 0.015, 1.1, 6)), timberMat);
-    cord.position.y = -0.55;
+    lg.position.set(lx, 5.75, lz);
+    const cord = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.015, 0.015, 1.05, 6)), timberMat);
+    cord.position.y = -0.52;
     lg.add(cord);
 
     const body = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.3, 14, 12)), lanternBodyMat);
     body.scale.set(1.0, 1.18, 1.0);
-    body.position.y = -1.25;
+    body.position.y = -1.2;
     lg.add(body);
 
     const topCap = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.13, 0.17, 0.08, 12)), brassMat);
-    topCap.position.y = -0.9;
+    topCap.position.y = -0.86;
     const botCap = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.15, 0.11, 0.08, 12)), brassMat);
-    botCap.position.y = -1.6;
+    botCap.position.y = -1.54;
     const tassel = new THREE.Mesh(trackGeo(new THREE.ConeGeometry(0.048, 0.26, 8)), lanternBodyMat);
-    tassel.position.y = -1.78;
+    tassel.position.y = -1.72;
     lg.add(topCap, botCap, tassel);
 
-    const pLight = new THREE.PointLight(0xffaa58, 1.15, 13, 1.8);
-    pLight.position.y = -1.3;
+    const pLight = new THREE.PointLight(0xffb162, 1.35, 14, 1.7);
+    pLight.position.y = -1.25;
     lg.add(pLight);
 
     root.add(lg);
     lanterns.push(lg);
   }
 
-  // ==================== REDESIGNED 3D ROSEWOOD MAHOGANY MAHJONG TABLE ====================
+  // ==================== 精修红木麻将桌（低檐不挡手牌 + 细腻铜包角） ====================
   const tableTopY = 1.05;
   const tableGroup = new THREE.Group();
   root.add(tableGroup);
 
-  const mahoganyTex = createMahoganyGrainTexture();
-  mahoganyTex.anisotropy = Math.min(8, maxAnisotropy);
-  textures.push(mahoganyTex);
+  const mahoganyLongTex = createMahoganyGrainTexture(false);
+  mahoganyLongTex.anisotropy = Math.min(8, maxAnisotropy);
+  const mahoganySideTex = createMahoganyGrainTexture(true);
+  mahoganySideTex.anisotropy = Math.min(8, maxAnisotropy);
+  textures.push(mahoganyLongTex, mahoganySideTex);
 
-  const mahoganyRailMat = trackMat(
+  const mahoganyRailLongMat = trackMat(
     new THREE.MeshStandardMaterial({
       color: 0xffffff,
-      map: mahoganyTex,
-      roughness: 0.46,
+      map: mahoganyLongTex,
+      roughness: 0.44,
+      metalness: 0.05,
+      envMapIntensity: 0.34,
+    }),
+  );
+  const mahoganyRailSideMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: mahoganySideTex,
+      roughness: 0.44,
       metalness: 0.05,
       envMapIntensity: 0.34,
     }),
   );
   const mahoganyDarkMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0x4d2113,
-      roughness: 0.56,
+      color: 0x4b2012,
+      roughness: 0.54,
       metalness: 0.05,
-      envMapIntensity: 0.26,
+      envMapIntensity: 0.24,
     }),
   );
 
-  // Pedestal base, sculpted apron skirt & under-table chassis
-  const plinth = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.76, 0.92, 0.14, 8)), mahoganyDarkMat);
+  // 桌底接触阴影，让桌子稳稳扎根地板
+  const floorShadowTex = createFloorShadowTexture();
+  textures.push(floorShadowTex);
+  const tableShadowMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      map: floorShadowTex,
+      transparent: true,
+      depthWrite: false,
+      opacity: 0.65,
+    }),
+  );
+  const tableShadow = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(3.4, 3.4)), tableShadowMat);
+  tableShadow.rotation.x = -Math.PI / 2;
+  tableShadow.position.y = 0.008;
+  root.add(tableShadow);
+
+  const plinth = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.76, 0.94, 0.14, 16)), mahoganyDarkMat);
   plinth.position.y = 0.07;
-  const column = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.38, 0.48, 0.72, 8)), mahoganyDarkMat);
+  const column = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.36, 0.46, 0.72, 16)), mahoganyDarkMat);
   column.position.y = 0.5;
-  const underBox = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.56, 0.2, 2.56)), mahoganyDarkMat);
+  const underBox = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.58, 0.21, 2.58)), mahoganyDarkMat);
   underBox.position.y = 0.91;
   underBox.castShadow = true;
   underBox.receiveShadow = true;
   tableGroup.add(plinth, column, underBox);
 
-  // Tiered Beveled Rosewood Rim Rails (outer width 2.74m, inner well 2.26m -> generous 0.24m wide striped rim!)
-  const rimH = 0.125;
-  const rimY = tableTopY + 0.02;
+  // 优化高度的红木桌沿（顶部仅高于桌面 4.95cm，既具厚重实体感又彻底杜绝遮挡底部手牌！）
+  const rimH = 0.095;
+  const rimY = tableTopY + 0.002;
   const railLong = trackGeo(new THREE.BoxGeometry(2.74, rimH, 0.24));
   const railSide = trackGeo(new THREE.BoxGeometry(0.24, rimH, 2.26));
 
-  const rimNorth = new THREE.Mesh(railLong, mahoganyRailMat);
+  const rimNorth = new THREE.Mesh(railLong, mahoganyRailLongMat);
   rimNorth.position.set(0, rimY, -1.25);
-  const rimSouth = new THREE.Mesh(railLong, mahoganyRailMat);
+  const rimSouth = new THREE.Mesh(railLong, mahoganyRailLongMat);
   rimSouth.position.set(0, rimY, 1.25);
-  const rimEast = new THREE.Mesh(railSide, mahoganyRailMat);
+  const rimEast = new THREE.Mesh(railSide, mahoganyRailSideMat);
   rimEast.position.set(1.25, rimY, 0);
-  const rimWest = new THREE.Mesh(railSide, mahoganyRailMat);
+  const rimWest = new THREE.Mesh(railSide, mahoganyRailSideMat);
   rimWest.position.set(-1.25, rimY, 0);
   [rimNorth, rimSouth, rimEast, rimWest].forEach((r) => {
     r.castShadow = true;
@@ -624,9 +933,9 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
     tableGroup.add(r);
   });
 
-  // Recessed inner molding lip framing the green felt cleanly (gives rich depth like reference!)
-  const lipLong = trackGeo(new THREE.BoxGeometry(2.3, 0.032, 0.035));
-  const lipSide = trackGeo(new THREE.BoxGeometry(0.035, 0.032, 2.26));
+  // 精致内收线脚
+  const lipLong = trackGeo(new THREE.BoxGeometry(2.3, 0.024, 0.03));
+  const lipSide = trackGeo(new THREE.BoxGeometry(0.03, 0.024, 2.26));
   const lipCoords: [THREE.BufferGeometry, number, number][] = [
     [lipLong, 0, -1.135],
     [lipLong, 0, 1.135],
@@ -635,27 +944,53 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
   ];
   for (const [geo, lx, lz] of lipCoords) {
     const lip = new THREE.Mesh(geo, mahoganyDarkMat);
-    lip.position.set(lx, tableTopY + 0.016, lz);
+    lip.position.set(lx, tableTopY + 0.012, lz);
     tableGroup.add(lip);
   }
 
-  // Sculpted Satin-Brass Corner Caps (L-wrapped gold corner plates like the reference screenshot!)
-  const cornerCapGeo = trackGeo(new THREE.BoxGeometry(0.28, rimH + 0.018, 0.28));
-  const cornerTrimHGeo = trackGeo(new THREE.BoxGeometry(0.36, rimH + 0.014, 0.14));
-  const cornerTrimVGeo = trackGeo(new THREE.BoxGeometry(0.14, rimH + 0.014, 0.36));
+  // 精致倒角拉丝黄铜包角（带圆润边角与装饰铆钉，取代生硬方块）
+  const cornerShape = new THREE.Shape();
+  const cs = 0.132;
+  const cr = 0.026;
+  cornerShape.moveTo(-cs + cr, -cs);
+  cornerShape.lineTo(cs - cr, -cs);
+  cornerShape.quadraticCurveTo(cs, -cs, cs, -cs + cr);
+  cornerShape.lineTo(cs, cs - cr);
+  cornerShape.quadraticCurveTo(cs, cs, cs - cr, cs);
+  cornerShape.lineTo(-cs + cr, cs);
+  cornerShape.quadraticCurveTo(-cs, cs, -cs, cs - cr);
+  cornerShape.lineTo(-cs, -cs + cr);
+  cornerShape.quadraticCurveTo(-cs, -cs, -cs + cr, -cs);
+
+  const cornerCapGeo = trackGeo(
+    new THREE.ExtrudeGeometry(cornerShape, {
+      depth: rimH + 0.008,
+      bevelEnabled: true,
+      bevelThickness: 0.007,
+      bevelSize: 0.007,
+      bevelSegments: 2,
+      curveSegments: 5,
+    }),
+  );
+  cornerCapGeo.rotateX(-Math.PI / 2);
+  cornerCapGeo.translate(0, -(rimH + 0.008) / 2, 0);
+
+  const rivetGeo = trackGeo(new THREE.SphereGeometry(0.014, 10, 8));
   for (const sx of [-1, 1]) {
     for (const sz of [-1, 1]) {
       const cap = new THREE.Mesh(cornerCapGeo, brassMat);
-      cap.position.set(sx * 1.24, rimY + 0.005, sz * 1.24);
-      const wingX = new THREE.Mesh(cornerTrimHGeo, brassMat);
-      wingX.position.set(sx * 1.16, rimY + 0.004, sz * 1.31);
-      const wingZ = new THREE.Mesh(cornerTrimVGeo, brassMat);
-      wingZ.position.set(sx * 1.31, rimY + 0.004, sz * 1.16);
-      tableGroup.add(cap, wingX, wingZ);
+      cap.position.set(sx * 1.245, rimY + 0.003, sz * 1.245);
+      cap.castShadow = true;
+      tableGroup.add(cap);
+
+      const rivet = new THREE.Mesh(rivetGeo, brassMat);
+      rivet.scale.set(1, 0.45, 1);
+      rivet.position.set(sx * 1.245, rimY + rimH / 2 + 0.014, sz * 1.245);
+      tableGroup.add(rivet);
     }
   }
 
-  // Matte Sage-Emerald Velvet Tabletop (strictly matte, zero glare!)
+  // 1024×1024 柔和翠绿织物桌面
   const feltTex = createFeltTexture();
   feltTex.anisotropy = Math.min(8, maxAnisotropy);
   textures.push(feltTex);
@@ -663,7 +998,7 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
     new THREE.MeshStandardMaterial({
       color: 0xffffff,
       map: feltTex,
-      roughness: 0.96,
+      roughness: 0.94,
       metalness: 0.0,
       envMapIntensity: 0.08,
     }),
@@ -674,11 +1009,11 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
   feltTop.receiveShadow = true;
   tableGroup.add(feltTop);
 
-  // Central Electric Control Dial (sleek gold-framed square like reference!)
+  // 中央嵌入式 512×512 电子风位转盘
   const centerDialCanvas = document.createElement('canvas');
-  centerDialCanvas.width = 256;
-  centerDialCanvas.height = 256;
-  drawCenterDial(centerDialCanvas, 1, 55, 0, false);
+  centerDialCanvas.width = 512;
+  centerDialCanvas.height = 512;
+  drawCenterDial(centerDialCanvas, 1, 55, 0, false, 0);
   const centerDialTexture = new THREE.CanvasTexture(centerDialCanvas);
   centerDialTexture.colorSpace = THREE.SRGBColorSpace;
   centerDialTexture.anisotropy = Math.min(8, maxAnisotropy);
@@ -688,12 +1023,15 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
     new THREE.MeshStandardMaterial({
       color: 0xffffff,
       map: centerDialTexture,
-      roughness: 0.68,
+      emissive: new THREE.Color(0xffffff),
+      emissiveMap: centerDialTexture,
+      emissiveIntensity: 0.22,
+      roughness: 0.62,
       metalness: 0.08,
-      envMapIntensity: 0.2,
+      envMapIntensity: 0.22,
     }),
   );
-  const dialPlate = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.44, 0.022, 0.44)), [
+  const dialPlate = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.45, 0.02, 0.45)), [
     brassMat,
     brassMat,
     dialMat,
@@ -701,10 +1039,10 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
     brassMat,
     brassMat,
   ]);
-  dialPlate.position.y = tableTopY + 0.011;
+  dialPlate.position.y = tableTopY + 0.01;
   tableGroup.add(dialPlate);
 
-  // Two Painted 6-Face Ivory 3D Dice with real red & charcoal pips!
+  // 两枚精绘象牙红黑点数骰子
   const dieFaceOrder = [1, 6, 2, 5, 3, 4];
   const dieMats = dieFaceOrder.map((pips) => {
     const t = createDieFaceTexture(pips);
@@ -713,40 +1051,51 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
       new THREE.MeshStandardMaterial({
         color: 0xffffff,
         map: t,
-        roughness: 0.72,
+        emissive: new THREE.Color(0xffffff),
+        emissiveMap: t,
+        emissiveIntensity: 0.2,
+        roughness: 0.62,
         metalness: 0.0,
         envMapIntensity: 0.16,
       }),
     );
   });
-  const diceGeo = trackGeo(new THREE.BoxGeometry(0.054, 0.054, 0.054));
+  const diceGeo = trackGeo(new THREE.BoxGeometry(0.05, 0.05, 0.05));
   const d1 = new THREE.Mesh(diceGeo, dieMats);
-  d1.position.set(-0.14, tableTopY + 0.05, -0.135);
+  d1.position.set(-0.13, tableTopY + 0.046, -0.125);
   d1.rotation.y = 0.22;
   d1.castShadow = true;
   const d2 = new THREE.Mesh(diceGeo, dieMats);
-  d2.position.set(0.14, tableTopY + 0.05, -0.135);
+  d2.position.set(0.13, tableTopY + 0.046, -0.125);
   d2.rotation.y = -0.18;
   d2.castShadow = true;
   tableGroup.add(d1, d2);
 
-  // ==================== 4 WOODEN STOOLS & SIDE TEA TRAYS WITH CUPS/DISHES ====================
+  // ==================== 四方红木圆凳与观战小方凳（含接地阴影） ====================
   const stoolSeats: [number, number][] = [
     [0, 1.98],
     [1.98, 0],
     [0, -1.98],
     [-1.98, 0],
   ];
-  const stoolTopGeo = trackGeo(new THREE.CylinderGeometry(0.39, 0.36, 0.07, 20));
-  const stoolLegGeo = trackGeo(new THREE.CylinderGeometry(0.04, 0.032, 0.62, 8));
-  const cushionMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x9c3228, roughness: 0.88 }));
-  const cushionGeo = trackGeo(new THREE.CylinderGeometry(0.35, 0.36, 0.055, 20));
+  const stoolTopGeo = trackGeo(new THREE.CylinderGeometry(0.39, 0.36, 0.07, 22));
+  const stoolLegGeo = trackGeo(new THREE.CylinderGeometry(0.038, 0.03, 0.62, 10));
+  const cushionMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x9c3228, roughness: 0.86 }));
+  const cushionGeo = trackGeo(new THREE.CylinderGeometry(0.35, 0.36, 0.055, 22));
+  const stoolShadowGeo = trackGeo(new THREE.PlaneGeometry(1.1, 1.1));
 
   for (const [sx, sz] of stoolSeats) {
     const stool = new THREE.Group();
     stool.position.set(sx, 0, sz);
+
+    const sh = new THREE.Mesh(stoolShadowGeo, tableShadowMat);
+    sh.rotation.x = -Math.PI / 2;
+    sh.position.y = 0.008;
+    stool.add(sh);
+
     const top = new THREE.Mesh(stoolTopGeo, mahoganyDarkMat);
     top.position.y = 0.62;
+    top.castShadow = true;
     const cushion = new THREE.Mesh(cushionGeo, cushionMat);
     cushion.position.y = 0.675;
     stool.add(top, cushion);
@@ -759,11 +1108,11 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
     root.add(stool);
   }
 
-  // 4 Fixed Side-Rear Spectator Viewing Stools (观战小方凳，位于每位牌手侧后方)
-  const specStoolTopGeo = trackGeo(new THREE.BoxGeometry(0.56, 0.06, 0.56));
-  const specCushionGeo = trackGeo(new THREE.BoxGeometry(0.48, 0.045, 0.48));
-  const specCushionMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x2f5a46, roughness: 0.9 }));
-  const specLegGeo = trackGeo(new THREE.CylinderGeometry(0.032, 0.028, 0.52, 8));
+  // 4 张观战小方凳
+  const specStoolTopGeo = trackGeo(new THREE.BoxGeometry(0.54, 0.058, 0.54));
+  const specCushionGeo = trackGeo(new THREE.BoxGeometry(0.46, 0.042, 0.46));
+  const specCushionMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x2d5845, roughness: 0.88 }));
+  const specLegGeo = trackGeo(new THREE.CylinderGeometry(0.03, 0.026, 0.52, 8));
   for (let s = 0; s < 4; s++) {
     const pose = getSpectatorSeatPose(s, 0);
     const spStool = new THREE.Group();
@@ -773,10 +1122,10 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
     spTop.position.y = 0.52;
     spTop.castShadow = true;
     const spCush = new THREE.Mesh(specCushionGeo, specCushionMat);
-    spCush.position.y = 0.565;
+    spCush.position.y = 0.562;
     spStool.add(spTop, spCush);
-    for (const lx of [-0.2, 0.2]) {
-      for (const lz of [-0.2, 0.2]) {
+    for (const lx of [-0.19, 0.19]) {
+      for (const lz of [-0.19, 0.19]) {
         const leg = new THREE.Mesh(specLegGeo, mahoganyDarkMat);
         leg.position.set(lx, 0.26, lz);
         spStool.add(leg);
@@ -785,83 +1134,128 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
     root.add(spStool);
   }
 
-  // Clean side tea stands at back-left & back-right flanks matching the reference screenshot!
-  // Front rosewood corners stay 100% pure & unobstructed like the reference!
+  // ==================== 4 张对称精修边几、青瓷茶杯、紫砂茶壶与袅袅茶气 ====================
   const sideStandGeo = trackGeo(new THREE.BoxGeometry(0.44, 0.04, 0.44));
   const standPositions: [number, number][] = [
-    [-1.64, -1.16],
-    [1.64, -1.16],
-    [0.92, -1.78],
-    [1.82, 1.82],
-    [-1.82, 1.82],
+    [1.76, 1.72], // 东/南角（本地玩家右后侧）
+    [1.72, -1.24], // 右侧茶几
+    [-1.72, -1.24], // 左侧远茶几
+    [-1.76, 1.72], // 左前外侧茶几
   ];
   for (const [tx, tz] of standPositions) {
-    const stand = new THREE.Mesh(sideStandGeo, mahoganyRailMat);
-    stand.position.set(tx, tableTopY - 0.01, tz);
+    const stand = new THREE.Mesh(sideStandGeo, mahoganyRailLongMat);
+    stand.position.set(tx, tableTopY - 0.02, tz);
     stand.castShadow = true;
     stand.receiveShadow = true;
     root.add(stand);
 
-    const standLeg = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.05, 0.06, tableTopY - 0.03, 10)), mahoganyDarkMat);
-    standLeg.position.set(tx, (tableTopY - 0.03) / 2, tz);
+    const standLeg = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.045, 0.055, tableTopY - 0.04, 10)),
+      mahoganyDarkMat,
+    );
+    standLeg.position.set(tx, (tableTopY - 0.04) / 2, tz);
     root.add(standLeg);
   }
 
-  // Brushed brass snack dish on the back-left side stand (clean solo prop just like reference!)
-  const snackDish = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.145, 0.095, 0.032, 20)), brassMat);
-  snackDish.position.set(-1.64, tableTopY + 0.026, -1.16);
-  root.add(snackDish);
+  // 左远茶几放精致紫砂茶壶 + 黄铜瓜子小碟
+  const teapotGroup = new THREE.Group();
+  teapotGroup.position.set(-1.72, tableTopY + 0.005, -1.24);
+  const potBody = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.105, 16, 12)), clayMat);
+  potBody.scale.set(1.12, 0.86, 1.12);
+  potBody.position.y = 0.088;
+  const potLid = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.024, 10, 8)), clayMat);
+  potLid.position.y = 0.172;
+  const potSpout = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.015, 0.026, 0.12, 8)), clayMat);
+  potSpout.position.set(0.11, 0.105, 0);
+  potSpout.rotation.z = -0.9;
+  const potHandle = new THREE.Mesh(trackGeo(new THREE.TorusGeometry(0.055, 0.012, 6, 12, Math.PI)), clayMat);
+  potHandle.position.set(-0.1, 0.095, 0);
+  potHandle.rotation.z = Math.PI / 2;
+  teapotGroup.add(potBody, potLid, potSpout, potHandle);
+  root.add(teapotGroup);
 
-  // 4 Porcelain Teacups with matching saucers (back-right & rear stands match reference; front corners stay spotless!)
   const cupOuterMat = trackMat(
-    new THREE.MeshStandardMaterial({ color: 0xebe6db, roughness: 0.34, metalness: 0.04 }),
+    new THREE.MeshStandardMaterial({ color: 0xf1ece2, roughness: 0.3, metalness: 0.04 }),
   );
   const teaLiquidMat = trackMat(
-    new THREE.MeshStandardMaterial({ color: 0x8f5622, roughness: 0.26, metalness: 0.0 }),
+    new THREE.MeshStandardMaterial({
+      color: 0xa6611e,
+      emissive: 0x3b1c06,
+      emissiveIntensity: 0.25,
+      roughness: 0.2,
+      metalness: 0.0,
+    }),
   );
+
   const cupPositions: [number, number, number][] = [
-    [1.82, tableTopY + 0.016, 1.82], // seat 0 tucked discreetly outside front-right frame
-    [1.64, tableTopY + 0.016, -1.16], // seat 1 (back-right tea stand like reference!)
-    [0.92, tableTopY + 0.016, -1.78], // seat 2 dedicated rear stand
-    [-1.82, tableTopY + 0.016, 1.82], // seat 3 tucked discreetly outside front-left frame
+    [1.76, tableTopY + 0.006, 1.72],
+    [1.72, tableTopY + 0.006, -1.24],
+    [-1.72, tableTopY + 0.006, -1.39],
+    [-1.76, tableTopY + 0.006, 1.72],
   ];
+
+  const steamTex = createSteamTexture();
+  textures.push(steamTex);
+  const steamWisps: { sprite: THREE.Sprite; baseX: number; baseY: number; baseZ: number; phase: number }[] = [];
+
   const teacups: THREE.Group[] = [];
-  for (const [cx, cy, cz] of cupPositions) {
+  for (let i = 0; i < cupPositions.length; i++) {
+    const [cx, cy, cz] = cupPositions[i];
     const saucer = new THREE.Mesh(
-      trackGeo(new THREE.CylinderGeometry(0.115, 0.075, 0.018, 18)),
+      trackGeo(new THREE.CylinderGeometry(0.11, 0.072, 0.016, 18)),
       cupOuterMat,
     );
     saucer.position.set(cx, cy, cz);
     root.add(saucer);
 
     const cupGroup = new THREE.Group();
-    cupGroup.position.set(cx, cy + 0.01, cz);
+    cupGroup.position.set(cx, cy + 0.008, cz);
     const cupMesh = new THREE.Mesh(
-      trackGeo(new THREE.CylinderGeometry(0.074, 0.052, 0.11, 18)),
+      trackGeo(new THREE.CylinderGeometry(0.072, 0.05, 0.105, 18)),
       cupOuterMat,
     );
-    cupMesh.position.y = 0.055;
+    cupMesh.position.y = 0.052;
     cupMesh.castShadow = true;
 
-    const handle = new THREE.Mesh(trackGeo(new THREE.TorusGeometry(0.032, 0.008, 6, 12, Math.PI)), cupOuterMat);
-    handle.position.set(0.068, 0.062, 0);
+    const handle = new THREE.Mesh(
+      trackGeo(new THREE.TorusGeometry(0.03, 0.0075, 6, 12, Math.PI)),
+      cupOuterMat,
+    );
+    handle.position.set(0.066, 0.058, 0);
     handle.rotation.z = -Math.PI / 2;
 
     const tea = new THREE.Mesh(trackGeo(new THREE.CircleGeometry(0.064, 16)), teaLiquidMat);
     tea.rotation.x = -Math.PI / 2;
-    tea.position.y = 0.095;
+    tea.position.y = 0.092;
 
     cupGroup.add(cupMesh, handle, tea);
     root.add(cupGroup);
     teacups.push(cupGroup);
+
+    // 每杯茶添加 2 缕柔和上升热气
+    for (let s = 0; s < 2; s++) {
+      const sMat = trackMat(
+        new THREE.SpriteMaterial({
+          map: steamTex,
+          transparent: true,
+          opacity: 0.24,
+          depthWrite: false,
+        }),
+      );
+      const sp = new THREE.Sprite(sMat);
+      sp.scale.set(0.14, 0.14, 1);
+      sp.position.set(cx, cy + 0.15, cz);
+      root.add(sp);
+      steamWisps.push({ sprite: sp, baseX: cx, baseY: cy + 0.13, baseZ: cz, phase: i * 1.6 + s * 3.1 });
+    }
   }
 
-  // ==================== WARM ANTI-GLARE TEAHOUSE LIGHTING RIG ====================
-  const hemi = new THREE.HemisphereLight(0xf3d4a6, 0x26180f, 0.48);
+  // ==================== 层次丰富的老茶馆三点暖光系统 ====================
+  const hemi = new THREE.HemisphereLight(0xf6d9ad, 0x2b1b11, 0.56);
   root.add(hemi);
 
-  const keyLight = new THREE.DirectionalLight(0xffe4bc, 0.86);
-  keyLight.position.set(4.5, 6.4, 4.2);
+  const keyLight = new THREE.DirectionalLight(0xffe7c2, 0.92);
+  keyLight.position.set(3.8, 6.8, 4.4);
   keyLight.castShadow = true;
   keyLight.shadow.mapSize.set(1024, 1024);
   keyLight.shadow.camera.near = 1;
@@ -874,11 +1268,16 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
   keyLight.shadow.normalBias = 0.02;
   root.add(keyLight);
 
-  const warmFill = new THREE.DirectionalLight(0xdec5a8, 0.24);
-  warmFill.position.set(-4.8, 4.5, -3.6);
-  root.add(warmFill);
+  // 北窗暖金轮廓补光：让暹罗猫与黑礼服猫轮廓从深木背景中清晰分离！
+  const rimLight = new THREE.DirectionalLight(0xf5c87f, 0.44);
+  rimLight.position.set(-2.5, 4.2, -5.8);
+  root.add(rimLight);
 
-  // Snap dice orientation so top face cleanly shows rolled pip value (1..6)
+  // 轻柔前景手牌正面补光：保持手牌象牙白明亮自然，不破坏立体感
+  const frontFill = new THREE.DirectionalLight(0xfef4e4, 0.28);
+  frontFill.position.set(0.6, 2.8, 5.2);
+  root.add(frontFill);
+
   const dieFaceRotations: Record<number, [number, number, number]> = {
     1: [0, 0, Math.PI / 2],
     2: [0, 0, 0],
@@ -888,7 +1287,7 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
     6: [0, 0, -Math.PI / 2],
   };
 
-  const diceRestY = tableTopY + 0.05;
+  const diceRestY = tableTopY + 0.046;
   const diceRollState = {
     active: false,
     elapsed: 0,
@@ -897,16 +1296,14 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
     targetV2: 5,
   };
 
-  // 让点数朝上后再绕世界竖轴偏转，避免顶面随偏角倾斜。
   d1.rotation.order = d2.rotation.order = 'YXZ';
   let dialKey = '';
 
-  /** 两枚骰子归位并显示真实点数。 */
   const snapDiceToValues = (v1: number, v2: number) => {
     const r1 = dieFaceRotations[v1] ?? dieFaceRotations[2];
     const r2 = dieFaceRotations[v2] ?? dieFaceRotations[5];
-    d1.position.set(-0.14, diceRestY, -0.135);
-    d2.position.set(0.14, diceRestY, -0.135);
+    d1.position.set(-0.13, diceRestY, -0.125);
+    d2.position.set(0.13, diceRestY, -0.125);
     d1.rotation.set(r1[0], r1[1] + 0.2, r1[2]);
     d2.rotation.set(r2[0], r2[1] - 0.16, r2[2]);
   };
@@ -920,11 +1317,11 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
     diceMeshes: [d1, d2],
     teacups,
     lanterns,
-    updateCenterDial(round, remaining, activeSeat, kamoMode) {
-      const key = [round, remaining, activeSeat, kamoMode].join('/');
+    updateCenterDial(round, remaining, activeSeat, kamoMode, viewerSeat = 0) {
+      const key = [round, remaining, activeSeat, kamoMode, viewerSeat].join('/');
       if (key === dialKey) return;
       dialKey = key;
-      drawCenterDial(centerDialCanvas, round, remaining, activeSeat, kamoMode);
+      drawCenterDial(centerDialCanvas, round, remaining, activeSeat, kamoMode, viewerSeat);
       centerDialTexture.needsUpdate = true;
     },
     setDiceValues(v1, v2) {
@@ -950,14 +1347,13 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
         snapDiceToValues(diceRollState.targetV1, diceRollState.targetV2);
         return;
       }
-      // Double-bounce arc + decaying rapid spin onto exact pip faces
       const bounce =
         p < 0.65
-          ? Math.sin((p / 0.65) * Math.PI) * 0.28
-          : Math.sin(((p - 0.65) / 0.35) * Math.PI) * 0.085;
-      const spread = Math.sin(p * Math.PI) * 0.06;
-      d1.position.set(-0.14 + spread * 0.5, diceRestY + bounce, -0.135 + spread);
-      d2.position.set(0.14 - spread * 0.5, diceRestY + bounce * 0.92, -0.135 + spread * 0.8);
+          ? Math.sin((p / 0.65) * Math.PI) * 0.26
+          : Math.sin(((p - 0.65) / 0.35) * Math.PI) * 0.08;
+      const spread = Math.sin(p * Math.PI) * 0.055;
+      d1.position.set(-0.13 + spread * 0.5, diceRestY + bounce, -0.125 + spread);
+      d2.position.set(0.13 - spread * 0.5, diceRestY + bounce * 0.92, -0.125 + spread * 0.8);
 
       const r1 = dieFaceRotations[diceRollState.targetV1] ?? dieFaceRotations[2];
       const r2 = dieFaceRotations[diceRollState.targetV2] ?? dieFaceRotations[5];
@@ -972,6 +1368,24 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
         r2[1] - 0.16 + spinLeft * Math.PI * 6,
         r2[2] - spinLeft * Math.PI * 4,
       );
+    },
+    updateAtmosphere(elapsed, animated) {
+      for (const w of steamWisps) {
+        w.sprite.visible = animated;
+        if (!animated) continue;
+        const cycle = (elapsed * 0.28 + w.phase) % 1;
+        w.sprite.position.set(
+          w.baseX + Math.sin(elapsed * 1.4 + w.phase) * 0.022,
+          w.baseY + cycle * 0.28,
+          w.baseZ + Math.cos(elapsed * 1.1 + w.phase) * 0.018,
+        );
+        const s = 0.09 + cycle * 0.11;
+        w.sprite.scale.set(s, s, 1);
+        (w.sprite.material as THREE.SpriteMaterial).opacity = Math.sin(cycle * Math.PI) * 0.26;
+      }
+    },
+    setShadowsEnabled(enabled) {
+      keyLight.castShadow = enabled;
     },
     dispose() {
       geometries.forEach((g) => g.dispose());

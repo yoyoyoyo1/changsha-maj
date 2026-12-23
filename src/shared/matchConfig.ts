@@ -52,13 +52,12 @@ export interface SpectatorSeatPose {
  */
 export function getSpectatorSeatPose(localSeat: number, slotIndex = 0): SpectatorSeatPose {
   const seat = ((Math.floor(localSeat) % 4) + 4) % 4;
-  // Base offsets in Seat 0's local coordinate frame (player sits at x=0, z=1.98 facing -Z):
-  // Side-rear viewing stool sits cleanly behind & slightly to the side at (±0.92, z=2.56)
+  // 侧后观战小凳略向后外延（±1.14, z=2.86），彻底避免牌手尾巴穿插观战猫咪
   const localSlots: [number, number][] = [
-    [0.92, 2.56],
-    [-0.92, 2.56],
-    [1.56, 2.74],
-    [-1.56, 2.74],
+    [1.14, 2.86],
+    [-1.14, 2.86],
+    [1.72, 2.98],
+    [-1.72, 2.98],
   ];
   const [lx, lz] = localSlots[slotIndex % localSlots.length];
 

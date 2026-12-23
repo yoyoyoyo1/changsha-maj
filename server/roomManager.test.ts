@@ -323,4 +323,45 @@ test('海底未胡自动打出，禁止换牌和吃碰，无人胡则流局', t 
   t.mock.timers.tick(800);
   assert.deepEqual(room.seats[1].discards,[6]);
   assert.equal(room.settlement?.winnerSeat,null);
+  assert.equal(room.settlement?.winSource,'draw');
+  assert.equal(room.settlement?.playerSnapshots?.length,4);
+  assert.ok((room.settlement?.playerSnapshots?.[1].tingWaits?.length ?? 0) > 0);
+  assert.equal(room.settlement?.playerSnapshots?.[1].winningTile,null);
+});
+
+test('结算牌局快照独立不可变，分离胡牌张且记录副露与海底七条双鸟', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const {manager,room,code} = fixture(t);
+  room.wall = [15];
+  room.wallSlots = [107];
+  room.seats[1].hand = [0,1,2,13,14,22,22];
+  room.seats[1].melds = [
+    { type: 'chi', tiles: [18,19,20], fromSeat: 0 },
+    { type: 'ming_gang', tiles: [6,6,6,6], fromSeat: 3, actionTag: 'bu_zhang' },
+  ];
+  room.seats[0].drawnTile = 25;
+  manager.handlePlayerDiscard(code,host.id,25);
+  manager.handlePlayerSelfAction(code,'test-1','haidi');
+  manager.handlePlayerSelfAction(code,'test-1','hu');
+
+  const st = room.settlement;
+  assert.ok(st);
+  assert.equal(st.winSource,'haidi_self');
+  assert.equal(st.seaTile,15);
+  assert.equal(st.birds.length,1);
+  assert.equal(st.birds[0].times,2);
+  assert.deepEqual(st.scoreDeltas,[-4,24,-4,-16]);
+
+  const winSnap = st.playerSnapshots![1];
+  assert.equal(winSnap.winningTile,15);
+  assert.equal(winSnap.roleTag,'self_draw');
+  assert.equal(winSnap.concealedHand.length,7);
+  assert.equal(winSnap.melds.length,2);
+  assert.equal(winSnap.melds[1].actionTag,'bu_zhang');
+  assert.equal(winSnap.melds[1].tiles.length,4);
+
+  // 开启下一局后，上一局的快照数据不可被篡改
+  const snapBefore = JSON.stringify(st.playerSnapshots);
+  manager.requestStartMatch(code,host.id);
+  assert.equal(JSON.stringify(st.playerSnapshots),snapBefore);
 });

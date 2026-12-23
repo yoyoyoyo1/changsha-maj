@@ -10,6 +10,7 @@ import {
 import {
   isTing,
   canKaiShai,
+  calculateTingInfo,
   scoreBirds,
   canMingGang,
   canPeng,
@@ -44,6 +45,8 @@ import type {
   RoomStateSnapshot,
   RoundSettlement,
   SelfActionOptions,
+  SettlementPlayerSnapshot,
+  SettlementWinSource,
   SpectatorEntity,
   TauntEvent,
   TauntId,
@@ -275,11 +278,12 @@ export class RoomManager {
       totalRounds: normalizeTotalRounds(options.settings?.totalRounds),
     };
 
-    const usedBreeds: CatBreedId[] = [host.catConfig.breed];
+    const usedBreeds: CatBreedId[] = isWatchAIOnly ? [] : [host.catConfig.breed];
     const seats: InternalSeat[] = [];
     for (let i = 0; i < 4; i++) {
-      const s = createEmptySeat(i, usedBreeds);
-      usedBreeds.push(s.catConfig.breed);
+      // 非观战局中 0 号位将立即由房主入座，不提前消耗招牌 AI 品种（确保 1~3 号位配齐三花、暹罗、黑礼服猫）
+      const s = createEmptySeat(i, i === 0 && !isWatchAIOnly ? [] : usedBreeds);
+      if (i > 0 || isWatchAIOnly) usedBreeds.push(s.catConfig.breed);
       seats.push(s);
     }
 
@@ -1325,7 +1329,12 @@ export class RoomManager {
         this.removeTiles(actor.hand, [tile, tile, tile]);
         fromDiscards.pop();
         room.lastDiscard = null;
-        actor.melds.push({ type: 'ming_gang', tiles: [tile, tile, tile, tile], fromSeat });
+        actor.melds.push({
+          type: 'ming_gang',
+          tiles: [tile, tile, tile, tile],
+          fromSeat,
+          actionTag: kaiShai ? 'kai_shai' : 'bu_zhang',
+        });
         actor.hadFirstTurn = true;
 
         this.executeGangReplacementDraw(room, actor.seatIndex, '明杠', tile, kaiShai, fromSeat);
@@ -1398,7 +1407,11 @@ export class RoomManager {
       }
       this.removeTiles(seat.hand, [tile, tile, tile, tile]);
       seat.hand = sortTiles(seat.hand);
-      seat.melds.push({ type: 'an_gang', tiles: [tile, tile, tile, tile] });
+      seat.melds.push({
+        type: 'an_gang',
+        tiles: [tile, tile, tile, tile],
+        actionTag: kaiShai ? 'kai_shai' : 'bu_zhang',
+      });
       seat.hadFirstTurn = true;
 
       this.executeGangReplacementDraw(room, seatIdx, '暗杠', tile, kaiShai);
@@ -1459,6 +1472,7 @@ export class RoomManager {
     if (meld) {
       meld.type = 'bu_gang';
       meld.tiles = [tile, tile, tile, tile];
+      meld.actionTag = kaiShai ? 'kai_shai' : 'bu_zhang';
     }
 
     seat.hadFirstTurn = true;
@@ -1603,6 +1617,7 @@ export class RoomManager {
     room.pendingBuGang = null;
     room.phase = 'round_end';
     const first = wins[0];
+    const roundDealerSeat = room.dealerSeat;
     room.dealerSeat = first.winnerSeat;
     for (let i = 0; i < 4; i++) {
       const player = room.seats[i];
@@ -1615,18 +1630,118 @@ export class RoomManager {
       }
     }
 
+    const isGangShangPao = source === 'discard' && !!room.lastDiscard?.dice;
+    const winSource: SettlementWinSource =
+      room.seaTile !== undefined
+        ? isSelfDraw
+          ? 'haidi_self'
+          : 'haidi_pao'
+        : source === 'flower'
+          ? 'flower'
+          : isGangShangPao
+            ? 'gang_pao'
+            : source === 'rob'
+              ? 'rob'
+              : isSelfDraw
+                ? 'self'
+                : 'discard';
+
+    const gangRevealSeat =
+      source === 'flower'
+        ? first.winnerSeat
+        : isGangShangPao
+          ? loserSeat
+          : null;
+    const gangRevealTiles =
+      source === 'flower'
+        ? [...room.seats[first.winnerSeat].gangRevealTiles]
+        : isGangShangPao && room.lastDiscard
+          ? [...room.lastDiscard.tiles]
+          : [];
+    const settlementDice: [number, number] =
+      isGangShangPao && room.lastDiscard?.dice
+        ? [room.lastDiscard.dice[0], room.lastDiscard.dice[1]]
+        : [room.dice[0], room.dice[1]];
+
+    const cloneCat = (cfg: CatConfig): CatConfig => ({
+      ...cfg,
+      colors: { ...cfg.colors },
+      paintStrokes: cfg.paintStrokes.map((st) => ({ ...st })),
+    });
+    const cloneMelds = (melds: Meld[]): Meld[] => melds.map((m) => ({ ...m, tiles: [...m.tiles] }));
+
+    // 构建四家独立不可变结算快照：正确分离暗手与胡牌张，不重复增减实体牌
+    const playerSnapshots: SettlementPlayerSnapshot[] = room.seats.map((s, idx) => {
+      const win = wins.find((w) => w.winnerSeat === idx);
+      let concealedHand: TileCode[];
+      if (win && source === 'self') {
+        const full = [...this.getFullHand(s)];
+        const rmIdx = full.lastIndexOf(win.winningTile);
+        if (rmIdx !== -1) full.splice(rmIdx, 1);
+        concealedHand = sortTiles(full);
+      } else if (win) {
+        concealedHand = sortTiles([...s.hand]);
+      } else {
+        concealedHand = sortTiles(this.getFullHand(s));
+      }
+
+      const roleTag: SettlementPlayerSnapshot['roleTag'] = win
+        ? isSelfDraw
+          ? 'self_draw'
+          : 'catch_hu'
+        : loserSeat === idx
+          ? 'loser'
+          : 'none';
+
+      return {
+        seatIndex: idx,
+        username: s.username,
+        catConfig: cloneCat(s.catConfig),
+        isDealer: idx === roundDealerSeat,
+        finalScore: s.score,
+        scoreDelta: deltas[idx],
+        concealedHand,
+        melds: cloneMelds(s.melds),
+        finalDrawnTile: s.drawnTile,
+        winningTile: win ? win.winningTile : null,
+        roleTag,
+        fanNames: win ? [...win.fanNames] : [],
+        basePoints: win ? win.basePoints : 0,
+      };
+    });
+
     // 结算展示虚拟胡牌手牌，不从牌河重复搬运同一张牌。
     room.settlement = {
-      ...first, wins, loserSeat, isSelfDraw, isDaHu: first.basePoints > 1,
+      ...first,
+      wins: wins.map((w) => ({
+        ...w,
+        fanNames: [...w.fanNames],
+        birds: w.birds.map((b) => ({ ...b })),
+        scoreDeltas: [...w.scoreDeltas] as [number, number, number, number],
+      })),
+      loserSeat,
+      isSelfDraw,
+      isDaHu: first.basePoints > 1,
       birdHits: first.birds.reduce((sum, bird) => sum + bird.times, 0),
-      scoreDeltas: deltas,
+      scoreDeltas: [...deltas] as [number, number, number, number],
       allHands: room.seats.map((s, i) => {
         const win = wins.find(w => w.winnerSeat === i);
         return sortTiles(win && source !== 'self' ? [...s.hand, win.winningTile] : this.getFullHand(s));
       }),
-      allMelds: room.seats.map(s => s.melds),
-      qishouRecords: room.qishouRecords,
+      allMelds: room.seats.map((s) => cloneMelds(s.melds)),
+      qishouRecords: room.qishouRecords.map((q) => ({
+        seat: q.seat,
+        types: [...q.types],
+        tiles: [...q.tiles],
+      })),
       isMatchOver: room.roundNumber >= room.settings.totalRounds,
+      roundDealerSeat,
+      winSource,
+      dice: settlementDice,
+      gangRevealSeat,
+      gangRevealTiles,
+      seaTile: room.seaTile ?? null,
+      playerSnapshots,
     };
     for (const win of wins) {
       this.setAnim(room, 'hu', win.winnerSeat, loserSeat ?? undefined, win.winningTile, win.fanNames.join(' · '));
@@ -1639,8 +1754,41 @@ export class RoomManager {
     if (room.turnTimer) clearTimeout(room.turnTimer);
     if (room.aiTimer) clearTimeout(room.aiTimer);
 
+    const roundDealerSeat = room.dealerSeat;
     room.phase = 'round_end';
     room.dealerSeat = (room.dealerSeat + 1) % 4;
+    const visible = this.getVisibleTiles(room);
+    const cloneCat = (cfg: CatConfig): CatConfig => ({
+      ...cfg,
+      colors: { ...cfg.colors },
+      paintStrokes: cfg.paintStrokes.map((st) => ({ ...st })),
+    });
+    const cloneMelds = (melds: Meld[]): Meld[] => melds.map((m) => ({ ...m, tiles: [...m.tiles] }));
+
+    const playerSnapshots: SettlementPlayerSnapshot[] = room.seats.map((s, idx) => {
+      const concealed = sortTiles(this.getFullHand(s));
+      const tingInfo =
+        concealed.length % 3 === 1
+          ? calculateTingInfo(concealed, s.melds, visible, room.settings.kamoMode)
+          : [];
+      return {
+        seatIndex: idx,
+        username: s.username,
+        catConfig: cloneCat(s.catConfig),
+        isDealer: idx === roundDealerSeat,
+        finalScore: s.score,
+        scoreDelta: 0,
+        concealedHand: concealed,
+        melds: cloneMelds(s.melds),
+        finalDrawnTile: s.drawnTile,
+        winningTile: null,
+        roleTag: 'none',
+        fanNames: [],
+        basePoints: 0,
+        tingWaits: tingInfo.map((t) => t.tile),
+      };
+    });
+
     room.settlement = {
       wins: [],
       winnerSeat: null,
@@ -1654,9 +1802,20 @@ export class RoomManager {
       birdHits: 0,
       scoreDeltas: [0, 0, 0, 0],
       allHands: room.seats.map((s) => sortTiles(this.getFullHand(s))),
-      allMelds: room.seats.map((s) => s.melds),
-      qishouRecords: room.qishouRecords,
+      allMelds: room.seats.map((s) => cloneMelds(s.melds)),
+      qishouRecords: room.qishouRecords.map((q) => ({
+        seat: q.seat,
+        types: [...q.types],
+        tiles: [...q.tiles],
+      })),
       isMatchOver: room.roundNumber >= room.settings.totalRounds,
+      roundDealerSeat,
+      winSource: 'draw',
+      dice: [room.dice[0], room.dice[1]],
+      gangRevealSeat: null,
+      gangRevealTiles: [],
+      seaTile: room.seaTile ?? null,
+      playerSnapshots,
     };
     for (const s of room.seats) {
       if (s.userId && !s.isAI) {

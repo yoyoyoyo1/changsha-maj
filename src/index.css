@@ -2,8 +2,54 @@
 
 @layer base {
   :root {
-    --font-display: 'Noto Serif SC', 'Songti SC', 'STSong', Georgia, serif;
+    /* 字体层级 */
+    --font-display: 'Noto Serif SC', 'Songti SC', 'STSong', 'SimSun', Georgia, serif;
     --font-sans: 'Noto Sans SC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+    --font-num: 'DIN Alternate', 'Bahnschrift', 'Segoe UI', 'Noto Sans SC', ui-monospace, monospace;
+
+    /* 岳麓茶馆 · 统一国风色板 */
+    --th-bg-deep: #140d09;
+    --th-wood-dark: #1d130d;
+    --th-wood-mid: #2c1d13;
+    --th-wood-elevated: #3a2619;
+    --th-mahogany: #6b3421;
+
+    /* 辅色：墨绿 / 翡翠 / 青玉 */
+    --th-jade-deep: #15352a;
+    --th-jade-mid: #1f5441;
+    --th-jade-bright: #2e7a5f;
+    --th-celadon: #90d1b6;
+
+    /* 强调色：低饱和度鎏金 */
+    --th-gold: #c9a45c;
+    --th-gold-bright: #e4c57b;
+    --th-gold-muted: #9a7d48;
+    --th-gold-border: rgba(201, 164, 92, 0.34);
+    --th-gold-border-strong: rgba(228, 197, 123, 0.62);
+
+    /* 重要操作：朱砂红 */
+    --th-vermilion: #a82e24;
+    --th-vermilion-hover: #bf362b;
+    --th-vermilion-deep: #741d17;
+
+    /* 文字与语义色 */
+    --th-ink-primary: #f6efe2;
+    --th-ink-secondary: #cbb99e;
+    --th-ink-muted: #968167;
+    --th-win: #72cf97;
+    --th-lose: #e8776d;
+    --th-warn: #e5a34b;
+    --th-urgent: #e55447;
+
+    /* 圆角与动效规范 */
+    --th-radius-sm: 6px;
+    --th-radius-md: 10px;
+    --th-radius-lg: 14px;
+    --th-ease: cubic-bezier(0.22, 1, 0.36, 1);
+    --th-dur-press: 100ms;
+    --th-dur-hover: 150ms;
+    --th-dur-menu: 210ms;
+    --th-dur-modal: 250ms;
   }
 
   html,
@@ -15,8 +61,9 @@
     padding: 0;
     overflow: hidden;
     font-family: var(--font-sans);
-    background-color: #1a110b;
-    color: #f5ead6;
+    background-color: var(--th-bg-deep);
+    color: var(--th-ink-primary);
+    -webkit-font-smoothing: antialiased;
   }
 }
 
@@ -24,8 +71,106 @@
   font-family: var(--font-display);
 }
 
+.font-num {
+  font-family: var(--font-num);
+  font-variant-numeric: tabular-nums;
+}
+
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+/* 统一木质漆面容器（克制阴影与细金边，拒绝廉价发光与厚重描边） */
+.th-panel {
+  background: linear-gradient(180deg, rgba(33, 21, 14, 0.94) 0%, rgba(22, 14, 9, 0.96) 100%);
+  border: 1px solid var(--th-gold-border);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 240, 208, 0.06);
+}
+
+.th-pill {
+  background: rgba(24, 15, 10, 0.86);
+  border: 1px solid rgba(201, 164, 92, 0.28);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.38);
+}
+
+.th-btn-primary {
+  background: linear-gradient(180deg, #b83429 0%, #96251d 100%);
+  border: 1px solid rgba(232, 198, 128, 0.45);
+  color: #fff6e8;
+  transition: transform var(--th-dur-press) var(--th-ease), filter var(--th-dur-hover) var(--th-ease);
+}
+.th-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+.th-btn-primary:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.th-btn-secondary {
+  background: linear-gradient(180deg, #332116 0%, #24170f 100%);
+  border: 1px solid rgba(201, 164, 92, 0.34);
+  color: #efe1c6;
+  transition: transform var(--th-dur-press) var(--th-ease), background-color var(--th-dur-hover) var(--th-ease), border-color var(--th-dur-hover) var(--th-ease);
+}
+.th-btn-secondary:hover:not(:disabled) {
+  background: linear-gradient(180deg, #422b1c 0%, #2f1e13 100%);
+  border-color: rgba(228, 197, 123, 0.58);
+}
+.th-btn-secondary:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+@keyframes thModalEnter {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes thCalloutEnter {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes thTileReveal {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.th-animate-modal {
+  animation: thModalEnter var(--th-dur-modal) var(--th-ease) both;
+}
+
+.th-animate-callout {
+  animation: thCalloutEnter 180ms var(--th-ease) both;
+}
+
+.th-animate-tile {
+  animation: thTileReveal 280ms var(--th-ease) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .th-animate-modal,
+  .th-animate-callout,
+  .th-animate-tile {
+    animation: none !important;
+  }
 }
 
 .teahouse-scroll::-webkit-scrollbar {
@@ -33,12 +178,12 @@
   height: 6px;
 }
 .teahouse-scroll::-webkit-scrollbar-track {
-  background: rgba(24, 15, 10, 0.5);
+  background: rgba(20, 12, 8, 0.45);
 }
 .teahouse-scroll::-webkit-scrollbar-thumb {
-  background: rgba(201, 162, 92, 0.45);
+  background: rgba(201, 164, 92, 0.38);
   border-radius: 3px;
 }
 .teahouse-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(201, 162, 92, 0.75);
+  background: rgba(201, 164, 92, 0.68);
 }

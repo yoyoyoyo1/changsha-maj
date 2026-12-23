@@ -14,6 +14,8 @@ export interface Meld {
   type: MeldType;
   tiles: TileCode[];
   fromSeat?: number;
+  /** 真实杠牌操作方式记录（补张 / 开骰），供结算副露 Sub 分组准确标注 */
+  actionTag?: 'bu_zhang' | 'kai_shai';
 }
 
 export type CatBreedId =
@@ -217,6 +219,40 @@ export interface WinDetail {
   scoreDeltas: [number, number, number, number];
 }
 
+export type SettlementWinSource =
+  | 'self'
+  | 'flower'
+  | 'discard'
+  | 'rob'
+  | 'gang_pao'
+  | 'haidi_self'
+  | 'haidi_pao'
+  | 'draw';
+
+/** 结算时按玩家生成的独立不可变牌型快照，防止下一局初始化覆盖 */
+export interface SettlementPlayerSnapshot {
+  seatIndex: number;
+  username: string;
+  catConfig: CatConfig;
+  isDealer: boolean;
+  finalScore: number;
+  scoreDelta: number;
+  /** 最终纯暗手（不含已单独分离展示的胡牌张） */
+  concealedHand: TileCode[];
+  /** 副露深拷贝快照 */
+  melds: Meld[];
+  /** 最终摸牌（若有） */
+  finalDrawnTile: TileCode | null;
+  /** 赢家单独展示的胡牌张；非赢家为 null */
+  winningTile: TileCode | null;
+  /** 本局身份：自摸 / 点炮胡 / 放炮 / 普通 */
+  roleTag: 'self_draw' | 'catch_hu' | 'loser' | 'none';
+  fanNames: string[];
+  basePoints: number;
+  /** 流局时的真实听口（绝不伪造胡牌） */
+  tingWaits?: TileCode[];
+}
+
 export interface RoundSettlement {
   wins: WinDetail[];
   winnerSeat: number | null; // null = 荒庄 (draw)
@@ -233,6 +269,20 @@ export interface RoundSettlement {
   allMelds: Meld[][];
   qishouRecords: QishouHuClaim[];
   isMatchOver?: boolean;
+  /** 本局庄家座位快照 */
+  roundDealerSeat?: number;
+  /** 细粒度胡牌/流局来源 */
+  winSource?: SettlementWinSource;
+  /** 本局相关骰子点数（含开骰） */
+  dice?: [number, number];
+  /** 开骰者座位（杠上开花 / 杠上炮） */
+  gangRevealSeat?: number | null;
+  /** 实际开骰亮出的 0~4 张牌 */
+  gangRevealTiles?: TileCode[];
+  /** 海底牌（海底捞月 / 海底炮） */
+  seaTile?: TileCode | null;
+  /** 四家独立不可变结算牌型快照 */
+  playerSnapshots?: SettlementPlayerSnapshot[];
 }
 
 export interface ClientPlayerView {

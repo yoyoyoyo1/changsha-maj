@@ -4,13 +4,48 @@ import { tileRank, tileSuit } from '../shared/mahjongRules';
 
 const CN_DIGITS = ['一', '二', '三', '四', '五', '六', '七', '八', '九'];
 
-const BACK_COLORS: Record<TileBackStyle, { main: string; rim: string; grain: string }> = {
-  jade: { main: '#2c7657', rim: '#235e45', grain: '#378a67' },
-  amber: { main: '#be842e', rim: '#996720', grain: '#d39a40' },
-  azure: { main: '#2f5c8d', rim: '#24486f', grain: '#3d6ea3' },
+/** 麻将牌高清源分辨率（4x 逻辑坐标 256×336 -> 1024×1344），2D 与 3D 全局共用同一缓存。 */
+export const TILE_FACE_WIDTH = 1024;
+export const TILE_FACE_HEIGHT = 1344;
+const LOGICAL_W = 256;
+const LOGICAL_H = 336;
+const PIXEL_SCALE = TILE_FACE_WIDTH / LOGICAL_W;
+
+const INK_WAN_NUM = '#161b24';
+const INK_RED = '#bf1f1a';
+const INK_GREEN = '#11683a';
+const INK_BLUE = '#16457e';
+const INK_GOLD = '#c9932e';
+const INK_OUTLINE = '#102418';
+
+const BACK_COLORS: Record<
+  TileBackStyle,
+  { main: string; deep: string; rim: string; inner: string; highlight: string }
+> = {
+  jade: {
+    main: '#247353',
+    deep: '#19543c',
+    rim: '#164532',
+    inner: '#34916b',
+    highlight: 'rgba(204, 245, 224, 0.24)',
+  },
+  amber: {
+    main: '#b87d28',
+    deep: '#8e5d19',
+    rim: '#734912',
+    inner: '#d3983f',
+    highlight: 'rgba(255, 236, 194, 0.24)',
+  },
+  azure: {
+    main: '#28578a',
+    deep: '#1d4169',
+    rim: '#163352',
+    inner: '#3c71aa',
+    highlight: 'rgba(202, 228, 255, 0.24)',
+  },
 };
 
-/** 绘制带有节纹的竹节，八条复用同一轮廓旋转拼接。 */
+/** 绘制传统雕刻竹节（粗轮廓 + 双节高光），支持旋转拼接用于八条 M/W 结构。 */
 function drawBambooStick(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -23,85 +58,181 @@ function drawBambooStick(
   ctx.save();
   ctx.translate(x, y);
   ctx.rotate(angle);
-  ctx.fillStyle = color;
-  ctx.strokeStyle = '#1d2b1f';
-  ctx.lineWidth = 2;
 
-  // Segmented bamboo silhouette
-  const r = w * 0.45;
+  // 轻微雕刻下沉影，增强实体立体感
+  ctx.fillStyle = 'rgba(40, 28, 16, 0.14)';
   ctx.beginPath();
-  ctx.roundRect(-w / 2, -h / 2, w, h, r);
+  ctx.roundRect(-w / 2 + 1.5, -h / 2 + 2, w, h, w * 0.44);
+  ctx.fill();
+
+  // 竹节主体：上下两端微微收束呈真实竹段造型
+  const halfW = w / 2;
+  const halfH = h / 2;
+  const waist = halfW * 0.78;
+  ctx.fillStyle = color;
+  ctx.strokeStyle = INK_OUTLINE;
+  ctx.lineWidth = 2.4;
+
+  ctx.beginPath();
+  ctx.moveTo(-halfW * 0.85, -halfH);
+  ctx.quadraticCurveTo(0, -halfH - 2, halfW * 0.85, -halfH);
+  ctx.quadraticCurveTo(halfW, -halfH * 0.45, waist, 0);
+  ctx.quadraticCurveTo(halfW, halfH * 0.45, halfW * 0.85, halfH);
+  ctx.quadraticCurveTo(0, halfH + 2, -halfW * 0.85, halfH);
+  ctx.quadraticCurveTo(-halfW, halfH * 0.45, -waist, 0);
+  ctx.quadraticCurveTo(-halfW, -halfH * 0.45, -halfW * 0.85, -halfH);
+  ctx.closePath();
   ctx.fill();
   ctx.stroke();
 
-  // Bamboo middle node accent
-  ctx.fillStyle = '#efe8d8';
-  ctx.fillRect(-w * 0.28, -2.5, w * 0.56, 5);
-  ctx.fillRect(-w * 0.18, -h * 0.34, w * 0.36, h * 0.22);
-  ctx.fillRect(-w * 0.18, h * 0.12, w * 0.36, h * 0.22);
+  // 中央竹节横环与上下内槽高光
+  ctx.fillStyle = '#f6f1e4';
+  ctx.beginPath();
+  ctx.roundRect(-waist * 0.82, -3.2, waist * 1.64, 6.4, 2.5);
+  ctx.fill();
+
+  // 上下两段竖向雕刻凹槽
+  ctx.fillStyle = 'rgba(248, 243, 230, 0.88)';
+  ctx.beginPath();
+  ctx.roundRect(-w * 0.17, -halfH * 0.76, w * 0.34, halfH * 0.56, w * 0.14);
+  ctx.roundRect(-w * 0.17, halfH * 0.2, w * 0.34, halfH * 0.56, w * 0.14);
+  ctx.fill();
+
+  // 中心细筋线增强层次
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.moveTo(0, -halfH * 0.68);
+  ctx.lineTo(0, -halfH * 0.26);
+  ctx.moveTo(0, halfH * 0.26);
+  ctx.lineTo(0, halfH * 0.68);
+  ctx.stroke();
+
   ctx.restore();
 }
 
-/** 一条的雀鸟图案。 */
+/** 一条（幺鸡）：传统绿羽红冠蓝尾雀鸟，轮廓分明、缩小时一眼辨识。 */
 function drawBirdOneTiao(ctx: CanvasRenderingContext2D, cx: number, cy: number): void {
   ctx.save();
   ctx.translate(cx, cy);
-  // Traditional stylized green/red sparrow on 1-Tiao
-  ctx.fillStyle = '#1f6c43';
-  ctx.beginPath();
-  ctx.ellipse(0, 12, 34, 44, -0.15, 0, Math.PI * 2);
-  ctx.fill();
 
-  // Wing & tail plumes
-  ctx.fillStyle = '#c2342a';
+  // 底部装饰竹叶枝条
+  ctx.strokeStyle = INK_GREEN;
+  ctx.lineWidth = 5;
+  ctx.lineCap = 'round';
   ctx.beginPath();
-  ctx.moveTo(-26, 42);
-  ctx.lineTo(-42, 86);
-  ctx.lineTo(-4, 62);
-  ctx.lineTo(14, 92);
-  ctx.lineTo(28, 42);
+  ctx.moveTo(-64, 86);
+  ctx.quadraticCurveTo(0, 72, 68, 92);
+  ctx.stroke();
+
+  // 展翅尾羽（红、蓝、绿三层传统配色）
+  ctx.fillStyle = INK_RED;
+  ctx.strokeStyle = INK_OUTLINE;
+  ctx.lineWidth = 2.6;
+  ctx.beginPath();
+  ctx.moveTo(-18, 28);
+  ctx.lineTo(-68, 84);
+  ctx.lineTo(-24, 66);
+  ctx.lineTo(-10, 108);
+  ctx.lineTo(14, 68);
+  ctx.lineTo(54, 96);
+  ctx.lineTo(36, 30);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // 钴蓝羽尾点缀
+  ctx.fillStyle = INK_BLUE;
+  ctx.beginPath();
+  ctx.moveTo(-8, 44);
+  ctx.lineTo(-34, 88);
+  ctx.lineTo(0, 74);
+  ctx.lineTo(28, 86);
+  ctx.lineTo(18, 44);
   ctx.closePath();
   ctx.fill();
 
-  // Head
-  ctx.fillStyle = '#1f6c43';
+  // 翡翠绿饱满鸟身
+  ctx.fillStyle = INK_GREEN;
   ctx.beginPath();
-  ctx.arc(-8, -44, 24, 0, Math.PI * 2);
+  ctx.ellipse(2, 8, 46, 54, -0.14, 0, Math.PI * 2);
   ctx.fill();
+  ctx.stroke();
 
-  // Crest & beak
-  ctx.fillStyle = '#c2342a';
+  // 侧翼层叠羽毛纹（米白 + 鎏金）
+  ctx.fillStyle = '#f6f0e2';
   ctx.beginPath();
-  ctx.moveTo(-28, -46);
-  ctx.lineTo(-50, -38);
-  ctx.lineTo(-26, -30);
-  ctx.closePath();
+  ctx.ellipse(14, 14, 24, 34, 0.2, 0, Math.PI * 2);
   ctx.fill();
+  ctx.strokeStyle = INK_GREEN;
+  ctx.lineWidth = 3;
+  ctx.stroke();
 
-  ctx.beginPath();
-  ctx.arc(6, -64, 10, 0, Math.PI * 2);
-  ctx.fill();
-
-  // Eye
-  ctx.fillStyle = '#f5efe2';
-  ctx.beginPath();
-  ctx.arc(-14, -48, 6, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = '#181818';
-  ctx.beginPath();
-  ctx.arc(-15, -48, 3, 0, Math.PI * 2);
-  ctx.fill();
-
-  // Gold belly stripe
-  ctx.strokeStyle = '#d4a648';
+  // 羽纹弧线
+  ctx.strokeStyle = INK_GOLD;
   ctx.lineWidth = 4;
   ctx.beginPath();
-  ctx.arc(6, 12, 22, -0.6, 1.4);
+  ctx.arc(10, 8, 17, -0.5, 1.5);
   ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(16, 22, 14, -0.4, 1.4);
+  ctx.stroke();
+
+  // 翠绿颈部与头部
+  ctx.fillStyle = INK_GREEN;
+  ctx.strokeStyle = INK_OUTLINE;
+  ctx.lineWidth = 2.6;
+  ctx.beginPath();
+  ctx.arc(-8, -58, 30, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  // 传统朱红鸟冠（三瓣冠羽）
+  ctx.fillStyle = INK_RED;
+  ctx.beginPath();
+  ctx.arc(-4, -90, 11, 0, Math.PI * 2);
+  ctx.arc(12, -84, 10, 0, Math.PI * 2);
+  ctx.arc(22, -72, 8.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  // 锐利朱红鸟喙
+  ctx.fillStyle = INK_RED;
+  ctx.beginPath();
+  ctx.moveTo(-34, -64);
+  ctx.lineTo(-68, -52);
+  ctx.lineTo(-32, -44);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // 醒目眼白与墨瞳
+  ctx.fillStyle = '#fbf7ec';
+  ctx.beginPath();
+  ctx.arc(-16, -62, 9, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = INK_OUTLINE;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.fillStyle = '#12151a';
+  ctx.beginPath();
+  ctx.arc(-18, -62, 4.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath();
+  ctx.arc(-19.5, -63.5, 1.8, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 腹部赤红胸羽点缀
+  ctx.fillStyle = INK_RED;
+  ctx.beginPath();
+  ctx.ellipse(-20, 6, 13, 24, 0.15, 0, Math.PI * 2);
+  ctx.fill();
+
   ctx.restore();
 }
 
-/** 绘制筒子同心圆与一筒花心。 */
+/** 传统雕刻筒子圆饼：外环深边 + 内圈花瓣齿纹 + 同心圆心。 */
 function drawTongCircle(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -112,220 +243,445 @@ function drawTongCircle(
 ): void {
   ctx.save();
   ctx.translate(x, y);
+
+  // 轻微雕刻底影
+  ctx.fillStyle = 'rgba(40, 26, 14, 0.14)';
+  ctx.beginPath();
+  ctx.arc(1.5, 2, r, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 外缘主色圆饼
   ctx.fillStyle = color;
+  ctx.strokeStyle = '#122130';
+  ctx.lineWidth = big ? 3.2 : 2.2;
   ctx.beginPath();
   ctx.arc(0, 0, r, 0, Math.PI * 2);
   ctx.fill();
+  ctx.stroke();
 
-  ctx.strokeStyle = '#f3ede0';
-  ctx.lineWidth = big ? 5 : 3.2;
+  // 象牙白内刻环
+  ctx.strokeStyle = '#f7f2e5';
+  ctx.lineWidth = big ? 6 : Math.max(3.4, r * 0.125);
   ctx.beginPath();
-  ctx.arc(0, 0, r * 0.68, 0, Math.PI * 2);
+  ctx.arc(0, 0, r * 0.72, 0, Math.PI * 2);
   ctx.stroke();
 
   if (big) {
-    // Decorative flower petals inside 1-Tong
-    ctx.fillStyle = '#c2342a';
-    ctx.beginPath();
-    ctx.arc(0, 0, r * 0.42, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#f3ede0';
-    for (let i = 0; i < 8; i++) {
-      const a = (i / 8) * Math.PI * 2;
+    // 一筒繁花大饼：外圈 12 朵米白祥云珠 + 朱红花心 + 鎏金蕊
+    ctx.fillStyle = '#f7f2e5';
+    for (let i = 0; i < 12; i++) {
+      const a = (i / 12) * Math.PI * 2;
       ctx.beginPath();
-      ctx.arc(Math.cos(a) * r * 0.54, Math.sin(a) * r * 0.54, 4.5, 0, Math.PI * 2);
+      ctx.arc(Math.cos(a) * r * 0.85, Math.sin(a) * r * 0.85, 5.2, 0, Math.PI * 2);
       ctx.fill();
     }
-    ctx.fillStyle = '#e5bc5b';
+
+    ctx.fillStyle = INK_RED;
     ctx.beginPath();
-    ctx.arc(0, 0, r * 0.18, 0, Math.PI * 2);
+    ctx.arc(0, 0, r * 0.56, 0, Math.PI * 2);
     ctx.fill();
-  } else {
-    ctx.fillStyle = '#f3ede0';
+
+    // 8 瓣雕刻花瓣
+    ctx.fillStyle = '#f7f2e5';
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * Math.PI * 2;
+      ctx.save();
+      ctx.rotate(a);
+      ctx.beginPath();
+      ctx.ellipse(r * 0.36, 0, r * 0.14, r * 0.085, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    ctx.fillStyle = INK_BLUE;
     ctx.beginPath();
     ctx.arc(0, 0, r * 0.25, 0, Math.PI * 2);
     ctx.fill();
+
+    ctx.fillStyle = '#f0c458';
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 0.13, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    // 普通筒子：6 瓣细密刻花 + 清晰内圈 + 象牙圆心
+    const petals = 6;
+    ctx.fillStyle = '#f7f2e5';
+    for (let i = 0; i < petals; i++) {
+      const a = (i / petals) * Math.PI * 2;
+      ctx.beginPath();
+      ctx.arc(Math.cos(a) * r * 0.48, Math.sin(a) * r * 0.48, Math.max(2.6, r * 0.115), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 0.34, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#f7f2e5';
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 0.2, 0, Math.PI * 2);
+    ctx.fill();
   }
+
   ctx.restore();
 }
 
-const faces = new Map<TileCode, HTMLCanvasElement>();
+const faceCanvasCache = new Map<TileCode, HTMLCanvasElement>();
+const faceDataUrlCache = new Map<TileCode, string>();
+const backCanvasCache = new Map<TileBackStyle, HTMLCanvasElement>();
+const backDataUrlCache = new Map<TileBackStyle, string>();
 
-/** 牌面和放大提示共用高清图，采用两倍像素密度并给左上角留出读数区。 */
+/**
+ * 渲染全部 27 种高清麻将牌面（1024×1344），核心图案占有效区域 78%~85%，
+ * 2D 公共麻将组件与 3D WebGL 牌面严格共用此缓存。
+ */
 export function renderTileFaceCanvas(code: TileCode): HTMLCanvasElement {
-  const cached = faces.get(code);
+  const safeCode = Math.max(0, Math.min(26, Math.floor(code)));
+  const cached = faceCanvasCache.get(safeCode);
   if (cached) return cached;
+
   const canvas = document.createElement('canvas');
-  canvas.width = 512;
-  canvas.height = 672;
+  canvas.width = TILE_FACE_WIDTH;
+  canvas.height = TILE_FACE_HEIGHT;
   const ctx = canvas.getContext('2d')!;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.scale(PIXEL_SCALE, PIXEL_SCALE);
 
-  ctx.scale(2, 2);
-  // Matte warm bone-ivory base (non-glaring, easy on the eyes under warm teahouse lights)
-  ctx.fillStyle = '#e5decb';
-  ctx.fillRect(0, 0, 256, 336);
+  // 1. 干净柔和的暖象牙白牌底（微径向高光，拒绝灰暗与刺眼纯白）
+  const bgGrad = ctx.createRadialGradient(128, 152, 24, 128, 168, 224);
+  bgGrad.addColorStop(0, '#faf6ec');
+  bgGrad.addColorStop(0.76, '#f4eee0');
+  bgGrad.addColorStop(1, '#e8dfc9');
+  ctx.fillStyle = bgGrad;
+  ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
 
-  // Subtle carved border frame
-  ctx.strokeStyle = '#cfc1a6';
-  ctx.lineWidth = 6;
-  ctx.strokeRect(10, 10, 236, 316);
+  // 2. 细腻内凹雕刻框线（仅留 7px 外边，把最大面积留给核心牌面图案）
+  ctx.strokeStyle = 'rgba(186, 168, 136, 0.55)';
+  ctx.lineWidth = 3.2;
+  ctx.beginPath();
+  ctx.roundRect(7, 7, LOGICAL_W - 14, LOGICAL_H - 14, 12);
+  ctx.stroke();
 
-  const suit = tileSuit(code);
-  const rank = tileRank(code);
+  ctx.strokeStyle = 'rgba(255, 253, 247, 0.75)';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.roundRect(10.5, 10.5, LOGICAL_W - 21, LOGICAL_H - 21, 9);
+  ctx.stroke();
 
-  // Small crisp corner index for instant legibility even at steep camera angles
-  ctx.fillStyle = suit === 'wan' ? '#a62620' : suit === 'tiao' ? '#1c693e' : '#1f497d';
-  ctx.font = 'bold 26px "Noto Sans SC", sans-serif';
+  const suit = tileSuit(safeCode);
+  const rank = tileRank(safeCode);
+
+  // 3. 加大加粗的左上角数字角标（收窄白描边至 3px，确保 WebGL 缩小采样后依然锐利饱满）
+  const indexColor = suit === 'wan' ? INK_RED : suit === 'tiao' ? INK_GREEN : INK_BLUE;
+  ctx.save();
+  ctx.font = '900 36px "Noto Sans SC", "Microsoft YaHei", "PingFang SC", sans-serif';
   ctx.textAlign = 'left';
   ctx.textBaseline = 'top';
-  ctx.fillText(String(rank), 22, 18);
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = 'rgba(250, 246, 236, 0.94)';
+  ctx.lineJoin = 'round';
+  ctx.strokeText(String(rank), 14, 10);
+  ctx.fillStyle = indexColor;
+  ctx.fillText(String(rank), 14, 10);
+  ctx.restore();
 
+  // 4. 27 种核心牌面图案绘制（居中放大、线条饱满）
   if (suit === 'wan') {
-    // Top Chinese numeral (deep navy/charcoal ink)
-    ctx.fillStyle = '#1e2736';
-    ctx.font = '900 108px "Noto Serif SC", "Songti SC", serif';
+    const numChar = CN_DIGITS[rank - 1];
+    ctx.save();
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(CN_DIGITS[rank - 1], 128, 108);
+    ctx.lineJoin = 'round';
 
-    // Bottom 万 character (rich vermilion red)
-    ctx.fillStyle = '#b92620';
-    ctx.font = '900 118px "Noto Serif SC", "Songti SC", serif';
-    ctx.fillText('萬', 128, 236);
+    // 上部黑色中文数字（一万特调粗笔保持与其余万字视觉分量均衡）
+    ctx.font = '900 118px "Noto Serif SC", "Songti SC", "SimSun", "STSong", "Microsoft YaHei", serif';
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+    ctx.fillText(numChar, 130, 112);
+    ctx.strokeStyle = INK_WAN_NUM;
+    ctx.lineWidth = rank === 1 ? 4.6 : rank === 2 ? 3.6 : 2.8;
+    ctx.strokeText(numChar, 128, 109);
+    ctx.fillStyle = INK_WAN_NUM;
+    ctx.fillText(numChar, 128, 109);
+
+    // 下部传统朱红「萬」字
+    ctx.font = '900 130px "Noto Serif SC", "Songti SC", "SimSun", "STSong", "Microsoft YaHei", serif';
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+    ctx.fillText('萬', 130, 244);
+    ctx.strokeStyle = '#921612';
+    ctx.lineWidth = 2.4;
+    ctx.strokeText('萬', 128, 241);
+    ctx.fillStyle = INK_RED;
+    ctx.fillText('萬', 128, 241);
+    ctx.restore();
   } else if (suit === 'tiao') {
-    const green = '#1c6d42';
-    const red = '#bd2a22';
-    const blue = '#1e487a';
     if (rank === 1) {
-      drawBirdOneTiao(ctx, 128, 174);
+      drawBirdOneTiao(ctx, 132, 178);
     } else if (rank === 2) {
-      drawBambooStick(ctx, 128, 108, 28, 100, green);
-      drawBambooStick(ctx, 128, 230, 28, 100, blue);
+      drawBambooStick(ctx, 128, 104, 34, 116, INK_GREEN);
+      drawBambooStick(ctx, 128, 236, 34, 116, INK_BLUE);
     } else if (rank === 3) {
-      drawBambooStick(ctx, 128, 100, 26, 94, blue);
-      drawBambooStick(ctx, 84, 224, 26, 94, green);
-      drawBambooStick(ctx, 172, 224, 26, 94, green);
+      drawBambooStick(ctx, 128, 98, 32, 108, INK_BLUE);
+      drawBambooStick(ctx, 76, 232, 32, 108, INK_GREEN);
+      drawBambooStick(ctx, 180, 232, 32, 108, INK_GREEN);
     } else if (rank === 4) {
-      drawBambooStick(ctx, 84, 108, 26, 94, blue);
-      drawBambooStick(ctx, 172, 108, 26, 94, green);
-      drawBambooStick(ctx, 84, 228, 26, 94, green);
-      drawBambooStick(ctx, 172, 228, 26, 94, blue);
+      drawBambooStick(ctx, 78, 104, 31, 108, INK_BLUE);
+      drawBambooStick(ctx, 178, 104, 31, 108, INK_GREEN);
+      drawBambooStick(ctx, 78, 234, 31, 108, INK_GREEN);
+      drawBambooStick(ctx, 178, 234, 31, 108, INK_BLUE);
     } else if (rank === 5) {
-      drawBambooStick(ctx, 72, 104, 24, 90, green);
-      drawBambooStick(ctx, 184, 104, 24, 90, blue);
-      drawBambooStick(ctx, 128, 168, 24, 92, red);
-      drawBambooStick(ctx, 72, 232, 24, 90, blue);
-      drawBambooStick(ctx, 184, 232, 24, 90, green);
+      drawBambooStick(ctx, 64, 102, 28, 102, INK_GREEN);
+      drawBambooStick(ctx, 192, 102, 28, 102, INK_BLUE);
+      drawBambooStick(ctx, 128, 170, 30, 108, INK_RED);
+      drawBambooStick(ctx, 64, 238, 28, 102, INK_BLUE);
+      drawBambooStick(ctx, 192, 238, 28, 102, INK_GREEN);
     } else if (rank === 6) {
-      for (const x of [72, 128, 184]) {
-        drawBambooStick(ctx, x, 106, 22, 92, green);
-        drawBambooStick(ctx, x, 228, 22, 92, green);
+      // 六条：严格上下两排、每排三根翠绿竖直竹节，排间清晰留缝
+      for (const x of [62, 128, 194]) {
+        drawBambooStick(ctx, x, 102, 28, 106, INK_GREEN);
+        drawBambooStick(ctx, x, 236, 28, 106, INK_GREEN);
       }
     } else if (rank === 7) {
-      drawBambooStick(ctx, 128, 76, 22, 72, red);
-      for (const x of [72, 128, 184]) {
-        drawBambooStick(ctx, x, 166, 22, 74, green);
-        drawBambooStick(ctx, x, 256, 22, 74, blue);
+      // 七条：顶部居中单根朱红竹节 + 中排三根翠绿 + 底排三根钴蓝
+      drawBambooStick(ctx, 128, 68, 27, 82, INK_RED);
+      for (const x of [62, 128, 194]) {
+        drawBambooStick(ctx, x, 166, 26, 84, INK_GREEN);
+        drawBambooStick(ctx, x, 264, 26, 84, INK_BLUE);
       }
     } else if (rank === 8) {
-      // 上 M 下 W，端点相连，中央留缝。八根竹节全部为翠绿。
+      // 八条：八根翠绿竹节构成对称上 M 下 W 折线结构，端头洁净相接、零轮廓叠压
+      const spanX = 44;
+      const stickH = 95;
+      const tilt = Math.atan2(spanX, 94);
       for (const side of [-1, 1]) {
+        const baseY = 172 + side * 62;
         for (let i = 0; i < 4; i++) {
-          const x = 128 + (i - 1.5) * 36;
-          const angle = side * (i % 2 === 0 ? -1 : 1) * Math.atan2(36, 92);
-          drawBambooStick(ctx, x, 172 + side * 64, 21, 113, green, angle);
+          const x = 128 + (i - 1.5) * spanX;
+          const angle = side * (i % 2 === 0 ? -1 : 1) * tilt;
+          drawBambooStick(ctx, x, baseY, 22, stickH, INK_GREEN, angle);
         }
       }
     } else {
-      for (const x of [72, 128, 184]) {
-        drawBambooStick(ctx, x, 80, 22, 68, red);
-        drawBambooStick(ctx, x, 168, 22, 68, blue);
-        drawBambooStick(ctx, x, 256, 22, 68, green);
+      // 九条：三排三列红/蓝/绿分色，与六条/七条/八条清晰区隔
+      for (const x of [62, 128, 194]) {
+        drawBambooStick(ctx, x, 72, 26, 78, INK_RED);
+        drawBambooStick(ctx, x, 170, 26, 78, INK_BLUE);
+        drawBambooStick(ctx, x, 268, 26, 78, INK_GREEN);
       }
     }
   } else {
-    // Tong (Circles)
-    const green = '#1d6c42';
-    const red = '#bd2a22';
-    const blue = '#1f497d';
+    // 筒子 (18..26)
     if (rank === 1) {
-      drawTongCircle(ctx, 128, 174, 72, green, true);
+      drawTongCircle(ctx, 128, 176, 84, INK_GREEN, true);
     } else if (rank === 2) {
-      drawTongCircle(ctx, 128, 108, 42, green);
-      drawTongCircle(ctx, 128, 234, 42, blue);
+      drawTongCircle(ctx, 128, 106, 50, INK_GREEN);
+      drawTongCircle(ctx, 128, 238, 50, INK_BLUE);
     } else if (rank === 3) {
-      drawTongCircle(ctx, 74, 88, 34, blue);
-      drawTongCircle(ctx, 128, 170, 34, red);
-      drawTongCircle(ctx, 182, 252, 34, green);
+      drawTongCircle(ctx, 72, 86, 40, INK_BLUE);
+      drawTongCircle(ctx, 128, 172, 40, INK_RED);
+      drawTongCircle(ctx, 184, 258, 40, INK_GREEN);
     } else if (rank === 4) {
-      drawTongCircle(ctx, 82, 108, 36, blue);
-      drawTongCircle(ctx, 174, 108, 36, green);
-      drawTongCircle(ctx, 82, 232, 36, green);
-      drawTongCircle(ctx, 174, 232, 36, blue);
+      drawTongCircle(ctx, 76, 106, 42, INK_BLUE);
+      drawTongCircle(ctx, 180, 106, 42, INK_GREEN);
+      drawTongCircle(ctx, 76, 236, 42, INK_GREEN);
+      drawTongCircle(ctx, 180, 236, 42, INK_BLUE);
     } else if (rank === 5) {
-      drawTongCircle(ctx, 74, 94, 32, blue);
-      drawTongCircle(ctx, 182, 94, 32, green);
-      drawTongCircle(ctx, 128, 170, 32, red);
-      drawTongCircle(ctx, 74, 246, 32, green);
-      drawTongCircle(ctx, 182, 246, 32, blue);
+      drawTongCircle(ctx, 68, 90, 36, INK_BLUE);
+      drawTongCircle(ctx, 188, 90, 36, INK_GREEN);
+      drawTongCircle(ctx, 128, 172, 36, INK_RED);
+      drawTongCircle(ctx, 68, 254, 36, INK_GREEN);
+      drawTongCircle(ctx, 188, 254, 36, INK_BLUE);
     } else if (rank === 6) {
-      drawTongCircle(ctx, 82, 92, 31, green);
-      drawTongCircle(ctx, 174, 92, 31, green);
-      drawTongCircle(ctx, 82, 186, 31, red);
-      drawTongCircle(ctx, 174, 186, 31, red);
-      drawTongCircle(ctx, 82, 256, 31, red);
-      drawTongCircle(ctx, 174, 256, 31, red);
+      // 六筒：上排两枚翠绿，下排四枚朱红（2×2 紧凑分组）
+      drawTongCircle(ctx, 78, 86, 35, INK_GREEN);
+      drawTongCircle(ctx, 178, 86, 35, INK_GREEN);
+      drawTongCircle(ctx, 78, 192, 35, INK_RED);
+      drawTongCircle(ctx, 178, 192, 35, INK_RED);
+      drawTongCircle(ctx, 78, 270, 35, INK_RED);
+      drawTongCircle(ctx, 178, 270, 35, INK_RED);
     } else if (rank === 7) {
-      drawTongCircle(ctx, 68, 76, 26, green);
-      drawTongCircle(ctx, 128, 94, 26, green);
-      drawTongCircle(ctx, 188, 112, 26, green);
-      drawTongCircle(ctx, 82, 186, 28, red);
-      drawTongCircle(ctx, 174, 186, 28, red);
-      drawTongCircle(ctx, 82, 254, 28, red);
-      drawTongCircle(ctx, 174, 254, 28, red);
+      // 七筒：上部三枚翠绿斜排向右下微让，与左上角标 7 保持充裕呼吸间距 + 下部四枚朱红（2×2）
+      drawTongCircle(ctx, 71, 78, 28.5, INK_GREEN);
+      drawTongCircle(ctx, 132, 98, 28.5, INK_GREEN);
+      drawTongCircle(ctx, 194, 118, 28.5, INK_GREEN);
+      drawTongCircle(ctx, 78, 196, 32.5, INK_RED);
+      drawTongCircle(ctx, 178, 196, 32.5, INK_RED);
+      drawTongCircle(ctx, 78, 272, 32.5, INK_RED);
+      drawTongCircle(ctx, 178, 272, 32.5, INK_RED);
     } else if (rank === 8) {
-      for (const y of [76, 138, 200, 262]) {
-        drawTongCircle(ctx, 82, y, 27, blue);
-        drawTongCircle(ctx, 174, y, 27, blue);
+      // 八筒：四排两列共八枚钴蓝大筒
+      for (const y of [66, 135, 204, 273]) {
+        drawTongCircle(ctx, 78, y, 31, INK_BLUE);
+        drawTongCircle(ctx, 178, y, 31, INK_BLUE);
       }
     } else {
-      for (const x of [72, 128, 184]) {
-        drawTongCircle(ctx, x, 88, 25, green);
-        drawTongCircle(ctx, x, 170, 25, red);
-        drawTongCircle(ctx, x, 252, 25, blue);
+      // 九筒：三排三列绿/红/蓝整齐排列
+      for (const x of [62, 128, 194]) {
+        drawTongCircle(ctx, x, 80, 30, INK_GREEN);
+        drawTongCircle(ctx, x, 172, 30, INK_RED);
+        drawTongCircle(ctx, x, 264, 30, INK_BLUE);
       }
     }
   }
 
-  faces.set(code, canvas);
+  faceCanvasCache.set(safeCode, canvas);
   return canvas;
 }
 
-/** 牌背纹样。 */
-function renderTileBackCanvas(style: TileBackStyle): HTMLCanvasElement {
+/** 获取 2D 组件共用的牌面 DataURL（自动缓存，避免重复编码）。 */
+export function getTileFaceDataUrl(code: TileCode): string {
+  const safeCode = Math.max(0, Math.min(26, Math.floor(code)));
+  const cached = faceDataUrlCache.get(safeCode);
+  if (cached) return cached;
+  const url = renderTileFaceCanvas(safeCode).toDataURL('image/png');
+  faceDataUrlCache.set(safeCode, url);
+  return url;
+}
+
+/** 绘制带细腻倒角、中式回纹暗框与玉石光泽的牌背纹理。 */
+export function renderTileBackCanvas(style: TileBackStyle): HTMLCanvasElement {
+  const cached = backCanvasCache.get(style);
+  if (cached) return cached;
+
   const c = BACK_COLORS[style];
   const canvas = document.createElement('canvas');
-  canvas.width = 128;
-  canvas.height = 168;
+  canvas.width = 256;
+  canvas.height = 336;
   const ctx = canvas.getContext('2d')!;
-  ctx.fillStyle = c.main;
-  ctx.fillRect(0, 0, 128, 168);
 
-  // Fine matte resin micro-grain (subtle, non-shiny)
+  const grad = ctx.createLinearGradient(0, 0, 256, 336);
+  grad.addColorStop(0, c.inner);
+  grad.addColorStop(0.5, c.main);
+  grad.addColorStop(1, c.deep);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 256, 336);
+
+  // 牌边清晰深缝，让牌墙堆叠呈现清晰单张分隔感
   ctx.strokeStyle = c.rim;
-  ctx.lineWidth = 5;
-  ctx.strokeRect(8, 8, 112, 152);
+  ctx.lineWidth = 10;
+  ctx.strokeRect(5, 5, 246, 326);
 
-  ctx.strokeStyle = c.grain;
-  ctx.lineWidth = 2;
-  ctx.strokeRect(18, 18, 92, 132);
+  // 内嵌精致菱纹暗框
+  ctx.strokeStyle = c.highlight;
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.roundRect(22, 22, 212, 292, 14);
+  ctx.stroke();
+
+  // 中央典雅中式菱形徽饰
+  ctx.strokeStyle = c.highlight;
+  ctx.lineWidth = 2.6;
+  ctx.beginPath();
+  ctx.moveTo(128, 108);
+  ctx.lineTo(176, 168);
+  ctx.lineTo(128, 228);
+  ctx.lineTo(80, 168);
+  ctx.closePath();
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.moveTo(128, 134);
+  ctx.lineTo(154, 168);
+  ctx.lineTo(128, 202);
+  ctx.lineTo(102, 168);
+  ctx.closePath();
+  ctx.stroke();
+
+  backCanvasCache.set(style, canvas);
+  return canvas;
+}
+
+export function getTileBackDataUrl(style: TileBackStyle = 'jade'): string {
+  const cached = backDataUrlCache.get(style);
+  if (cached) return cached;
+  const url = renderTileBackCanvas(style).toDataURL('image/png');
+  backDataUrlCache.set(style, url);
+  return url;
+}
+
+/**
+ * 渲染全部 27 张麻将牌的高清总览校验图（3 行 × 9 列：万、条、筒）。
+ * 供开发验收与质量检查直接导出。
+ */
+export function renderAllTilesPreviewSheet(): HTMLCanvasElement {
+  const cols = 9;
+  const rows = 3;
+  const tileW = 200;
+  const tileH = 262;
+  const gapX = 20;
+  const gapY = 38;
+  const padX = 48;
+  const padTop = 104;
+  const padBottom = 56;
+  const width = padX * 2 + cols * tileW + (cols - 1) * gapX;
+  const height = padTop + padBottom + rows * tileH + (rows - 1) * gapY;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d')!;
+
+  // 深胡桃木茶馆陈列底板
+  const bg = ctx.createLinearGradient(0, 0, 0, height);
+  bg.addColorStop(0, '#1e130c');
+  bg.addColorStop(1, '#120b07');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, width, height);
+
+  ctx.strokeStyle = 'rgba(201, 164, 92, 0.45)';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(18, 18, width - 36, height - 36);
+
+  ctx.fillStyle = '#f6ecd7';
+  ctx.font = '900 34px "Noto Serif SC", "Songti SC", serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('岳麓茶馆 · 全部 27 种麻将牌高清校验总览（1024×1344 源纹理）', width / 2, 62);
+
+  const rowTitles = ['万字（0–8）', '条子（9–17 · 重点校验一条/六条/七条/八条/九条）', '筒子（18–26 · 重点校验六筒/七筒/八筒/九筒）'];
+  for (let row = 0; row < rows; row++) {
+    const yBase = padTop + row * (tileH + gapY);
+    ctx.fillStyle = '#d7b670';
+    ctx.font = 'bold 18px "Noto Sans SC", sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText(rowTitles[row], padX, yBase - 12);
+
+    for (let col = 0; col < cols; col++) {
+      const code = row * 9 + col;
+      const x = padX + col * (tileW + gapX);
+      const y = yBase;
+
+      // 立体厚度底座
+      ctx.fillStyle = '#247353';
+      ctx.beginPath();
+      ctx.roundRect(x - 2, y + 6, tileW + 4, tileH + 4, 14);
+      ctx.fill();
+
+      ctx.fillStyle = '#d9cfb8';
+      ctx.beginPath();
+      ctx.roundRect(x, y + 3, tileW, tileH + 2, 13);
+      ctx.fill();
+
+      // 牌面原图
+      ctx.save();
+      ctx.beginPath();
+      ctx.roundRect(x, y, tileW, tileH, 12);
+      ctx.clip();
+      ctx.drawImage(renderTileFaceCanvas(code), x, y, tileW, tileH);
+      ctx.restore();
+
+      ctx.strokeStyle = 'rgba(70, 48, 28, 0.35)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.roundRect(x, y, tileW, tileH, 12);
+      ctx.stroke();
+    }
+  }
   return canvas;
 }
 
 export class TileResourcePool {
-  readonly tileW = 0.132;
-  readonly tileH = 0.178;
-  readonly tileD = 0.088;
+  readonly tileW = 0.136;
+  readonly tileH = 0.184;
+  readonly tileD = 0.092;
 
   readonly bodyGeometry: THREE.BufferGeometry;
   readonly backCapGeometry: THREE.BufferGeometry;
@@ -333,14 +689,17 @@ export class TileResourcePool {
 
   readonly bodyMaterial: THREE.MeshStandardMaterial;
   readonly faceMaterials: THREE.MeshStandardMaterial[] = [];
+  readonly disabledFaceMaterials: THREE.MeshStandardMaterial[] = [];
   readonly backMaterials: Record<TileBackStyle, THREE.MeshStandardMaterial>;
   private textures: THREE.Texture[] = [];
 
   constructor(maxAnisotropy: number) {
-    // 1. Bevelled extruded tile body (strictly matte bone-ivory, high roughness, low envMapIntensity)
+    const aniso = Math.min(16, Math.max(4, maxAnisotropy));
+
+    // 1. 精致倒角象牙牌身（圆润边角 + 柔和厚度，呈现真实麻将重量感）
     const w = this.tileW;
     const h = this.tileH;
-    const r = 0.014;
+    const r = 0.017;
     const shape = new THREE.Shape();
     shape.moveTo(-w / 2 + r, -h / 2);
     shape.lineTo(w / 2 - r, -h / 2);
@@ -353,50 +712,67 @@ export class TileResourcePool {
     shape.quadraticCurveTo(-w / 2, -h / 2, -w / 2 + r, -h / 2);
 
     const bodyGeo = new THREE.ExtrudeGeometry(shape, {
-      depth: this.tileD * 0.68,
+      depth: this.tileD * 0.66,
       bevelEnabled: true,
-      bevelThickness: 0.008,
-      bevelSize: 0.007,
-      bevelSegments: 2,
-      curveSegments: 4,
+      bevelThickness: 0.0085,
+      bevelSize: 0.0075,
+      bevelSegments: 3,
+      curveSegments: 6,
     });
-    bodyGeo.translate(0, 0, -this.tileD * 0.22);
+    bodyGeo.translate(0, 0, -this.tileD * 0.21);
     this.bodyGeometry = bodyGeo;
 
-    // 2. Bevelled back cap in Jade/Amber/Azure
-    const backGeo = new THREE.ExtrudeGeometry(shape, {
-      depth: this.tileD * 0.3,
+    // 2. 独立倒角彩色背板（略微收边形成清晰张间缝隙，解决牌墙粘连感）
+    const backShape = new THREE.Shape();
+    const bw = w * 0.965;
+    const bh = h * 0.965;
+    const br = 0.016;
+    backShape.moveTo(-bw / 2 + br, -bh / 2);
+    backShape.lineTo(bw / 2 - br, -bh / 2);
+    backShape.quadraticCurveTo(bw / 2, -bh / 2, bw / 2, -bh / 2 + br);
+    backShape.lineTo(bw / 2, bh / 2 - br);
+    backShape.quadraticCurveTo(bw / 2, bh / 2, bw / 2 - br, bh / 2);
+    backShape.lineTo(-bw / 2 + br, bh / 2);
+    backShape.quadraticCurveTo(-bw / 2, bh / 2, -bw / 2, bh / 2 - br);
+    backShape.lineTo(-bw / 2, -bh / 2 + br);
+    backShape.quadraticCurveTo(-bw / 2, -bh / 2, -bw / 2 + br, -bh / 2);
+
+    const backGeo = new THREE.ExtrudeGeometry(backShape, {
+      depth: this.tileD * 0.29,
       bevelEnabled: true,
-      bevelThickness: 0.007,
+      bevelThickness: 0.0075,
       bevelSize: 0.006,
-      bevelSegments: 2,
-      curveSegments: 4,
+      bevelSegments: 3,
+      curveSegments: 5,
     });
-    backGeo.translate(0, 0, -this.tileD * 0.52);
+    backGeo.translate(0, 0, -this.tileD * 0.51);
     this.backCapGeometry = backGeo;
 
-    // 3. Recessed carved face plate on +Z
-    this.facePlateGeometry = new THREE.PlaneGeometry(w * 0.92, h * 0.92);
+    // 3. 铺满牌面 96% 的高清雕刻面片
+    this.facePlateGeometry = new THREE.PlaneGeometry(w * 0.96, h * 0.96);
 
-    // STRICT ANTI-GLARE MATTE MATERIALS: roughness >= 0.88, metalness = 0, envMapIntensity <= 0.10
+    // 温润象牙骨质牌身（保留侧面真实受光立体感，无廉价塑料反光）
     this.bodyMaterial = new THREE.MeshStandardMaterial({
-      color: 0xe3dac6,
-      roughness: 0.92,
+      color: 0xf1eadb,
+      roughness: 0.56,
       metalness: 0.0,
-      envMapIntensity: 0.09,
+      envMapIntensity: 0.24,
     });
 
     const createBackMat = (style: TileBackStyle) => {
       const tex = new THREE.CanvasTexture(renderTileBackCanvas(style));
       tex.colorSpace = THREE.SRGBColorSpace;
-      tex.anisotropy = Math.min(8, maxAnisotropy);
+      tex.anisotropy = aniso;
+      tex.generateMipmaps = true;
+      tex.minFilter = THREE.LinearMipmapLinearFilter;
+      tex.magFilter = THREE.LinearFilter;
       this.textures.push(tex);
       return new THREE.MeshStandardMaterial({
         color: 0xffffff,
         map: tex,
-        roughness: 0.88,
-        metalness: 0.0,
-        envMapIntensity: 0.12,
+        roughness: 0.42,
+        metalness: 0.04,
+        envMapIntensity: 0.34,
       });
     };
 
@@ -409,15 +785,41 @@ export class TileResourcePool {
     for (let code = 0; code < 27; code++) {
       const tex = new THREE.CanvasTexture(renderTileFaceCanvas(code));
       tex.colorSpace = THREE.SRGBColorSpace;
-      tex.anisotropy = Math.min(8, maxAnisotropy);
+      tex.anisotropy = aniso;
+      tex.generateMipmaps = true;
+      tex.minFilter = THREE.LinearMipmapLinearFilter;
+      tex.magFilter = THREE.LinearFilter;
       this.textures.push(tex);
+
+      // 牌面混入克制自发光（emissiveMap），消除茶馆暖光导致的偏黄/发暗失真，
+      // 同时保留真实受光层次，任何角度均洁净清晰。
       this.faceMaterials.push(
         new THREE.MeshStandardMaterial({
           color: 0xffffff,
           map: tex,
-          roughness: 0.94, // Ultra-matte engraved surface — zero blinding glare!
+          emissive: new THREE.Color(0xffffff),
+          emissiveMap: tex,
+          emissiveIntensity: 0.44,
+          roughness: 0.72,
           metalness: 0.0,
-          envMapIntensity: 0.07,
+          envMapIntensity: 0.06,
+          polygonOffset: true,
+          polygonOffsetFactor: -1,
+          polygonOffsetUnits: -1,
+        }),
+      );
+
+      // 锁听禁用态材质：轻度降亮仍保持牌面完全可读
+      this.disabledFaceMaterials.push(
+        new THREE.MeshStandardMaterial({
+          color: 0xbdb5a5,
+          map: tex,
+          emissive: new THREE.Color(0xcbc4b4),
+          emissiveMap: tex,
+          emissiveIntensity: 0.18,
+          roughness: 0.84,
+          metalness: 0.0,
+          envMapIntensity: 0.04,
           polygonOffset: true,
           polygonOffsetFactor: -1,
           polygonOffsetUnits: -1,
@@ -435,7 +837,7 @@ export class TileResourcePool {
 
     if (code !== null && code >= 0 && code < 27) {
       const face = new THREE.Mesh(this.facePlateGeometry, this.faceMaterials[code]);
-      face.position.z = this.tileD * 0.46 + 0.0095;
+      face.position.z = this.tileD * 0.45 + 0.0096;
       face.name = 'tile_face';
       group.add(face);
     }
@@ -448,6 +850,7 @@ export class TileResourcePool {
     this.facePlateGeometry.dispose();
     this.bodyMaterial.dispose();
     this.faceMaterials.forEach((m) => m.dispose());
+    this.disabledFaceMaterials.forEach((m) => m.dispose());
     Object.values(this.backMaterials).forEach((m) => m.dispose());
     this.textures.forEach((t) => t.dispose());
   }

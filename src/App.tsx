@@ -12,13 +12,16 @@ import { MahjongSceneController, type ProjectedLabel } from './engine/mahjongSce
 import { voiceManager } from './engine/VoiceManager';
 import { teahouseAudio } from './engine/audio';
 import { AuthGatePanel } from './components/AuthGatePanel';
+import { CatAvatar } from './components/CatAvatar';
 import { CatWorkshopModal } from './components/CatWorkshopModal';
 import { InviteCodeModal } from './components/InviteCodeModal';
 import { RoomLobbyModal } from './components/RoomLobbyModal';
 import { GameHud } from './components/GameHud';
 import { SettlementModal } from './components/SettlementModal';
+import { SettingsModal } from './components/SettingsModal';
 import { BREED_MAP } from './shared/catBreeds';
 import { DEFAULT_TOTAL_ROUNDS, VALID_TOTAL_ROUNDS } from './shared/matchConfig';
+import { loadGameSettings, saveGameSettings, type GameSettings } from './shared/gameSettings';
 import type {
   CameraPreset,
   CatConfig,
@@ -28,7 +31,6 @@ import type {
   RoomStateSnapshot,
   TauntEvent,
   TauntId,
-  TileBackStyle,
   TileCode,
   LastActionAnim,
   UserProfile,
@@ -44,6 +46,8 @@ import {
   VolumeX,
   Trophy,
   Cloud,
+  Sliders,
+  X,
 } from 'lucide-react';
 
 export default function App() {
@@ -57,26 +61,33 @@ export default function App() {
     return r ? r.trim().toUpperCase() : null;
   });
 
-  // Lobby quick-start preferences
+  // 持久化本地设置
+  const [settings, setSettings] = useState<GameSettings>(() => loadGameSettings());
+  const updateSettings = useCallback((patch: Partial<GameSettings>) => {
+    setSettings((prev) => {
+      const next = { ...prev, ...patch };
+      saveGameSettings(next);
+      return next;
+    });
+  }, []);
+
+  // 大厅快捷对局配置
   const [quickBirdCount, setQuickBirdCount] = useState<0 | 2 | 4 | 6>(4);
   const [quickKamoMode, setQuickKamoMode] = useState<boolean>(true);
   const [quickTotalRounds, setQuickTotalRounds] = useState<MatchRoundLimit>(DEFAULT_TOTAL_ROUNDS);
   const [joinCodeInput, setJoinCodeInput] = useState('');
   const [lobbyError, setLobbyError] = useState<string | null>(null);
 
-  // Active room & gameplay states
+  // 对局状态
   const [roomState, setRoomState] = useState<RoomStateSnapshot | null>(null);
   const [labels, setLabels] = useState<ProjectedLabel[]>([]);
   const [selectedHandKey, setSelectedHandKey] = useState<string | null>(null);
-  const [cameraPreset, setCameraPreset] = useState<CameraPreset>('classic');
-  const [tileBackStyle, setTileBackStyle] = useState<TileBackStyle>('jade');
   const [focusMode, setFocusMode] = useState(false);
-  const [muted, setMuted] = useState(false);
-  const [dialectBubblesEnabled, setDialectBubblesEnabled] = useState(true);
 
-  // Modals & Popups
+  // 弹窗状态
   const [showWorkshop, setShowWorkshop] = useState(false);
   const [showInviteCodes, setShowInviteCodes] = useState(false);
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showPauseModal, setShowPauseModal] = useState(false);
   const [fightTarget, setFightTarget] = useState<{
     type: 'seat' | 'spectator';
@@ -85,7 +96,6 @@ export default function App() {
   } | null>(null);
   const [incomingFight, setIncomingFight] = useState<FightEvent | null>(null);
 
-  // Refs for persistent WebGL canvas & WebSocket
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<MahjongSceneController | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
@@ -97,7 +107,6 @@ export default function App() {
   roomRef.current = roomState;
   selectedKeyRef.current = selectedHandKey;
 
-  // Sync game state to document.body.dataset.state
   useEffect(() => {
     if (!roomState || roomState.phase === 'lobby') {
       document.body.dataset.state = 'title';
@@ -118,13 +127,36 @@ export default function App() {
     }
   }, []);
 
-  // Mount isolated 3D Teahouse WebGL canvas once!
+  // 同步设置到音频、语音与 3D 场景控制器
+  useEffect(() => {
+    teahouseAudio.setMix({
+      masterVolume: settings.masterVolume,
+      sfxVolume: settings.sfxVolume,
+      voiceVolume: settings.voiceVolume,
+      muted: settings.muted,
+    });
+    voiceManager.setDialect(settings.dialect === 'changsha');
+    const ctrl = sceneRef.current;
+    if (ctrl) {
+      ctrl.setCameraPreset(settings.cameraPreset);
+      ctrl.setTileBackStyle(settings.tileBackStyle);
+      ctrl.setHandScale(settings.handScale);
+      ctrl.setQuality(settings.quality);
+      ctrl.setSameTileHighlight(settings.sameTileHighlight);
+      ctrl.setAnimationsEnabled(settings.animationsEnabled);
+    }
+  }, [settings]);
+
+  // 仅初始化一次 3D WebGL 茶馆画布
   useEffect(() => {
     if (!canvasMountRef.current) return;
     const ctrl = new MahjongSceneController(canvasMountRef.current, {
       onSelectHandTile: (index, _code, isDrawn) => {
         const key = isDrawn ? 'drawn' : `h:${index}`;
         setSelectedHandKey(key);
+      },
+      onCancelSelection: () => {
+        setSelectedHandKey(null);
       },
       onDiscardHandTile: (code) => {
         setSelectedHandKey(null);
@@ -151,31 +183,68 @@ export default function App() {
         setLabels(nextLabels);
       },
     });
+    // 挂载后立刻同步一次初始本地设置
+    ctrl.setCameraPreset(settings.cameraPreset);
+    ctrl.setTileBackStyle(settings.tileBackStyle);
+    ctrl.setHandScale(settings.handScale);
+    ctrl.setQuality(settings.quality);
+    ctrl.setSameTileHighlight(settings.sameTileHighlight);
+    ctrl.setAnimationsEnabled(settings.animationsEnabled);
     sceneRef.current = ctrl;
+
+    // 仅在开发模式下暴露只读渲染统计和视觉回归挂载口（生产构建自动裁剪）
+    if (import.meta.env.DEV) {
+      const qaWindow = window as unknown as {
+        __YUELU_QA__?: {
+          getRenderStats: () => ReturnType<MahjongSceneController['getRenderStats']>;
+          injectState: (state: RoomStateSnapshot | null, mockUser?: UserProfile) => void;
+          disconnectLiveWs: () => void;
+          setCamera: (preset: CameraPreset) => void;
+          openSettings: (open: boolean) => void;
+        };
+      };
+      qaWindow.__YUELU_QA__ = {
+        getRenderStats: () => ctrl.getRenderStats(),
+        disconnectLiveWs: () => {
+          activeSessionRef.current = null;
+          if (wsReconnectRef.current) {
+            clearTimeout(wsReconnectRef.current);
+            wsReconnectRef.current = null;
+          }
+          if (wsPingRef.current) {
+            clearInterval(wsPingRef.current);
+            wsPingRef.current = null;
+          }
+          if (wsRef.current) {
+            const old = wsRef.current;
+            wsRef.current = null;
+            old.onclose = null;
+            old.close();
+          }
+        },
+        injectState: (state, mockUser) => {
+          if (mockUser) setUser(mockUser);
+          setRoomState(state);
+          if (state) ctrl.syncRoomState(state, mockUser?.id ?? userRef.current?.id ?? null);
+          else ctrl.setMode('title');
+        },
+        setCamera: (preset) => updateSettings({ cameraPreset: preset }),
+        openSettings: (open) => setShowSettingsModal(open),
+      };
+    }
+
     return () => {
       voiceManager.stop();
       ctrl.dispose();
       sceneRef.current = null;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sendWs]);
-
-  useEffect(() => {
-    sceneRef.current?.setCameraPreset(cameraPreset);
-  }, [cameraPreset]);
-
-  useEffect(() => {
-    sceneRef.current?.setTileBackStyle(tileBackStyle);
-  }, [tileBackStyle]);
-
-  useEffect(() => {
-    sceneRef.current?.setSelectedHandKey(selectedHandKey);
-  }, [selectedHandKey]);
 
   const wsPingRef = useRef<number | null>(null);
   const wsReconnectRef = useRef<number | null>(null);
   const activeSessionRef = useRef<{ roomCode: string; asSpectator: boolean } | null>(null);
 
-  // Connect WebSocket and join room helper (with keepalive ping + seamless auto-reconnect)
   const connectAndJoinRoom = useCallback(
     (roomCode: string, asSpectator = false) => {
       setLobbyError(null);
@@ -201,16 +270,12 @@ export default function App() {
       ws.onopen = () => {
         if (wsRef.current !== ws) return;
         const token = getAuthToken();
-        if (token) {
-          ws.send(JSON.stringify({ type: 'auth', token }));
-        }
+        if (token) ws.send(JSON.stringify({ type: 'auth', token }));
         ws.send(JSON.stringify({ type: 'room:join', roomCode, asSpectator }));
 
         if (wsPingRef.current) clearInterval(wsPingRef.current);
         wsPingRef.current = window.setInterval(() => {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'ping' }));
-          }
+          if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'ping' }));
         }, 15_000);
       };
 
@@ -223,7 +288,6 @@ export default function App() {
         wsRef.current = null;
         const sess = activeSessionRef.current;
         if (sess) {
-          // Silently reconnect within 1.2s so active turn never freezes on transient WS drop!
           wsReconnectRef.current = window.setTimeout(() => {
             if (activeSessionRef.current?.roomCode === sess.roomCode) {
               connectAndJoinRoom(sess.roomCode, sess.asSpectator);
@@ -251,11 +315,17 @@ export default function App() {
           setRoomState(nextState);
           sceneRef.current?.syncRoomState(nextState, userRef.current?.id ?? null);
           if (nextState.viewerRole === 'spectator') {
-            setCameraPreset((prev) =>
-              prev.startsWith('spectator_') || prev === 'topdown' ? prev : 'spectator_follow',
+            setSettings((prev) =>
+              prev.cameraPreset.startsWith('spectator_') || prev.cameraPreset === 'topdown'
+                ? prev
+                : { ...prev, cameraPreset: 'spectator_follow' },
             );
           } else {
-            setCameraPreset((prev) => (prev.startsWith('spectator_') ? 'classic' : prev));
+            setSettings((prev) =>
+              prev.cameraPreset.startsWith('spectator_')
+                ? { ...prev, cameraPreset: 'classic' }
+                : prev,
+            );
           }
         } else if (type === 'fight:start') {
           const fight = msg.fight as FightEvent;
@@ -268,9 +338,7 @@ export default function App() {
               rm.viewerRole === 'player' &&
               String(rm.viewerSeat) === fight.targetId) ||
               (fight.targetType === 'spectator' && fight.targetId === uid));
-          if (isMeTarget && fight.outcome === 'pending') {
-            setIncomingFight(fight);
-          }
+          if (isMeTarget && fight.outcome === 'pending') setIncomingFight(fight);
         } else if (type === 'fight:resolve') {
           const fight = msg.fight as FightEvent;
           sceneRef.current?.handleFightEvent(fight, 'resolve');
@@ -296,7 +364,6 @@ export default function App() {
     [],
   );
 
-  // Restore Firebase cloud session (primary) or local session on boot + handle ?autostart=1
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const autostart = params.get('autostart') === '1';
@@ -354,7 +421,7 @@ export default function App() {
           connectAndJoinRoom(created.roomCode, false);
         }
       } catch {
-        // Not logged in yet
+        // 未登录
       } finally {
         if (!cancelled) setAuthChecked(true);
       }
@@ -366,7 +433,6 @@ export default function App() {
     };
   }, [connectAndJoinRoom]);
 
-  // Persist completed round stats & match history to Firestore for Firebase-authenticated players (deduplicated)
   useEffect(() => {
     if (!firebaseUser || !roomState || roomState.phase !== 'round_end' || !roomState.settlement) return;
     if (roomState.viewerRole !== 'player') return;
@@ -377,7 +443,7 @@ export default function App() {
     savedRoundKeysRef.current.add(roundKey);
 
     const mySeat = roomState.viewerSeat;
-    const win = settlement.wins.find(w => w.winnerSeat === mySeat);
+    const win = settlement.wins.find((w) => w.winnerSeat === mySeat);
     const won = !!win;
     const daHu = !!win && win.basePoints > 1;
     const scoreDelta = settlement.scoreDeltas[mySeat] ?? 0;
@@ -422,7 +488,6 @@ export default function App() {
       });
   }, [firebaseUser, roomState]);
 
-  // Auto-enter invited room as soon as user authenticates!
   useEffect(() => {
     if (user && pendingRoomCode && !roomState) {
       const code = pendingRoomCode;
@@ -432,14 +497,14 @@ export default function App() {
     }
   }, [user, pendingRoomCode, roomState, connectAndJoinRoom]);
 
-  // Keyboard shortcuts for Mahjong hand selection (Left/Right + Enter) & Pause (Escape)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (document.activeElement as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
       if (e.code === 'Escape') {
-        if (showWorkshop) setShowWorkshop(false);
+        if (showSettingsModal) setShowSettingsModal(false);
+        else if (showWorkshop) setShowWorkshop(false);
         else if (showInviteCodes) setShowInviteCodes(false);
         else if (fightTarget) setFightTarget(null);
         else if (roomRef.current && roomRef.current.phase === 'playing') {
@@ -449,8 +514,7 @@ export default function App() {
       }
 
       const rm = roomRef.current;
-      // Title screen Enter/Space start handshake
-      if (!rm && userRef.current && !showWorkshop && !showInviteCodes) {
+      if (!rm && userRef.current && !showWorkshop && !showInviteCodes && !showSettingsModal) {
         if (e.code === 'Enter' || e.code === 'Space') {
           e.preventDefault();
           handleStartSinglePlayer();
@@ -462,8 +526,14 @@ export default function App() {
       const myP = rm.players[rm.viewerSeat];
       if (!myP?.hand) return;
 
-      // 必须明确选择胡或过，避免按回车时意外放弃。
-      if (rm.mySelfActions?.canHu || myP.gangRevealTiles?.length || myP.isKaiShaiLocked || rm.turnPhase === 'haidi') return;
+      if (
+        rm.mySelfActions?.canHu ||
+        myP.gangRevealTiles?.length ||
+        myP.isKaiShaiLocked ||
+        rm.turnPhase === 'haidi'
+      ) {
+        return;
+      }
 
       const keys: string[] =
         myP.mustDiscardDrawnTile && myP.drawnTile !== null
@@ -475,7 +545,8 @@ export default function App() {
         e.preventDefault();
         const curIdx = selectedKeyRef.current ? keys.indexOf(selectedKeyRef.current) : -1;
         const delta = e.code === 'ArrowLeft' ? -1 : 1;
-        const nextIdx = curIdx === -1 ? keys.length - 1 : (curIdx + delta + keys.length) % keys.length;
+        const nextIdx =
+          curIdx === -1 ? keys.length - 1 : (curIdx + delta + keys.length) % keys.length;
         setSelectedHandKey(keys[nextIdx]);
       } else if (e.code === 'Enter') {
         if (rm.turnPhase === 'discard' && rm.currentTurnSeat === rm.viewerSeat) {
@@ -501,9 +572,7 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showWorkshop, showInviteCodes, fightTarget, sendWs]);
-
-  // ==================== ACTIONS ====================
+  }, [showWorkshop, showInviteCodes, showSettingsModal, fightTarget, sendWs]);
 
   const handleStartSinglePlayer = async () => {
     setLobbyError(null);
@@ -525,7 +594,7 @@ export default function App() {
 
   const handleStartWatchAIMatch = async () => {
     setLobbyError(null);
-    setCameraPreset('spectator_follow');
+    updateSettings({ cameraPreset: 'spectator_follow' });
     teahouseAudio.playDiceShuffle();
     try {
       const res = await api.createRoom({
@@ -599,7 +668,6 @@ export default function App() {
     setIncomingFight(null);
     setSelectedHandKey(null);
     sceneRef.current?.setMode('title');
-    // Refresh latest user stats from server
     api
       .getMe()
       .then((res) => {
@@ -610,9 +678,7 @@ export default function App() {
 
   const handleSaveCat = async (catConfig: CatConfig) => {
     let toSave = catConfig;
-    if (firebaseUser) {
-      toSave = await saveCloudCatConfig(firebaseUser.uid, catConfig);
-    }
+    if (firebaseUser) toSave = await saveCloudCatConfig(firebaseUser.uid, catConfig);
     const res = await api.saveCatConfig(toSave);
     setUser(res.user);
   };
@@ -625,116 +691,74 @@ export default function App() {
     setUser(null);
   };
 
-  const handleToggleMute = () => {
-    const next = !muted;
-    setMuted(next);
-    teahouseAudio.setMuted(next);
-  };
-
   const isInTitle = !roomState;
 
   return (
-    <div className="relative h-screen w-screen overflow-hidden bg-[#1a110b] text-[#f5ead6]">
-      {/* ISOLATED FULL-BLEED 3D WEBGL TEAHOUSE CANVAS */}
+    <div className="relative h-screen w-screen overflow-hidden bg-[#140d09] text-[#f6efe2]">
+      {/* 全屏 3D 岳麓茶馆实时场景 */}
       <div ref={canvasMountRef} data-testid="teahouse-canvas" className="fixed inset-0 z-0 h-full w-full" />
 
-      {/* ==================== TITLE SCREEN & LOBBY OVERLAY ==================== */}
+      {/* ==================== 岳麓茶馆大厅（标题靠左上留白给 3D 茶馆与四猫） ==================== */}
       {isInTitle && (
-        <div className="pointer-events-none fixed inset-0 z-10 flex flex-col justify-between p-5 md:p-8">
-          {/* Top-Right Quiet Audio & User Utility */}
-          <div className="pointer-events-auto flex items-center justify-between">
-            <div />
-            <div className="flex items-center gap-2">
-              {user && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => setShowInviteCodes(true)}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#c9a25c]/40 bg-[#1c120b]/90 px-3 py-1.5 text-xs font-medium text-[#f2d89f] hover:bg-[#2f1e12] whitespace-nowrap"
-                  >
-                    <KeyRound className="h-3.5 w-3.5" />
-                    注册码管理
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleLogout}
-                    className="inline-flex items-center gap-1 rounded-lg border border-[#5a3d28] bg-[#1c120b]/90 px-3 py-1.5 text-xs text-[#cbb38e] hover:bg-[#2f1e12] whitespace-nowrap"
-                  >
-                    <LogOut className="h-3.5 w-3.5" />
-                    退出
-                  </button>
-                </>
-              )}
-              <button
-                type="button"
-                onClick={handleToggleMute}
-                aria-label={muted ? '开启声音' : '静音'}
-                className="rounded-lg border border-[#5a3d28] bg-[#1c120b]/90 p-2 text-[#e8d4b4] hover:bg-[#2f1e12]"
-              >
-                {muted ? <VolumeX className="h-4 w-4 text-[#e0746c]" /> : <Volume2 className="h-4 w-4" />}
-              </button>
-            </div>
-          </div>
-
-          {/* Center-Left Negative-Space Stage Lockup + Auth or Entry Console */}
-          <div className="flex flex-1 flex-col items-start justify-center gap-6 lg:flex-row lg:items-center lg:justify-between">
-            {/* Bespoke Inline SVG Title Plaque Lockup */}
-            <div className="pointer-events-auto max-w-xl">
+        <div className="pointer-events-none fixed inset-0 z-10 flex flex-col justify-between p-4 md:p-6">
+          {/* 顶部栏：左上精致岳麓茶馆牌匾 + 右上克制功能图标 */}
+          <div className="flex items-start justify-between gap-4">
+            <div className="pointer-events-auto space-y-2.5">
+              {/* 中式漆金品牌牌匾（锚定左上，不遮挡茶桌与四猫） */}
               <svg
-                viewBox="0 0 460 156"
-                className="w-[330px] sm:w-[420px] drop-shadow-[0_10px_28px_rgba(0,0,0,0.85)]"
+                viewBox="0 0 420 124"
+                className="w-[260px] sm:w-[320px] drop-shadow-[0_10px_24px_rgba(0,0,0,0.75)]"
                 role="img"
                 aria-label="岳麓茶馆 · 3D 长沙麻将"
               >
                 <rect
-                  x="6"
-                  y="6"
-                  width="448"
-                  height="144"
-                  rx="12"
-                  fill="rgba(26, 15, 9, 0.88)"
-                  stroke="#d4aa55"
-                  strokeWidth="2.5"
+                  x="4"
+                  y="4"
+                  width="412"
+                  height="116"
+                  rx="10"
+                  fill="rgba(24, 14, 9, 0.9)"
+                  stroke="#cfa75b"
+                  strokeWidth="2"
                 />
                 <rect
-                  x="14"
-                  y="14"
-                  width="432"
-                  height="128"
-                  rx="8"
+                  x="11"
+                  y="11"
+                  width="398"
+                  height="102"
+                  rx="6"
                   fill="none"
-                  stroke="rgba(212, 170, 85, 0.35)"
+                  stroke="rgba(207, 167, 91, 0.3)"
                   strokeWidth="1"
                 />
-                {/* Traditional Vermilion Stamp Seal */}
-                <rect x="28" y="34" width="38" height="86" rx="4" fill="#a62921" />
+                <rect x="24" y="24" width="34" height="76" rx="4" fill="#a62820" />
                 <text
-                  x="47"
-                  y="68"
+                  x="41"
+                  y="54"
                   textAnchor="middle"
                   fill="#fae8c8"
-                  fontSize="20"
+                  fontSize="18"
                   fontWeight="900"
-                  fontFamily="Noto Serif SC, serif"
+                  fontFamily="Noto Serif SC, Songti SC, serif"
                 >
                   湘
                 </text>
                 <text
-                  x="47"
-                  y="102"
+                  x="41"
+                  y="86"
                   textAnchor="middle"
                   fill="#fae8c8"
-                  fontSize="20"
+                  fontSize="18"
                   fontWeight="900"
-                  fontFamily="Noto Serif SC, serif"
+                  fontFamily="Noto Serif SC, Songti SC, serif"
                 >
                   牌
                 </text>
                 <text
-                  x="86"
-                  y="78"
-                  fill="#f8e5be"
-                  fontSize="46"
+                  x="76"
+                  y="64"
+                  fill="#f8e8c6"
+                  fontSize="40"
                   fontWeight="900"
                   letterSpacing="6"
                   fontFamily="Noto Serif SC, Songti SC, serif"
@@ -742,58 +766,108 @@ export default function App() {
                   岳麓茶馆
                 </text>
                 <text
-                  x="88"
-                  y="118"
-                  fill="#d8b46c"
-                  fontSize="18"
+                  x="78"
+                  y="96"
+                  fill="#d2af6a"
+                  fontSize="15"
                   fontWeight="600"
-                  letterSpacing="4"
+                  letterSpacing="3"
                   fontFamily="Noto Sans SC, sans-serif"
                 >
-                  3D 长沙麻将 · 卡摸 · 猫猫乱斗
+                  3D 长沙麻将 · 老茶馆猫局
                 </text>
               </svg>
 
+              {/* 已登录茶客名片（紧凑展示头像、战绩与猫咪工坊入口） */}
               {user && (
-                <div className="mt-4 flex flex-wrap items-center gap-4 rounded-xl border border-[#c9a25c]/35 bg-[#1a100a]/90 px-4 py-3 text-xs">
+                <div className="th-panel inline-flex flex-wrap items-center gap-3 rounded-xl px-3.5 py-2.5 text-xs">
+                  <CatAvatar cat={user.catConfig} size={38} highlight />
                   <div>
-                    <div className="flex items-center gap-1.5 font-display text-base font-bold text-[#fff1d6]">
+                    <div className="flex items-center gap-1.5 font-display text-sm font-bold text-[#fff3dd]">
                       <span>{user.catConfig.name}</span>
                       {firebaseUser && (
-                        <span className="inline-flex items-center gap-1 rounded border border-[#6cb894]/50 bg-[#183327] px-1.5 py-0.5 font-sans text-[10px] font-semibold text-[#9be8c2]">
-                          <Cloud className="h-3 w-3" />
-                          云端存档
+                        <span className="inline-flex items-center gap-0.5 rounded bg-[#183529] px-1.5 py-0.5 font-sans text-[10px] font-semibold text-[#96dfbd]">
+                          <Cloud className="h-2.5 w-2.5" />
+                          云端
                         </span>
                       )}
                     </div>
-                    <div className="text-[#bda584]">
-                      {user.username} · {BREED_MAP[user.catConfig.breed]?.name ?? '橘猫'}
+                    <div className="mt-0.5 flex items-center gap-2 text-[11px] text-[#bca586]">
+                      <span>{BREED_MAP[user.catConfig.breed]?.name ?? '橘猫'}</span>
+                      <span>·</span>
+                      <span className="font-num">
+                        <Trophy className="mr-0.5 inline h-3 w-3 text-[#dfc070]" />
+                        {user.stats.wins}胜/{user.stats.gamesPlayed}局
+                      </span>
+                      <span className="font-num text-[#dfc070]">{user.stats.totalScore}分</span>
                     </div>
-                  </div>
-                  <div className="h-7 w-px bg-[#4a3221]" />
-                  <div className="flex items-center gap-3 tabular-nums text-[#dfd0b8]">
-                    <span>
-                      <Trophy className="mr-1 inline h-3.5 w-3.5 text-[#e4be70]" />
-                      {user.stats.wins} 胜 / {user.stats.gamesPlayed} 局
-                    </span>
-                    <span>总分 {user.stats.totalScore}</span>
                   </div>
                   <button
                     type="button"
                     onClick={() => setShowWorkshop(true)}
-                    className="ml-auto inline-flex items-center gap-1.5 rounded-lg border border-[#d6ad58]/60 bg-[#362113] px-3 py-1.5 font-semibold text-[#ffe3a3] hover:bg-[#4d2f1b] whitespace-nowrap"
+                    className="th-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap"
                   >
-                    <Palette className="h-3.5 w-3.5" />
-                    猫咪涂装工坊
+                    <Palette className="h-3.5 w-3.5 text-[#dfc070]" />
+                    猫咪工坊
                   </button>
                 </div>
               )}
             </div>
 
-            {/* Right Interactive Gate / Entry Console */}
-            <div className="pointer-events-auto w-full max-w-md">
+            {/* 右上极简图标栏（次要功能收纳于设置与图标） */}
+            <div className="pointer-events-auto flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setShowSettingsModal(true)}
+                aria-label="游戏设置"
+                title="游戏设置"
+                className="th-pill rounded-lg p-2 text-[#e8d4b4] hover:border-[#dfc070]"
+              >
+                <Sliders className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => updateSettings({ muted: !settings.muted })}
+                aria-label={settings.muted ? '开启声音' : '静音'}
+                title={settings.muted ? '开启声音' : '静音'}
+                className="th-pill rounded-lg p-2 text-[#e8d4b4] hover:border-[#dfc070]"
+              >
+                {settings.muted ? (
+                  <VolumeX className="h-4 w-4 text-[#eb786e]" />
+                ) : (
+                  <Volume2 className="h-4 w-4" />
+                )}
+              </button>
+              {user && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setShowInviteCodes(true)}
+                    aria-label="注册码管理"
+                    title="注册码管理"
+                    className="th-pill rounded-lg p-2 text-[#e8d4b4] hover:border-[#dfc070]"
+                  >
+                    <KeyRound className="h-4 w-4 text-[#dfc070]" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleLogout}
+                    aria-label="退出账号"
+                    title="退出账号"
+                    className="th-pill rounded-lg p-2 text-[#cbb38e] hover:border-[#dfc070]"
+                  >
+                    <LogOut className="h-4 w-4" />
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          {/* 右下 / 右中主操作区：让茶馆牌桌居中通透呈现 */}
+          <div className="flex flex-1 items-center justify-end">
+            <div className="pointer-events-auto w-full max-w-[390px]">
               {!authChecked ? (
-                <div className="rounded-xl border border-[#c9a25c]/35 bg-[#1e130c]/92 p-6 text-center text-sm text-[#cbb38e]">
+                <div className="th-panel rounded-xl p-6 text-center text-sm text-[#cbb38e]">
                   正在推开岳麓茶馆木门...
                 </div>
               ) : !user ? (
@@ -806,36 +880,67 @@ export default function App() {
                   }}
                 />
               ) : (
-                <div className="rounded-xl border border-[#c9a25c]/45 bg-[#1c120b]/94 p-5 shadow-2xl">
-                  {/* Rule Quick Switcher (KaMo + Bird Count + Match Rounds) */}
-                  <div className="mb-4 space-y-2.5 rounded-lg border border-[#442e1e] bg-[#130b07] p-3 text-xs">
-                    <div className="grid grid-cols-2 gap-2.5">
+                <div className="th-panel th-animate-modal max-h-[calc(100vh-120px)] overflow-y-auto rounded-xl p-4 sm:p-5 teahouse-scroll">
+                  {/* 快速开始单人局（最高优先级 CTA） */}
+                  <button
+                    type="button"
+                    data-start="true"
+                    onClick={handleStartSinglePlayer}
+                    className="th-btn-primary mb-3 flex w-full items-center justify-center gap-2 rounded-lg py-3 font-display text-base font-bold"
+                  >
+                    <Play className="h-5 w-5" />
+                    快速开局（单人战三猫）
+                  </button>
+
+                  {/* 联机开房 & 侧后围观 */}
+                  <div className="mb-3.5 grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={handleCreateMultiplayerRoom}
+                      className="th-btn-secondary inline-flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-bold"
+                    >
+                      <Users className="h-4 w-4 text-[#dfc070]" />
+                      创建好友包厢
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleStartWatchAIMatch}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#6cb294]/45 bg-[#172c23] py-2 text-xs font-bold text-[#c6f2de] transition-colors hover:bg-[#213e31]"
+                    >
+                      <Eye className="h-4 w-4" />
+                      围观猫局
+                    </button>
+                  </div>
+
+                  {/* 紧凑规则参数区 */}
+                  <div className="mb-3.5 space-y-2 rounded-lg border border-[#442e1e] bg-[#130b07] p-3 text-xs">
+                    <div className="grid grid-cols-2 gap-2">
                       <div>
-                        <div className="mb-1 text-[#bda584]">玩法模式</div>
+                        <div className="mb-1 text-[11px] text-[#b49c7c]">胡牌规则</div>
                         <button
                           type="button"
                           onClick={() => setQuickKamoMode((v) => !v)}
-                          className={`w-full rounded py-1.5 font-bold transition-colors ${
+                          className={`w-full rounded py-1.5 text-xs font-bold transition-colors ${
                             quickKamoMode
-                              ? 'bg-[#a12a22] text-[#fff4df]'
-                              : 'bg-[#2a1a10] text-[#cbb38e]'
+                              ? 'bg-[#9d2922] text-[#fff5e2]'
+                              : 'bg-[#281910] text-[#cbb38e] hover:bg-[#382316]'
                           }`}
                         >
-                          {quickKamoMode ? '卡摸（小胡仅自摸）' : '常规（可抓炮）'}
+                          {quickKamoMode ? '卡摸 · 小胡自摸' : '常规 · 可抓炮'}
                         </button>
                       </div>
                       <div>
-                        <div className="mb-1 text-[#bda584]">扎鸟设置</div>
+                        <div className="mb-1 text-[11px] text-[#b49c7c]">抓鸟数量</div>
                         <div className="grid grid-cols-4 gap-1">
                           {([0, 2, 4, 6] as const).map((cnt) => (
                             <button
                               key={cnt}
                               type="button"
                               onClick={() => setQuickBirdCount(cnt)}
-                              className={`rounded py-1.5 font-bold tabular-nums ${
+                              className={`font-num rounded py-1.5 text-xs font-bold ${
                                 quickBirdCount === cnt
                                   ? 'bg-[#c99b44] text-[#1a1008]'
-                                  : 'bg-[#261810] text-[#baa282]'
+                                  : 'bg-[#261810] text-[#baa282] hover:bg-[#362216]'
                               }`}
                             >
                               {cnt}
@@ -845,21 +950,15 @@ export default function App() {
                       </div>
                     </div>
 
-                    {/* Match Round Limit Selector (开几局) */}
-                    <div>
-                      <div className="mb-1 flex items-center justify-between text-[#bda584]">
-                        <span>开局局数（本场共打几局）</span>
-                        <span className="font-mono text-[11px] text-[#e6c37a] tabular-nums">
-                          已选 {quickTotalRounds} 局
-                        </span>
-                      </div>
-                      <div className="grid grid-cols-4 gap-1.5">
+                    <div className="flex items-center justify-between gap-2 pt-0.5">
+                      <span className="text-[11px] text-[#b49c7c]">开局局数</span>
+                      <div className="grid flex-1 max-w-[220px] grid-cols-4 gap-1">
                         {VALID_TOTAL_ROUNDS.map((rounds) => (
                           <button
                             key={rounds}
                             type="button"
                             onClick={() => setQuickTotalRounds(rounds)}
-                            className={`rounded py-1.5 font-bold tabular-nums transition-colors ${
+                            className={`font-num rounded py-1 text-xs font-bold transition-colors ${
                               quickTotalRounds === rounds
                                 ? 'bg-[#c99b44] text-[#1a1008]'
                                 : 'bg-[#261810] text-[#baa282] hover:bg-[#362216]'
@@ -872,44 +971,13 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Primary Action CTA */}
-                  <button
-                    type="button"
-                    data-start="true"
-                    onClick={handleStartSinglePlayer}
-                    className="mb-3 flex w-full items-center justify-center gap-2 rounded-lg bg-[#a82c24] py-3 font-display text-base font-bold text-[#fff6e6] shadow-lg transition-colors hover:bg-[#c2362d]"
-                  >
-                    <Play className="h-5 w-5" />
-                    开始单人打 AI
-                  </button>
-
-                  {/* Secondary Modes: Create Multiplayer Room & Watch 4-AI Spectator Mode */}
-                  <div className="mb-4 grid grid-cols-2 gap-2.5">
-                    <button
-                      type="button"
-                      onClick={handleCreateMultiplayerRoom}
-                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#c9a25c]/50 bg-[#2e1c11] py-2.5 text-xs font-bold text-[#fbe09e] hover:bg-[#422818]"
-                    >
-                      <Users className="h-4 w-4" />
-                      开房联机打牌
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleStartWatchAIMatch}
-                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#6ca88f]/50 bg-[#192b23] py-2.5 text-xs font-bold text-[#c9f5e1] hover:bg-[#233d31]"
-                    >
-                      <Eye className="h-4 w-4" />
-                      围观局（侧后观战）
-                    </button>
-                  </div>
-
-                  {/* Join Friend's Room by 6-digit Code */}
-                  <div className="border-t border-[#442e1e] pt-3.5">
+                  {/* 加入好友房间 */}
+                  <div className="border-t border-[#3f2a1b] pt-3">
                     <label
                       htmlFor="join-room-code"
-                      className="mb-1.5 block text-xs font-medium text-[#cbb38e]"
+                      className="mb-1.5 block text-[11px] font-medium text-[#cbb38e]"
                     >
-                      输入 6 位房间号加入好友包厢
+                      输入房间号加入包厢
                     </label>
                     <div className="flex gap-1.5">
                       <input
@@ -918,28 +986,31 @@ export default function App() {
                         maxLength={6}
                         value={joinCodeInput}
                         onChange={(e) => setJoinCodeInput(e.target.value.toUpperCase())}
-                        placeholder="如：YL8826"
-                        className="flex-1 rounded-lg border border-[#5e422a] bg-[#130b07] px-3 py-1.5 font-mono text-sm uppercase tracking-widest text-[#ffe29e] placeholder-[#735c45] focus:border-[#e0b85e] focus:outline-none"
+                        placeholder="如 YL8826"
+                        className="font-num flex-1 rounded-lg border border-[#5e422a] bg-[#130b07] px-3 py-1.5 text-sm uppercase tracking-widest text-[#ffe29e] placeholder-[#735c45] focus:border-[#e0b85e] focus:outline-none"
                       />
                       <button
                         type="button"
                         onClick={() => handleJoinByCode(false)}
-                        className="rounded-lg bg-[#3c2516] px-3 py-1.5 text-xs font-bold text-[#f7e1b2] hover:bg-[#523320] whitespace-nowrap"
+                        className="th-btn-secondary rounded-lg px-3 py-1.5 text-xs font-bold whitespace-nowrap"
                       >
                         入座
                       </button>
                       <button
                         type="button"
                         onClick={() => handleJoinByCode(true)}
-                        className="rounded-lg bg-[#1d3329] px-3 py-1.5 text-xs font-bold text-[#bfeeda] hover:bg-[#29473a] whitespace-nowrap"
+                        className="rounded-lg border border-[#5b9b81]/45 bg-[#193026] px-3 py-1.5 text-xs font-bold text-[#bfeeda] hover:bg-[#244436] whitespace-nowrap"
                       >
-                        观众围观
+                        围观
                       </button>
                     </div>
                   </div>
 
                   {lobbyError && (
-                    <div role="alert" className="mt-3 rounded bg-[#3a1615] px-3 py-1.5 text-xs text-[#ffb8b4]">
+                    <div
+                      role="alert"
+                      className="mt-2.5 rounded-lg bg-[#3a1615] px-3 py-1.5 text-xs text-[#ffb8b4]"
+                    >
                       {lobbyError}
                     </div>
                   )}
@@ -948,16 +1019,18 @@ export default function App() {
             </div>
           </div>
 
-          {/* High-contrast Bottom Control Hint Line */}
-          <div className="pointer-events-none flex justify-center">
-            <div className="rounded-md bg-[#160d08]/85 px-4 py-1 text-center text-xs text-[#e5cfa9]">
-              直接点击 3D 手牌选牌/再点出牌 · ←/→ + Enter 快捷出牌 · 点击 3D 猫咪发起打架 · 观众坐牌手侧后仅见此家手牌并可下桌打猫 · Esc 菜单
-            </div>
+          {/* 底部极简提示（仅登录后显示，登录前保持画面纯粹） */}
+          <div className="flex justify-center">
+            {user && (
+              <div className="th-pill rounded-md px-3.5 py-1 text-[11px] text-[#cbb697]">
+                轻点手牌选牌 · 再点出牌 · 悬停牌河查看高清牌面 · 点击对手猫咪可发起茶馆互动
+              </div>
+            )}
           </div>
         </div>
       )}
 
-      {/* ==================== MULTIPLAYER ROOM WAITING LOBBY ==================== */}
+      {/* ==================== 好友包厢等待大厅 ==================== */}
       {roomState && roomState.phase === 'lobby' && user && (
         <RoomLobbyModal
           room={roomState}
@@ -969,28 +1042,25 @@ export default function App() {
         />
       )}
 
-      {/* ==================== ACTIVE GAMEPLAY HUD ==================== */}
+      {/* ==================== 牌桌主界面 HUD ==================== */}
       {roomState && roomState.phase !== 'lobby' && user && (
         <GameHud
           room={roomState}
           myUserId={user.id}
           labels={labels}
           selectedHandKey={selectedHandKey}
-          cameraPreset={cameraPreset}
-          tileBackStyle={tileBackStyle}
+          cameraPreset={settings.cameraPreset}
+          tileBackStyle={settings.tileBackStyle}
           focusMode={focusMode}
-          muted={muted}
-          dialectBubblesEnabled={dialectBubblesEnabled}
+          muted={settings.muted}
+          dialectBubblesEnabled={settings.dialect === 'changsha'}
+          showDiscardPreview={settings.showDiscardPreview}
           incomingFight={incomingFight}
           fightTarget={fightTarget}
-          onSetCameraPreset={setCameraPreset}
-          onSetTileBackStyle={setTileBackStyle}
+          onSetCameraPreset={(p) => updateSettings({ cameraPreset: p })}
           onToggleFocusMode={() => setFocusMode((v) => !v)}
-          onToggleMute={handleToggleMute}
-          onToggleDialectBubbles={() => {
-            voiceManager.setDialect(!dialectBubblesEnabled);
-            setDialectBubblesEnabled(!dialectBubblesEnabled);
-          }}
+          onToggleMute={() => updateSettings({ muted: !settings.muted })}
+          onOpenSettings={() => setShowSettingsModal(true)}
           onOpenPause={() => setShowPauseModal(true)}
           onSelectHandKey={setSelectedHandKey}
           onDiscardTile={(tile) => sendWs({ type: 'game:discard', tile })}
@@ -1011,61 +1081,90 @@ export default function App() {
         />
       )}
 
-      {/* ==================== ROUND SETTLEMENT MODAL ==================== */}
+      {/* ==================== 真实麻将牌型结算弹窗 ==================== */}
       {roomState && roomState.phase === 'round_end' && user && (
         <SettlementModal
           room={roomState}
           myUserId={user.id}
+          backStyle={settings.tileBackStyle}
           onNextRound={() => sendWs({ type: 'room:start' })}
           onReturnLobby={handleLeaveRoom}
         />
       )}
 
-      {/* ==================== PAUSE / MENU MODAL ==================== */}
+      {/* ==================== 牌局菜单与规则速览 ==================== */}
       {showPauseModal && roomState && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-          <div className="w-full max-w-sm rounded-xl border border-[#c9a25c]/50 bg-[#1e130c] p-5 text-center shadow-2xl">
-            <h2 className="mb-1 font-display text-xl font-bold text-[#f9ebd4]">茶馆牌局菜单</h2>
-            <p className="mb-4 text-xs text-[#b89f7d]">
-              房间 {roomState.roomCode} · {roomState.settings.kamoMode ? '卡摸模式' : '常规模式'}
-            </p>
-            <div className="mb-4 rounded-lg border border-[#4a3321] bg-[#140c08] p-3 text-left text-[11px] leading-relaxed text-[#d7c3a3]">
-              <div className="mb-1 font-bold text-[#f0ca75]">长沙麻将胡牌速览</div>
+          <div className="th-panel th-animate-modal w-full max-w-md rounded-xl p-5">
+            <div className="mb-3 flex items-center justify-between border-b border-[#4a3221] pb-2.5">
               <div>
-                <strong className="text-[#ffe8b3]">将将胡（大胡）</strong>：手牌与碰杠全部为 2/5/8 即可胡，无需组成顺子、刻子或对子。
+                <h2 className="font-display text-lg font-bold text-[#f9ebd4]">茶馆牌局菜单</h2>
+                <p className="text-[11px] text-[#b49c7c]">
+                  房间 {roomState.roomCode} · {roomState.settings.kamoMode ? '卡摸模式' : '常规模式'} · 对局计时进行中
+                </p>
               </div>
-              <div>
-                <strong className="text-[#ffe8b3]">其余大胡（均无需 2/5/8 作将）</strong>：七小对、豪华七小对、清一色、碰碰胡、全球人、杠上开花、杠上炮、抢杠胡、海底捞月。
-              </div>
-              <div>
-                <strong className="text-[#ffe8b3]">平胡与杠牌</strong>　平胡需 2、5、8 作将。补张从尾墩摸一张，可换打。杠前后均听牌可开骰，最多亮四张，过胡后整局摸切。
-              </div>
-              <div>
-                <strong className="text-[#ffe8b3]">海底和抓鸟</strong>　仅听牌者可摸海底，海底胡四分，海底牌算两鸟。以赢家为准，159 全家、26 下家、37 对家、48 上家，每中一次翻倍。
-              </div>
-            </div>
-            <div className="space-y-2.5">
               <button
                 type="button"
                 onClick={() => setShowPauseModal(false)}
-                className="w-full rounded-lg bg-[#a82c24] py-2.5 text-sm font-bold text-[#fff5e4] hover:bg-[#c2362d]"
+                aria-label="关闭菜单"
+                className="rounded p-1 text-[#bfa786] hover:bg-[#322014] hover:text-white"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="mb-4 space-y-1.5 rounded-lg border border-[#452e1e] bg-[#140c08] p-3 text-left text-[11px] leading-relaxed text-[#d7c3a3]">
+              <div className="font-display text-xs font-bold text-[#ecc977]">长沙麻将规则速览</div>
+              <div>
+                <strong className="text-[#ffe8b3]">平胡</strong>：须以 2/5/8 作将；卡摸模式下平胡仅允许自摸。
+              </div>
+              <div>
+                <strong className="text-[#ffe8b3]">大胡</strong>：将将胡（全 2/5/8 无需成顺刻）、七小对、清一色、碰碰胡、全求人、杠上开花、杠上炮、抢杠胡、海底捞月均无需 2/5/8 作将。
+              </div>
+              <div>
+                <strong className="text-[#ffe8b3]">补张与开骰</strong>：补张从尾墩摸一张可换打；杠前后均听牌可开骰亮 0–4 张，过胡后锁听。
+              </div>
+              <div>
+                <strong className="text-[#ffe8b3]">海底与抓鸟</strong>：仅听牌者可摸海底，海底胡 4 分并以海底牌计双鸟；1/5/9 命中赢家，2/6 下家，3/7 对家，4/8 上家。
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={() => setShowPauseModal(false)}
+                className="th-btn-primary w-full rounded-lg py-2.5 text-sm font-bold"
               >
                 继续牌局
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowPauseModal(false);
-                  setShowWorkshop(true);
-                }}
-                className="w-full rounded-lg border border-[#c9a25c]/45 bg-[#2d1c11] py-2 text-sm font-semibold text-[#f8e0a8] hover:bg-[#402819]"
-              >
-                更换猫咪外观与涂装
-              </button>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowPauseModal(false);
+                    setShowSettingsModal(true);
+                  }}
+                  className="th-btn-secondary inline-flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold"
+                >
+                  <Sliders className="h-3.5 w-3.5 text-[#dfc070]" />
+                  游戏设置
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowPauseModal(false);
+                    setShowWorkshop(true);
+                  }}
+                  className="th-btn-secondary inline-flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold"
+                >
+                  <Palette className="h-3.5 w-3.5 text-[#dfc070]" />
+                  猫咪工坊
+                </button>
+              </div>
               <button
                 type="button"
                 onClick={handleLeaveRoom}
-                className="w-full rounded-lg border border-[#5a3d28] bg-[#160d08] py-2 text-sm text-[#cbb38e] hover:bg-[#2a1a10]"
+                className="w-full rounded-lg border border-[#5a3d28] bg-[#160d08] py-2 text-xs font-medium text-[#cbb38e] hover:bg-[#2a1a10]"
               >
                 离开房间返回大厅
               </button>
@@ -1074,7 +1173,17 @@ export default function App() {
         </div>
       )}
 
-      {/* ==================== 3D CAT WORKSHOP MODAL ==================== */}
+      {/* ==================== 统一游戏设置弹窗 ==================== */}
+      {showSettingsModal && (
+        <SettingsModal
+          settings={settings}
+          isSpectator={roomState?.viewerRole === 'spectator'}
+          onChange={updateSettings}
+          onClose={() => setShowSettingsModal(false)}
+        />
+      )}
+
+      {/* ==================== 3D 猫咪白模与涂装工坊 ==================== */}
       {showWorkshop && user && (
         <CatWorkshopModal
           initialConfig={user.catConfig}
@@ -1083,7 +1192,7 @@ export default function App() {
         />
       )}
 
-      {/* ==================== INVITE CODE MANAGEMENT MODAL ==================== */}
+      {/* ==================== 注册码管理 ==================== */}
       {showInviteCodes && user && <InviteCodeModal onClose={() => setShowInviteCodes(false)} />}
     </div>
   );

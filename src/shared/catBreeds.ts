@@ -10,15 +10,21 @@ export interface CatBreedSpec {
   defaultPattern: CatPattern;
   defaultBlush: boolean;
   defaultColors: CatColorPalette;
-  // Procedural 3D silhouette morphology ratios
+  /** 是否默认佩戴中式瓜皮小帽（三花款标志造型） */
+  hasMandarinCap?: boolean;
+  /** 是否默认佩戴细金丝圆框眼镜（暹罗款标志造型） */
+  hasGlasses?: boolean;
+  /** 独立领口撞色（如黑礼服猫姜黄唐装配朱红立领） */
+  collarColor?: string;
+  /** 3D 轮廓比例参数 */
   morphology: {
     headScale: [number, number, number];
     bodyScale: [number, number, number];
     earHeight: number;
     earWidth: number;
-    earTuft: boolean; // Ragdoll delicate ear tips
-    earFlare: number; // Sphynx wide-set radar ears
-    neckFluff: number; // 0..1 Ragdoll fluffy ruff
+    earTuft: boolean;
+    earFlare: number;
+    neckFluff: number;
     tailLength: number;
     tailThickness: number;
     limbThickness: number;
@@ -28,174 +34,186 @@ export interface CatBreedSpec {
 
 export const DEFAULT_CAT_BREED: CatBreedId = 'orange';
 
+/**
+ * 保留既有 5 大品种 ID（完全兼容云端存档与 Firestore 规则），
+ * 前四位按参考图打造四只茶馆招牌猫咪：
+ * 1. orange：大橘猫（朱红铜钱团纹唐装）
+ * 2. ragdoll：三花茶客（雪白三花 + 瓜皮小帽 + 青碧铜钱唐装）
+ * 3. siamese：暹罗茶客（暖奶重点色 + 贴面金丝圆框眼镜 + 紫罗兰唐装）
+ * 4. american_shorthair：黑礼服猫（炭黑配白嘴套与白胡须 + 姜黄唐装朱红领）
+ * 5. sphynx：斯芬克斯无毛猫（招风大耳 + 靛青锦缎唐装）
+ */
 export const CAT_BREEDS: CatBreedSpec[] = [
   {
     id: 'orange',
     name: '橘猫',
-    subtitle: '圆脸胖墩 · 十橘九胖',
-    description: '圆润饱满的茶馆大当家身材，橘白相间条纹，喜气洋洋。',
+    subtitle: '暖金圆脸 · 朱红唐装',
+    description: '茶馆圆润大橘，暖金虎斑短毛配大红铜钱团纹唐装与鎏金盘扣，喜气十足。',
     defaultPattern: 'tabby',
     defaultBlush: true,
     defaultColors: {
-      body: '#e59442',
-      belly: '#faf1e1',
-      ears: '#d87d2e',
-      innerEars: '#f3b0a6',
-      limbs: '#e59442',
-      paws: '#fbf5ea',
-      pads: '#f29ea3',
-      tail: '#d67c2c',
-      eyes: '#c87a1d',
-      outfitPrimary: '#9e2622',
-      outfitTrim: '#d8b05c',
+      body: '#f0a64c',
+      belly: '#faf0de',
+      ears: '#e08b32',
+      innerEars: '#f4b7ae',
+      limbs: '#f0a64c',
+      paws: '#fcf8f0',
+      pads: '#f0a1a7',
+      tail: '#e8963d',
+      eyes: '#5c3c1e',
+      outfitPrimary: '#c6362b',
+      outfitTrim: '#e4c269',
     },
     morphology: {
-      headScale: [1.12, 1.04, 1.06],
-      bodyScale: [1.18, 1.04, 1.15],
-      earHeight: 0.25,
-      earWidth: 0.19,
+      headScale: [1.06, 1.0, 1.0],
+      bodyScale: [1.08, 1.0, 1.06],
+      earHeight: 0.24,
+      earWidth: 0.175,
       earTuft: false,
-      earFlare: 0.15,
-      neckFluff: 0.25,
-      tailLength: 0.85,
-      tailThickness: 0.12,
-      limbThickness: 1.12,
+      earFlare: 0.16,
+      neckFluff: 0,
+      tailLength: 0.88,
+      tailThickness: 0.068,
+      limbThickness: 1.0,
       hairless: false,
     },
   },
   {
     id: 'siamese',
     name: '暹罗猫',
-    subtitle: '尖耳修长 · 挖煤贵族',
-    description: '线条修长优雅，重点色面罩与深邃蓝宝石眼眸，精于算牌。',
+    subtitle: '文雅金丝镜 · 紫缎唐装',
+    description: '暖奶底色搭柔和巧克力重点面罩，架一副贴面圆框金丝眼镜，紫罗兰唐装尽显算牌气度。',
     defaultPattern: 'point',
     defaultBlush: false,
+    hasGlasses: true,
     defaultColors: {
-      body: '#ebe0cc',
-      belly: '#f5ede0',
-      ears: '#3a2c26',
-      innerEars: '#8b7068',
-      limbs: '#4a3830',
-      paws: '#332520',
-      pads: '#5b4540',
-      tail: '#352722',
-      eyes: '#3a8ad9',
-      outfitPrimary: '#253d63',
-      outfitTrim: '#d9b96f',
+      body: '#efe6d8',
+      belly: '#f7f1e6',
+      ears: '#46352d',
+      innerEars: '#8b7168',
+      limbs: '#59453b',
+      paws: '#4b3830',
+      pads: '#674e47',
+      tail: '#45342c',
+      eyes: '#3c7ec2',
+      outfitPrimary: '#6d3b66',
+      outfitTrim: '#e0be6d',
     },
     morphology: {
-      headScale: [0.9, 1.02, 1.08],
-      bodyScale: [0.86, 1.08, 0.88],
-      earHeight: 0.34,
-      earWidth: 0.21,
+      headScale: [0.98, 0.98, 1.0],
+      bodyScale: [0.96, 1.02, 0.96],
+      earHeight: 0.27,
+      earWidth: 0.18,
       earTuft: false,
-      earFlare: 0.32,
+      earFlare: 0.22,
       neckFluff: 0,
-      tailLength: 1.05,
-      tailThickness: 0.075,
-      limbThickness: 0.84,
+      tailLength: 0.96,
+      tailThickness: 0.06,
+      limbThickness: 0.92,
       hairless: false,
     },
   },
   {
     id: 'ragdoll',
-    name: '布偶猫',
-    subtitle: '蓬松围脖 · 仙气大尾',
-    description: '拥有华丽长毛颈围与大羽毛尾巴，温润贵气但打起架绝不手软。',
-    defaultPattern: 'point',
+    name: '三花茶客',
+    subtitle: '雪白三花 · 青碧唐装瓜皮帽',
+    description: '雪白毛色配墨黑橘金三花颊斑，头戴小红顶瓜皮小帽，身着青碧铜钱团纹唐装。',
+    defaultPattern: 'calico',
     defaultBlush: true,
+    hasMandarinCap: true,
     defaultColors: {
-      body: '#f6f2eb',
+      body: '#f6f4ee',
       belly: '#ffffff',
-      ears: '#7f6d60',
-      innerEars: '#e5bab6',
-      limbs: '#efe9df',
+      ears: '#f4f1ea',
+      innerEars: '#f0b6b2',
+      limbs: '#f5f2ec',
       paws: '#ffffff',
-      pads: '#f2a5b0',
-      tail: '#867365',
-      eyes: '#4fa3e8',
-      outfitPrimary: '#5e3554',
-      outfitTrim: '#e5c67a',
+      pads: '#f1a3ad',
+      tail: '#f4f2ec',
+      eyes: '#486d5c',
+      outfitPrimary: '#2d7a72',
+      outfitTrim: '#e6c877',
     },
     morphology: {
-      headScale: [1.06, 1.02, 1.02],
-      bodyScale: [1.08, 1.04, 1.08],
-      earHeight: 0.26,
-      earWidth: 0.19,
-      earTuft: true,
-      earFlare: 0.18,
-      neckFluff: 0.92,
-      tailLength: 1.05,
-      tailThickness: 0.17,
-      limbThickness: 1.06,
+      headScale: [1.04, 1.0, 1.0],
+      bodyScale: [1.05, 1.0, 1.04],
+      earHeight: 0.24,
+      earWidth: 0.175,
+      earTuft: false,
+      earFlare: 0.15,
+      neckFluff: 0,
+      tailLength: 0.92,
+      tailThickness: 0.064,
+      limbThickness: 0.98,
       hairless: false,
     },
   },
   {
     id: 'american_shorthair',
-    name: '美短虎斑',
-    subtitle: '健美体态 · 银黑虎纹',
-    description: '标准匀称运动身材，银灰底色搭俊朗虎斑，反应敏捷擅长格挡。',
-    defaultPattern: 'tabby',
+    name: '黑礼服猫',
+    subtitle: '炭黑雪嘴 · 姜黄红领唐装',
+    description: '哑光炭黑短毛配精致倒V雪白嘴套与白胡须，姜黄唐装镶朱红立领，精明利落。',
+    defaultPattern: 'tuxedo',
     defaultBlush: false,
+    collarColor: '#b03025',
     defaultColors: {
-      body: '#b9bec2',
-      belly: '#e7e9eb',
-      ears: '#8e9499',
-      innerEars: '#e0aeb0',
-      limbs: '#b2b8bc',
-      paws: '#e6e8ea',
-      pads: '#705e64',
-      tail: '#878d92',
-      eyes: '#68a347',
-      outfitPrimary: '#284a3c',
-      outfitTrim: '#d8b664',
+      body: '#353439',
+      belly: '#f5f3ee',
+      ears: '#2c2b30',
+      innerEars: '#8b7376',
+      limbs: '#343338',
+      paws: '#f6f4ef',
+      pads: '#6d585e',
+      tail: '#2e2d32',
+      eyes: '#d49a3a',
+      outfitPrimary: '#cfa34a',
+      outfitTrim: '#e6c873',
     },
     morphology: {
-      headScale: [1.03, 1.0, 1.0],
-      bodyScale: [1.02, 1.02, 1.0],
+      headScale: [1.02, 1.0, 1.0],
+      bodyScale: [1.02, 1.01, 1.0],
       earHeight: 0.25,
-      earWidth: 0.18,
+      earWidth: 0.175,
       earTuft: false,
       earFlare: 0.16,
-      neckFluff: 0.15,
-      tailLength: 0.9,
-      tailThickness: 0.105,
-      limbThickness: 1.02,
+      neckFluff: 0,
+      tailLength: 0.92,
+      tailThickness: 0.062,
+      limbThickness: 0.96,
       hairless: false,
     },
   },
   {
     id: 'sphynx',
     name: '斯芬克斯无毛猫',
-    subtitle: '大招风耳 · 丝滑霸总',
-    description: '极具辨识度的超大招风耳与纤细光滑身段，茶馆最潮玩家。',
+    subtitle: '大招风耳 · 靛青潮猫',
+    description: '标志性招风大耳与灵巧身段，靛青团纹唐装加身，茶馆最潮牌手。',
     defaultPattern: 'solid',
     defaultBlush: false,
     defaultColors: {
-      body: '#dfb8a8',
-      belly: '#e9c9bb',
-      ears: '#cf9e8e',
-      innerEars: '#c98982',
-      limbs: '#d9ae9d',
-      paws: '#d6a897',
-      pads: '#b87b75',
-      tail: '#cfa08e',
+      body: '#e0baa8',
+      belly: '#ebd0c2',
+      ears: '#d1a190',
+      innerEars: '#c98b83',
+      limbs: '#dab19f',
+      paws: '#d7aa98',
+      pads: '#b87c76',
+      tail: '#d0a290',
       eyes: '#5ca998',
-      outfitPrimary: '#36264d',
+      outfitPrimary: '#304369',
       outfitTrim: '#e5c16a',
     },
     morphology: {
-      headScale: [0.92, 1.04, 1.06],
-      bodyScale: [0.82, 1.05, 0.84],
-      earHeight: 0.42,
-      earWidth: 0.27,
+      headScale: [0.95, 1.0, 1.02],
+      bodyScale: [0.88, 1.03, 0.88],
+      earHeight: 0.36,
+      earWidth: 0.24,
       earTuft: false,
-      earFlare: 0.56,
+      earFlare: 0.44,
       neckFluff: 0,
-      tailLength: 1.02,
-      tailThickness: 0.06,
-      limbThickness: 0.8,
+      tailLength: 0.98,
+      tailThickness: 0.052,
+      limbThickness: 0.84,
       hairless: true,
     },
   },
@@ -273,7 +291,6 @@ function deriveDetailColors(
       ? mixHex(accent, '#dcd4c8', 0.18)
       : mixHex(accent, '#fcf7ef', 0.32);
 
-  // Choose Tang-suit trim gold or antique crimson-bronze so buttons & collar always contrast cleanly
   const [or, og, ob] = parseHexRgb(outfitPrimary);
   const outfitLum = relativeLuminance(outfitPrimary);
   const isGoldenFabric = outfitLum > 0.62 && or > 185 && og > 150 && ob < 130;
@@ -286,10 +303,6 @@ function deriveDetailColors(
   return { innerEars, paws, pads, outfitTrim };
 }
 
-/**
- * Update one of the 4 streamlined Workshop core colors and automatically derive harmonious
- * secondary details (belly/ears/limbs/tail linkage + inner ears, paws, pads, Tang trim).
- */
 export function applyCoreColorChange(
   current: CatColorPalette,
   breed: CatBreedId,
@@ -364,11 +377,6 @@ export function createWhiteMoldConfig(breed: CatBreedId, name: string): CatConfi
   };
 }
 
-/**
- * Safely normalize any persisted/cached CatConfig.
- * Automatically falls back removed legacy breeds (calico, bombay, british_blue, scottish_fold, maine_coon)
- * to DEFAULT_CAT_BREED ('orange') without throwing or breaking rendering.
- */
 export function normalizeCatConfig(input: unknown, fallbackName = '岳麓橘座'): CatConfig {
   const obj = (input && typeof input === 'object' ? input : {}) as Partial<CatConfig>;
   const breedValid = isValidCatBreed(obj.breed);
@@ -440,17 +448,24 @@ export function normalizeCatConfig(input: unknown, fallbackName = '岳麓橘座'
 }
 
 const AI_CAT_NAMES: Record<CatBreedId, string[]> = {
-  orange: ['橘座阿胖', '坡子街大橘', '橘老板'],
-  siamese: ['煤球公子', '暹罗墨墨', '岳麓挖煤'],
-  ragdoll: ['布偶仙女', '云朵茶客', '绒球小主'],
-  american_shorthair: ['银渐虎子', '虎斑阿虎', '潇湘虎将'],
-  sphynx: ['光头潮猫', '招风霸总', '无毛大圣'],
+  orange: ['橘座阿胖', '坡子街大橘', '岳麓橘爷'],
+  siamese: ['暹罗墨墨', '煤球公子', '岳麓书生'],
+  ragdoll: ['花花掌柜', '三花茶客', '湘江小花'],
+  american_shorthair: ['黑猫警长', '墨羽大当家', '潇湘黑喵'],
+  sphynx: ['无毛大圣', '招风霸总', '光头潮猫'],
 };
 
+/** 招牌四猫顺序：优先凑齐橘猫、三花、暹罗、黑礼服四位经典茶馆牌搭子。 */
+const FEATURED_AI_ORDER: CatBreedId[] = ['ragdoll', 'siamese', 'american_shorthair', 'orange'];
+
 export function createRandomAICat(excludeBreeds: CatBreedId[] = []): CatConfig {
-  const pool = CAT_BREEDS.filter((b) => !excludeBreeds.includes(b.id));
+  const featured = FEATURED_AI_ORDER.filter((id) => !excludeBreeds.includes(id));
+  const pool =
+    featured.length > 0
+      ? featured.map((id) => BREED_MAP[id])
+      : CAT_BREEDS.filter((b) => !excludeBreeds.includes(b.id));
   const list = pool.length > 0 ? pool : CAT_BREEDS;
-  const spec = list[Math.floor(Math.random() * list.length)];
+  const spec = list[0];
   const names = AI_CAT_NAMES[spec.id];
   const name = names[Math.floor(Math.random() * names.length)];
   return createDefaultCatConfig(spec.id, name);

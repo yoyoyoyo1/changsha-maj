@@ -1,23 +1,39 @@
 import type { TauntId } from '../shared/types';
-
 import { voiceManager } from './VoiceManager';
 
 class TeahouseAudioEngine {
   private ctx: AudioContext | null = null;
   private muted = false;
-  private volume = 1;
+  private masterVolume = 0.85;
+  private sfxVolume = 0.85;
+  private voiceVolume = 0.9;
   private master?: GainNode;
 
-  /** 首次播放时建立统一的音量节点。 */
+  private effectiveSfxGain(): number {
+    return this.muted ? 0 : this.masterVolume * this.sfxVolume;
+  }
+
+  private effectiveVoiceGain(): number {
+    return this.muted ? 0 : this.masterVolume * this.voiceVolume;
+  }
+
+  private syncGains(): void {
+    if (this.master) this.master.gain.value = this.effectiveSfxGain();
+    voiceManager.configure(this.muted, this.effectiveVoiceGain());
+  }
+
+  /** 首次播放时建立统一的音效音量节点。 */
   private ensureContext(): AudioContext | null {
-    if (this.muted) return null;
+    if (this.muted || this.effectiveSfxGain() <= 0.001) return null;
     if (typeof window === 'undefined') return null;
     if (!this.ctx) {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) return null;
       this.ctx = new AudioCtx();
       this.master = this.ctx.createGain();
-      this.master.gain.value = this.volume;
+      this.master.gain.value = this.effectiveSfxGain();
       this.master.connect(this.ctx.destination);
     }
     if (this.ctx.state === 'suspended') {
@@ -26,22 +42,37 @@ class TeahouseAudioEngine {
     return this.ctx;
   }
 
-  /** 同时控制音效、录音和语音合成。 */
+  /** 同时控制总静音状态。 */
   setMuted(m: boolean): void {
     this.muted = m;
-    this.setVolume(this.volume);
+    this.syncGains();
   }
 
-  /** 让环境音效和报牌共用同一个音量。 */
+  /** 设置总音量（保持与旧接口 setVolume 兼容）。 */
   setVolume(volume: number): void {
-    this.volume = Math.min(1, Math.max(0, volume));
-    if (this.master) this.master.gain.value = this.muted ? 0 : this.volume;
-    voiceManager.configure(this.muted, this.volume);
+    this.masterVolume = Math.min(1, Math.max(0, volume));
+    this.syncGains();
   }
 
-  /** 重新进入牌局时沿用当前音量。 */
+  /** 独立调节总音量、音效音量、语音音量与静音。 */
+  setMix(mix: { masterVolume?: number; sfxVolume?: number; voiceVolume?: number; muted?: boolean }): void {
+    if (mix.masterVolume !== undefined) this.masterVolume = Math.min(1, Math.max(0, mix.masterVolume));
+    if (mix.sfxVolume !== undefined) this.sfxVolume = Math.min(1, Math.max(0, mix.sfxVolume));
+    if (mix.voiceVolume !== undefined) this.voiceVolume = Math.min(1, Math.max(0, mix.voiceVolume));
+    if (mix.muted !== undefined) this.muted = mix.muted;
+    this.syncGains();
+  }
+
   getVolume(): number {
-    return this.volume;
+    return this.masterVolume;
+  }
+
+  getSfxVolume(): number {
+    return this.sfxVolume;
+  }
+
+  getVoiceVolume(): number {
+    return this.voiceVolume;
   }
 
   isMuted(): boolean {
@@ -123,7 +154,6 @@ class TeahouseAudioEngine {
 
   playActionCall(kind: 'chi' | 'peng' | 'gang' | 'hu' | 'qishou'): void {
     if (kind === 'hu' || kind === 'qishou') {
-      // Pentatonic Chinese celebratory arpeggio + warm gong
       const notes = [523.25, 659.25, 783.99, 1046.5, 1318.5];
       notes.forEach((f, idx) => {
         this.playTone(f, f * 1.005, 0.36, 'triangle', 0.16, idx * 0.075);
@@ -194,7 +224,6 @@ class TeahouseAudioEngine {
   }
 
   playTeaSplash(): void {
-    // Cup tip clink + bubbly water splash
     this.playTone(1450, 1180, 0.08, 'sine', 0.14);
     this.playNoiseBurst(0.32, 950, 0.9, 0.28, 0.06);
     this.playNoiseBurst(0.24, 2100, 1.8, 0.18, 0.12);
@@ -213,7 +242,6 @@ class TeahouseAudioEngine {
   }
 
   playDustBrawl(): void {
-    // Cartoon rumble + alternating cat yowls + hiss bursts
     for (let i = 0; i < 8; i++) {
       const d = i * 0.22;
       this.playNoiseBurst(0.18, 320 + (i % 3) * 180, 1.2, 0.25, d);
