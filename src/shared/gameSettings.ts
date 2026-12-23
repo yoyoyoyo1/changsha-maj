@@ -12,6 +12,7 @@ export interface GameSettings {
   dialect: VoiceDialect;
   showDiscardPreview: boolean;
   showTingHelper: boolean;
+  trainingMode: boolean;
   sameTileHighlight: boolean;
   handScale: HandScalePreset;
   quality: GraphicsQuality;
@@ -43,6 +44,7 @@ export const DEFAULT_GAME_SETTINGS: GameSettings = {
   dialect: 'changsha',
   showDiscardPreview: false,
   showTingHelper: true,
+  trainingMode: false,
   sameTileHighlight: true,
   handScale: 'standard',
   quality: 'high',
@@ -103,6 +105,10 @@ export function loadGameSettings(): GameSettings {
           ? parsed.showDiscardPreview
           : DEFAULT_GAME_SETTINGS.showDiscardPreview,
       showTingHelper: migratedTingHelper,
+      trainingMode:
+        typeof parsed.trainingMode === 'boolean'
+          ? parsed.trainingMode
+          : DEFAULT_GAME_SETTINGS.trainingMode,
       sameTileHighlight:
         typeof parsed.sameTileHighlight === 'boolean'
           ? parsed.sameTileHighlight

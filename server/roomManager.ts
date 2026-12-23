@@ -15,9 +15,12 @@ import {
   scoreSiXiDice,
   canMingGang,
   canPeng,
+  consumeRevealTiles,
   countTiles,
   createShuffledDeck,
   evaluateQishouHu,
+  getQishouRevealTiles,
+  mergeRevealTiles,
   sortTiles,
   validateTileConservation,
 } from '../src/shared/mahjongRules.ts';
@@ -83,6 +86,9 @@ interface InternalSeat {
   discardTedashi: boolean[];
   qishouDeclared: string[];
   sixiDeclaredTiles: TileCode[];
+  qishouRevealTiles: TileCode[];
+  qishouRevealTypes: string[];
+  qishouRevealTurnsLeft: number;
   hadFirstTurn: boolean;
   isKaiShaiLocked: boolean;
   gangRevealTiles: TileCode[];
@@ -238,6 +244,9 @@ function createEmptySeat(seatIndex: number, excludeBreeds: CatBreedId[]): Intern
     discardTedashi: [],
     qishouDeclared: [],
     sixiDeclaredTiles: [],
+    qishouRevealTiles: [],
+    qishouRevealTypes: [],
+    qishouRevealTurnsLeft: 0,
     hadFirstTurn: false,
     isKaiShaiLocked: false,
     gangRevealTiles: [],
@@ -864,6 +873,9 @@ export class RoomManager {
       seat.discardTedashi = [];
       seat.qishouDeclared = [];
       seat.sixiDeclaredTiles = [];
+      seat.qishouRevealTiles = [];
+      seat.qishouRevealTypes = [];
+      seat.qishouRevealTurnsLeft = 0;
       seat.hadFirstTurn = false;
       seat.isKaiShaiLocked = false;
       seat.gangRevealTiles = [];
@@ -971,13 +983,10 @@ export class RoomManager {
       room.seats[i].score += deltas[i];
     }
 
-    let recordTiles = sortTiles(full);
-    if (current.types.length === 1 && current.types[0] === '大四喜') {
-      const fourCode = countTiles(full).findIndex((c) => c === 4);
-      if (fourCode >= 0) recordTiles = [fourCode, fourCode, fourCode, fourCode];
-    }
+    const recordTiles = getQishouRevealTiles(full, current.types);
 
     seat.qishouDeclared = Array.from(new Set([...seat.qishouDeclared, ...current.types]));
+    this.activateSeatQishouReveal(seat, recordTiles, current.types);
     room.qishouRecords.push({
       seat: seat.seatIndex,
       types: [...current.types],
@@ -1012,6 +1021,51 @@ export class RoomManager {
       if (room.turnId !== id || room.phase !== 'playing') return;
       this.askQishou(room);
     }, 2200);
+  }
+
+  /** 为起手胡 / 中途四喜激活参与牌亮牌状态（持续一回合 = 4 次完整出牌手次）。 */
+  private activateSeatQishouReveal(
+    seat: InternalSeat,
+    revealTiles: TileCode[],
+    types: string[],
+  ): void {
+    const merged = mergeRevealTiles(seat.qishouRevealTiles, revealTiles, fullHand(seat));
+    if (merged.length === 0) return;
+    seat.qishouRevealTiles = merged;
+    seat.qishouRevealTypes = Array.from(new Set([...seat.qishouRevealTypes, ...types]));
+    seat.qishouRevealTurnsLeft = 4;
+  }
+
+  /** 牌张离开暗手（打出/吃/碰/杠）后同步扣减亮牌子集，避免出现幽灵亮牌。 */
+  private consumeSeatQishouReveal(seat: InternalSeat, removed: TileCode[]): void {
+    if (seat.qishouRevealTiles.length === 0) return;
+    seat.qishouRevealTiles = consumeRevealTiles(seat.qishouRevealTiles, removed, fullHand(seat));
+    if (seat.qishouRevealTiles.length === 0) {
+      seat.qishouRevealTypes = [];
+      seat.qishouRevealTurnsLeft = 0;
+    }
+  }
+
+  /** 每完成一手出牌推进一次亮牌回合倒计时，满一回合（4 手）自动翻回暗牌。 */
+  private tickQishouReveals(room: InternalRoom): void {
+    for (const seat of room.seats) {
+      if (seat.qishouRevealTurnsLeft <= 0) continue;
+      seat.qishouRevealTurnsLeft -= 1;
+      if (seat.qishouRevealTurnsLeft <= 0) {
+        seat.qishouRevealTiles = [];
+        seat.qishouRevealTypes = [];
+        seat.qishouRevealTurnsLeft = 0;
+      }
+    }
+  }
+
+  /** 清空全场亮牌状态（用于单局结算结束时）。 */
+  private clearAllQishouReveals(room: InternalRoom): void {
+    for (const seat of room.seats) {
+      seat.qishouRevealTiles = [];
+      seat.qishouRevealTypes = [];
+      seat.qishouRevealTurnsLeft = 0;
+    }
   }
 
   /** 同步快照动画与公开动作，摸牌内容仅对有权限的视角可见。 */
@@ -1473,10 +1527,12 @@ export class RoomManager {
       room.seats[i].score += deltas[i];
     }
     const gained = deltas[seatIdx];
+    const revealTiles = getQishouRevealTiles(fullHand(seat), [labelType], fourTile);
+    this.activateSeatQishouReveal(seat, revealTiles, [labelType]);
     room.qishouRecords.push({
       seat: seatIdx,
       types: [labelType],
-      tiles: [fourTile, fourTile, fourTile, fourTile],
+      tiles: revealTiles,
       dice,
       scoreDeltas: deltas,
     });
@@ -1522,6 +1578,8 @@ export class RoomManager {
 
     const isTedashi = seat.drawnTile !== tile;
     takeTile(seat, tile);
+    this.consumeSeatQishouReveal(seat, isTedashi ? [tile] : []);
+    this.tickQishouReveals(room);
     seat.discards.push(tile);
     seat.discardTedashi.push(isTedashi);
     seat.hadFirstTurn = true;
@@ -1565,6 +1623,7 @@ export class RoomManager {
     seat.gangRevealTiles = [];
     seat.isKaiShaiLocked = true;
     seat.hadFirstTurn = true;
+    this.tickQishouReveals(room);
     for (const t of batch) {
       seat.discards.push(t);
       seat.discardTedashi.push(false);
@@ -1818,6 +1877,7 @@ export class RoomManager {
       if (!actor.isKaiShaiLocked && canMingGang(actor.hand, tile) &&
           (!kaiShai || canKaiShai(actor.hand, null, actor.melds, tile, 'ming_gang'))) {
         this.removeTiles(actor.hand, [tile, tile, tile]);
+        this.consumeSeatQishouReveal(actor, [tile, tile, tile]);
         fromDiscards.pop();
         fromTedashi.pop();
         room.lastDiscard = null;
@@ -1840,6 +1900,7 @@ export class RoomManager {
       const actor = room.seats[pengChoice.seat];
       if (!actor.isKaiShaiLocked && canPeng(actor.hand, tile)) {
         this.removeTiles(actor.hand, [tile, tile]);
+        this.consumeSeatQishouReveal(actor, [tile, tile]);
         fromDiscards.pop();
         fromTedashi.pop();
         room.lastDiscard = null;
@@ -1867,6 +1928,7 @@ export class RoomManager {
       const [c0, c1] = chiChoice.chiPair;
       if (!actor.isKaiShaiLocked && actor.hand.includes(c0) && actor.hand.includes(c1)) {
         this.removeTiles(actor.hand, chiChoice.chiPair);
+        this.consumeSeatQishouReveal(actor, [c0, c1]);
         fromDiscards.pop();
         fromTedashi.pop();
         room.lastDiscard = null;
@@ -1917,6 +1979,7 @@ export class RoomManager {
       }
       this.removeTiles(seat.hand, [tile, tile, tile, tile]);
       seat.hand = sortTiles(seat.hand);
+      this.consumeSeatQishouReveal(seat, [tile, tile, tile, tile]);
       seat.melds.push({
         type: 'an_gang',
         tiles: [tile, tile, tile, tile],
@@ -1947,6 +2010,7 @@ export class RoomManager {
   private completeBuGang(room: InternalRoom, seatIdx: number, tile: TileCode, kaiShai: boolean): void {
     const seat = room.seats[seatIdx];
     takeTile(seat, tile);
+    this.consumeSeatQishouReveal(seat, [tile]);
     const meld = seat.melds.find((m) => m.type === 'peng' && m.tiles[0] === tile);
     if (meld) {
       meld.type = 'bu_gang';
@@ -1998,6 +2062,7 @@ export class RoomManager {
       if (draw.tiles.length) this.executeDiscardGangReveal(room, seatIdx);
       else {
         seat.isKaiShaiLocked = true;
+        this.tickQishouReveals(room);
         this.advanceToNextDraw(room, (seatIdx + 1) % 4);
       }
       return;
@@ -2295,6 +2360,7 @@ export class RoomManager {
       matchSummary,
     };
     room.lastDiscard = null;
+    this.clearAllQishouReveals(room);
     for (const win of wins) {
       this.pushPaipuAction(room, {
         seat: win.winnerSeat,
@@ -2315,6 +2381,7 @@ export class RoomManager {
     if (room.aiTimer) clearTimeout(room.aiTimer);
     room.pendingBuGang = null;
     room.lastDiscard = null;
+    this.clearAllQishouReveals(room);
 
     const roundDealerSeat = room.dealerSeat;
     room.phase = 'round_end';
@@ -2881,6 +2948,9 @@ export class RoomManager {
         melds: reveal ? s.melds : s.melds.map(m => m.type === 'an_gang' ? { ...m, tiles: [] } : m),
         discards: s.discards,
         qishouDeclared: s.qishouDeclared,
+        qishouRevealTiles: s.qishouRevealTiles.length > 0 ? [...s.qishouRevealTiles] : undefined,
+        qishouRevealTypes: s.qishouRevealTiles.length > 0 ? [...s.qishouRevealTypes] : undefined,
+        qishouRevealTurnsLeft: s.qishouRevealTiles.length > 0 ? s.qishouRevealTurnsLeft : undefined,
         isKaiShaiLocked: s.isKaiShaiLocked,
         mustDiscardDrawnTile: s.isKaiShaiLocked || (room.seaTile !== undefined && s.drawnTile !== null),
         gangRevealTiles: s.gangRevealTiles.length > 0 ? [...s.gangRevealTiles] : undefined,

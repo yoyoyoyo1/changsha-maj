@@ -1,4 +1,4 @@
-import { countTiles, isTing, scoreQishouDice, sortTiles } from '../../shared/mahjongRules.ts';
+import { countTiles, getQishouRevealTiles, isTing, scoreQishouDice, sortTiles } from '../../shared/mahjongRules.ts';
 import { buildActionSpace, decodeAction, enumerateActions, sameAction, type ActionSpace } from './actionSpace.ts';
 import type { Meld, TileCode } from '../../shared/types.ts';
 import { drawGangReplacementTiles } from '../../shared/wall.ts';
@@ -136,8 +136,7 @@ export class RuleAdapter {
         for (let t = 0; t < counts.length; t++) if (counts[t] === 4) player.sixiDeclaredTiles.push(t);
       }
       if (action.type === 'qishou_hu') {
-        const tiles = types.length === 1 && types[0] === '大四喜'
-          ? Array<number>(4).fill(player.sixiDeclaredTiles[0]) : sortTiles(full);
+        const tiles = getQishouRevealTiles(full, types);
         this.award(types, tiles);
       }
       if (s.qishouQueue.length) s.currentTurnSeat = s.qishouQueue[0].seat;

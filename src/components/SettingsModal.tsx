@@ -195,6 +195,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 onToggle={() => onChange({ showTingHelper: !settings.showTingHelper })}
               />
               <ToggleRow
+                label="AI 训练模式（出牌教练）"
+                desc="每次出牌时在手牌上方弹出 AI 一选，并实时对比你悬停或点选牌的和牌概率"
+                checked={settings.trainingMode}
+                onToggle={() => onChange({ trainingMode: !settings.trainingMode })}
+              />
+              <ToggleRow
                 label="出牌大图提示"
                 desc="对手或自己出牌时在屏幕上方弹出高清大号麻将提示"
                 checked={settings.showDiscardPreview}

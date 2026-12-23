@@ -9,6 +9,9 @@ import {
   validateTileConservation,
   evaluateHu,
   evaluateQishouHu,
+  getQishouRevealTiles,
+  mergeRevealTiles,
+  consumeRevealTiles,
   calculateTingInfo,
   calculateDiscardTingOptions,
   getChiOptions,
@@ -473,3 +476,38 @@ test('validateTileConservation detects 5-copy bugs (e.g. 五张六条) and passe
     }
   }
 });
+
+test('getQishouRevealTiles 精准提取起手胡与中途四喜的参与亮牌', () => {
+  // 单大四喜：仅亮出 4 张同牌
+  const singleSixi = [0, 0, 0, 0, 1, 2, 10, 11, 13, 19, 20, 22, 25];
+  assert.deepEqual(getQishouRevealTiles(singleSixi, ['大四喜']), [0, 0, 0, 0]);
+
+  // 双大四喜：亮出 8 张
+  const doubleSixi = [0, 0, 0, 0, 13, 13, 13, 13, 1, 2, 19, 22, 25];
+  assert.deepEqual(getQishouRevealTiles(doubleSixi, ['大四喜']), [0, 0, 0, 0, 13, 13, 13, 13]);
+
+  // 纯六六顺：仅亮出参与的刻子（6 张）
+  const liuLiuShun = [1, 1, 1, 13, 13, 13, 0, 2, 10, 19, 20, 22, 25];
+  assert.deepEqual(getQishouRevealTiles(liuLiuShun, ['六六顺']), [1, 1, 1, 13, 13, 13]);
+
+  // 大四喜 + 六六顺复合：四喜取 4 张，另一刻子取 3 张，共 7 张
+  const sixiAndLiu = [0, 0, 0, 0, 13, 13, 13, 1, 2, 10, 19, 22, 25];
+  assert.deepEqual(getQishouRevealTiles(sixiAndLiu, ['大四喜', '六六顺']), [0, 0, 0, 0, 13, 13, 13]);
+
+  // 板板胡与缺一色：整手参与验证，全部亮出
+  const banban = [0, 2, 3, 5, 6, 8, 9, 11, 12, 14, 18, 20, 21];
+  assert.deepEqual(getQishouRevealTiles(banban, ['板板胡']), banban);
+  const queYiSe = [0, 1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14];
+  assert.deepEqual(getQishouRevealTiles(queYiSe, ['缺一色']), queYiSe);
+
+  // 中途四喜：仅亮出指定四喜牌 4 张
+  const midwayHand = [1, 2, 3, 10, 11, 12, 18, 18, 18, 18, 22, 23, 24, 25];
+  assert.deepEqual(getQishouRevealTiles(midwayHand, ['中途四喜'], 18), [18, 18, 18, 18]);
+
+  // 合并与扣除：始终受当前暗手上限约束，不出现幽灵牌
+  const merged = mergeRevealTiles([1, 1, 1, 13, 13, 13], [13, 13, 13, 13], [1, 1, 1, 13, 13, 13, 13, 25]);
+  assert.deepEqual(merged, [1, 1, 1, 13, 13, 13, 13]);
+  assert.deepEqual(consumeRevealTiles([18, 18, 18, 18], [18], [18, 18, 18, 22]), [18, 18, 18]);
+  assert.deepEqual(consumeRevealTiles([18, 18, 18, 18], [18, 18, 18, 18], [22]), []);
+});
+

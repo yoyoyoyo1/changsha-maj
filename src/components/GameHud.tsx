@@ -6,6 +6,7 @@ import {
   tileLabel,
   type DiscardTingOption,
 } from '../shared/mahjongRules';
+import { analyzeTrainingTurn, formatShantenLabel } from '../shared/trainingAdvisor';
 import { teahouseAudio } from '../engine/audio';
 import { CatAvatar } from './CatAvatar';
 import { MahjongTile } from './MahjongTile';
@@ -61,10 +62,12 @@ interface GameHudProps {
   dialectBubblesEnabled: boolean;
   showDiscardPreview: boolean;
   showTingHelper: boolean;
+  trainingMode: boolean;
   serverClockOffsetMs?: number;
   incomingFight: FightEvent | null;
   fightTarget: { type: 'seat' | 'spectator'; id: string; name: string } | null;
   onSetCameraPreset: (p: CameraPreset) => void;
+  onToggleTrainingMode: () => void;
   onToggleFocusMode: () => void;
   onToggleMute: () => void;
   onOpenSettings: () => void;
@@ -218,6 +221,44 @@ const ReactionCountdownPill: React.FC<{
     >
       {sec}s
     </span>
+  );
+};
+
+const DiscardCountdownPill: React.FC<{
+  deadline: number;
+  durationSec: number;
+  clockOffsetMs: number;
+}> = ({ deadline, durationSec, clockOffsetMs }) => {
+  const { sec, progress, urgent } = useTurnClock(deadline, durationSec, true, clockOffsetMs);
+  if (sec <= 0) return null;
+  return (
+    <div
+      aria-label={`出牌倒计时 ${sec} 秒`}
+      className={`th-panel pointer-events-none inline-flex items-center gap-2 rounded-full border px-3 py-1 shadow-lg max-sm:px-2.5 max-sm:py-0.5 [@media(max-height:520px)]:px-2 [@media(max-height:520px)]:py-0.5 ${
+        urgent
+          ? 'animate-pulse border-[#e85848]/80 bg-[#3a1210]/92'
+          : 'border-[#e0be6d]/65 bg-[#1b110a]/90'
+      }`}
+    >
+      <span className="text-[11px] font-bold tracking-wide text-[#efe0c0] [@media(max-height:520px)]:text-[10px]">
+        请出牌
+      </span>
+      <div className="h-1.5 w-14 overflow-hidden rounded-full bg-[#332114] max-sm:w-10">
+        <div
+          className={`h-full rounded-full transition-[width] duration-200 ${
+            urgent ? 'bg-[#ef6154]' : 'bg-[#e6c46d]'
+          }`}
+          style={{ width: `${Math.max(4, Math.round(progress * 100))}%` }}
+        />
+      </div>
+      <span
+        className={`font-num min-w-[26px] text-right text-sm font-black leading-none [@media(max-height:520px)]:text-xs ${
+          urgent ? 'text-[#ff8578]' : 'text-[#f6d378]'
+        }`}
+      >
+        {sec}s
+      </span>
+    </div>
   );
 };
 
@@ -408,6 +449,11 @@ const SeatNameplate: React.FC<{
           <span className="max-w-[78px] truncate text-xs font-bold text-[#f8eedb] max-sm:max-w-[46px] max-sm:text-[10px] [@media(max-height:520px)]:max-w-[56px] [@media(max-height:520px)]:text-[10px]">
             {player.catConfig.name}
           </span>
+          {player.qishouRevealTiles && player.qishouRevealTiles.length > 0 && (
+            <span className="rounded bg-[#5c3910] px-1 py-[0.5px] text-[9px] font-bold text-[#ffe394]">
+              亮牌
+            </span>
+          )}
           {player.isKaiShaiLocked && (
             <span className="rounded bg-[#4a2e12] px-1 py-[0.5px] text-[9px] font-bold text-[#f6cf76]">
               锁听
@@ -480,10 +526,12 @@ export const GameHud: React.FC<GameHudProps> = ({
   dialectBubblesEnabled,
   showDiscardPreview,
   showTingHelper,
+  trainingMode,
   serverClockOffsetMs = 0,
   incomingFight,
   fightTarget,
   onSetCameraPreset,
+  onToggleTrainingMode,
   onToggleFocusMode,
   onToggleMute,
   onOpenSettings,
@@ -561,6 +609,9 @@ export const GameHud: React.FC<GameHudProps> = ({
     const visible: TileCode[] = [];
     for (const p of room.players) {
       visible.push(...p.discards, ...(p.gangRevealTiles ?? []));
+      if (p.seatIndex !== myPlayer.seatIndex && p.qishouRevealTiles?.length) {
+        visible.push(...p.qishouRevealTiles);
+      }
       for (const m of p.melds) visible.push(...m.tiles);
     }
 
@@ -614,21 +665,36 @@ export const GameHud: React.FC<GameHudProps> = ({
   );
   const bestDiscardRemaining = discardTingOptions[0]?.totalRemaining ?? 0;
 
-  const activeDiscardOption = useMemo(() => {
-    if (!hasTingMarkers || !myPlayer?.hand) return null;
+  const trainingAdvice = useMemo(() => {
+    if (!trainingMode || !isMyDiscardTurn || room.viewerRole !== 'player') return null;
+    return analyzeTrainingTurn(room, room.viewerSeat);
+  }, [trainingMode, isMyDiscardTurn, room]);
+
+  const focusedTileCode = useMemo<TileCode | null>(() => {
+    if (!myPlayer?.hand) return null;
     const focusKey = selectedHandKey ?? hoveredHandKey;
     if (!focusKey) return null;
-    let code: TileCode | null = null;
-    if (focusKey === 'drawn') code = myPlayer.drawnTile;
-    else if (focusKey.startsWith('h:')) code = myPlayer.hand[Number(focusKey.slice(2))] ?? null;
-    if (code === null) return null;
-    return discardTingMap.get(code) ?? null;
-  }, [hasTingMarkers, myPlayer, selectedHandKey, hoveredHandKey, discardTingMap]);
+    if (focusKey === 'drawn') return myPlayer.drawnTile;
+    if (focusKey.startsWith('h:')) return myPlayer.hand[Number(focusKey.slice(2))] ?? null;
+    return null;
+  }, [myPlayer, selectedHandKey, hoveredHandKey]);
+
+  const activeDiscardOption = useMemo(() => {
+    if (!hasTingMarkers || focusedTileCode === null) return null;
+    return discardTingMap.get(focusedTileCode) ?? null;
+  }, [hasTingMarkers, focusedTileCode, discardTingMap]);
+
+  const focusedTrainingEval = useMemo(() => {
+    if (!trainingAdvice || focusedTileCode === null) return null;
+    return trainingAdvice.byTile.get(focusedTileCode) ?? null;
+  }, [trainingAdvice, focusedTileCode]);
+
+  const hasHandTopMarkers = hasTingMarkers || Boolean(trainingAdvice);
 
   useEffect(() => {
-    onTingMarkersChange?.(hasTingMarkers);
+    onTingMarkersChange?.(hasHandTopMarkers);
     return () => onTingMarkersChange?.(false);
-  }, [hasTingMarkers, onTingMarkersChange]);
+  }, [hasHandTopMarkers, onTingMarkersChange]);
 
   useEffect(() => {
     if (!hasTingLightbulb) setShowTingPopover(false);
@@ -689,17 +755,21 @@ export const GameHud: React.FC<GameHudProps> = ({
 
   const activeCameraLabel = CAMERA_LABEL_MAP[cameraPreset] ?? '经典视角';
 
+  const hasSpecialSelfActions = Boolean(
+    isMyDiscardTurn &&
+      (room.mySelfActions?.canHu ||
+        (room.mySelfActions?.anGangTiles.length ?? 0) > 0 ||
+        (room.mySelfActions?.buGangTiles.length ?? 0) > 0 ||
+        room.mySelfActions?.canMidwaySiXi),
+  );
+
   const hasBottomActionRow = Boolean(
     room.viewerRole === 'player' &&
       room.phase === 'playing' &&
       (room.myReaction ||
         (room.turnPhase === 'qishou' && Boolean(room.myQishouTypes?.length)) ||
         (room.turnPhase === 'haidi' && room.currentTurnSeat === room.viewerSeat) ||
-        (isMyDiscardTurn &&
-          (room.mySelfActions?.canHu ||
-            (room.mySelfActions?.anGangTiles.length ?? 0) > 0 ||
-            (room.mySelfActions?.buGangTiles.length ?? 0) > 0 ||
-            room.mySelfActions?.canMidwaySiXi))),
+        isMyDiscardTurn),
   );
 
   return (
@@ -810,6 +880,23 @@ export const GameHud: React.FC<GameHudProps> = ({
               </div>
             )}
           </div>
+
+          {room.viewerRole === 'player' && (
+            <button
+              type="button"
+              onClick={onToggleTrainingMode}
+              title="AI 训练模式：出牌时显示 AI 一选与所选牌和牌概率"
+              aria-label={trainingMode ? '关闭 AI 训练模式' : '开启 AI 训练模式'}
+              className={`th-pill inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-bold transition-colors whitespace-nowrap max-sm:px-1.5 [@media(max-height:520px)]:px-1.5 [@media(max-height:520px)]:py-0.5 [@media(max-height:520px)]:text-[10px] ${
+                trainingMode
+                  ? 'border-[#6ad0a4]/75 bg-[#163f2e]/95 text-[#bff8de] shadow-[0_0_10px_rgba(92,208,158,0.28)]'
+                  : 'text-[#dfd0b8] hover:border-[#dfc070]'
+              }`}
+            >
+              <Lightbulb className="h-3.5 w-3.5" />
+              <span>训练</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -959,56 +1046,131 @@ export const GameHud: React.FC<GameHudProps> = ({
         )}
       </div>
 
-      {/* ==================== 手牌上方可听打张角标（直指打哪张即可听牌） ==================== */}
-      {hasTingMarkers && handTileAnchors.length > 0 && (
-        <div className="pointer-events-none fixed inset-0 z-[22] overflow-hidden">
-          {handTileAnchors.map((anchor) => {
-            const opt = discardTingMap.get(anchor.code);
-            if (!opt) return null;
-            const isActive = anchor.key === selectedHandKey || anchor.key === hoveredHandKey;
-            const isBest =
-              discardTingOptions.length > 1 &&
-              opt.totalRemaining > 0 &&
-              opt.totalRemaining === bestDiscardRemaining;
-            return (
-              <div
-                key={anchor.key}
-                style={{
-                  transform: `translate3d(${anchor.x}px, ${anchor.y}px, 0) translate(-50%, calc(-100% - 3px))`,
-                }}
-                className="absolute left-0 top-0 flex flex-col items-center"
-              >
-                <span
-                  className={`inline-flex items-center gap-0.5 rounded-full border px-1.5 py-[2px] text-[10px] leading-none font-extrabold tracking-tight shadow-md transition-transform [@media(max-height:520px)]:px-1 [@media(max-height:520px)]:text-[9px] ${
-                    isActive
-                      ? 'scale-110 border-[#fff1b8] bg-gradient-to-b from-[#e4b34a] to-[#a97217] text-[#1c1005] shadow-[0_0_12px_rgba(246,208,112,0.8)]'
-                      : isBest
-                        ? 'border-[#f5d57c] bg-gradient-to-b from-[#b98126]/95 to-[#794d0e]/95 text-[#fff6dc] shadow-[0_2px_8px_rgba(240,196,90,0.45)]'
-                        : 'border-[#d6b164]/85 bg-[#291b0c]/92 text-[#f6dc93]'
-                  }`}
+      {/* ==================== 手牌上方可听打张角标、AI 一选角标与亮牌角标 ==================== */}
+      {handTileAnchors.length > 0 &&
+        (hasTingMarkers || Boolean(trainingAdvice) || handTileAnchors.some((a) => a.qishouRevealed)) && (
+          <div className="pointer-events-none fixed inset-0 z-[22] overflow-hidden">
+            {handTileAnchors.map((anchor) => {
+              const opt =
+                hasTingMarkers && anchor.playable !== false
+                  ? discardTingMap.get(anchor.code)
+                  : undefined;
+              const isAiBest =
+                Boolean(trainingAdvice) &&
+                anchor.playable !== false &&
+                anchor.code === trainingAdvice!.best.tile;
+              const isRevealedTile = Boolean(anchor.qishouRevealed);
+              if (!opt && !isAiBest && !isRevealedTile) return null;
+              const isActive = anchor.key === selectedHandKey || anchor.key === hoveredHandKey;
+              const isBest =
+                Boolean(opt) &&
+                discardTingOptions.length > 1 &&
+                opt!.totalRemaining > 0 &&
+                opt!.totalRemaining === bestDiscardRemaining;
+              return (
+                <div
+                  key={anchor.key}
+                  style={{
+                    transform: `translate3d(${anchor.x}px, ${anchor.y}px, 0) translate(-50%, calc(-100% - 3px))`,
+                  }}
+                  className="absolute left-0 top-0 flex flex-col items-center"
                 >
-                  听
-                </span>
-                <span
-                  aria-hidden="true"
-                  className={`h-0 w-0 border-x-[4px] border-t-[4px] border-x-transparent ${
-                    isActive
-                      ? 'border-t-[#fff1b8]'
-                      : isBest
-                        ? 'border-t-[#f5d57c]'
-                        : 'border-t-[#d6b164]/85'
-                  }`}
-                />
-              </div>
-            );
-          })}
-        </div>
-      )}
+                  <div className="flex items-center gap-0.5">
+                    {isAiBest && (
+                      <span className="inline-flex items-center rounded-full border border-[#8cf0c3]/95 bg-gradient-to-b from-[#1f7a58] to-[#114a34] px-1.5 py-[2px] text-[10px] leading-none font-extrabold tracking-tight text-[#ecfff6] shadow-[0_2px_8px_rgba(45,190,130,0.55)] [@media(max-height:520px)]:px-1 [@media(max-height:520px)]:text-[9px]">
+                        AI
+                      </span>
+                    )}
+                    {isRevealedTile && (
+                      <span className="inline-flex items-center rounded-full border border-[#f5d88b]/90 bg-[#6b3c0e]/95 px-1.5 py-[2px] text-[10px] leading-none font-extrabold tracking-tight text-[#fff2c6] shadow-md [@media(max-height:520px)]:px-1 [@media(max-height:520px)]:text-[9px]">
+                        亮
+                      </span>
+                    )}
+                    {opt && (
+                      <span
+                        className={`inline-flex items-center gap-0.5 rounded-full border px-1.5 py-[2px] text-[10px] leading-none font-extrabold tracking-tight shadow-md transition-transform [@media(max-height:520px)]:px-1 [@media(max-height:520px)]:text-[9px] ${
+                          isActive
+                            ? 'scale-110 border-[#fff1b8] bg-gradient-to-b from-[#e4b34a] to-[#a97217] text-[#1c1005] shadow-[0_0_12px_rgba(246,208,112,0.8)]'
+                            : isBest
+                              ? 'border-[#f5d57c] bg-gradient-to-b from-[#b98126]/95 to-[#794d0e]/95 text-[#fff6dc] shadow-[0_2px_8px_rgba(240,196,90,0.45)]'
+                              : 'border-[#d6b164]/85 bg-[#291b0c]/92 text-[#f6dc93]'
+                        }`}
+                      >
+                        听
+                      </span>
+                    )}
+                  </div>
+                  <span
+                    aria-hidden="true"
+                    className={`h-0 w-0 border-x-[4px] border-t-[4px] border-x-transparent ${
+                      isAiBest
+                        ? 'border-t-[#8cf0c3]'
+                        : opt
+                          ? isActive
+                            ? 'border-t-[#fff1b8]'
+                            : isBest
+                              ? 'border-t-[#f5d57c]'
+                              : 'border-t-[#d6b164]/85'
+                          : 'border-t-[#f5d88b]/90'
+                    }`}
+                  />
+                </div>
+              );
+            })}
+          </div>
+        )}
 
-      {/* ==================== 中上部提示带：开骰亮 0~4 张牌 / 海底锁听（绝不遮挡对家猫咪与底部操作栏） ==================== */}
-      {room.viewerRole === 'player' && room.phase === 'playing' && (
+      {/* ==================== 中上部提示带：起手胡/中途四喜亮牌一回合 · 开骰亮牌 · 海底锁听 ==================== */}
+      {room.phase === 'playing' && (
         <div className="pointer-events-none fixed inset-x-4 top-[56px] z-20 flex flex-col items-center gap-1.5 max-sm:top-[90px] [@media(max-height:520px)]:top-[40px]">
-          {hasKaiShaiReveal && (
+          {room.players
+            .filter((p) => p.qishouRevealTiles && p.qishouRevealTiles.length > 0)
+            .map((p) => {
+              const rel = (p.seatIndex - room.viewerSeat + 4) % 4;
+              const relLabel =
+                room.viewerRole === 'player'
+                  ? rel === 0
+                    ? '本家'
+                    : rel === 1
+                      ? '下家'
+                      : rel === 2
+                        ? '对家'
+                        : '上家'
+                  : `${WIND_NAMES[p.seatIndex]}家`;
+              const typeText =
+                p.qishouRevealTypes && p.qishouRevealTypes.length > 0
+                  ? p.qishouRevealTypes.join('·')
+                  : '起手胡';
+              const turnsLeft = p.qishouRevealTurnsLeft ?? 1;
+              return (
+                <div
+                  key={`qishou_reveal_${p.seatIndex}`}
+                  className="th-panel th-animate-callout pointer-events-none flex max-w-[92vw] flex-wrap items-center justify-center gap-2 rounded-xl border-[#e4c26b]/70 bg-[#1b110a]/88 px-3 py-1.5 shadow-lg max-sm:gap-1.5 max-sm:px-2 max-sm:py-1"
+                >
+                  <div className="flex items-center gap-1.5 text-xs leading-tight max-sm:text-[10px]">
+                    <span className="rounded bg-[#6b3c0e] px-1.5 py-0.5 font-bold text-[#ffe6a3]">
+                      {relLabel} · {p.catConfig.name}
+                    </span>
+                    <span className="font-display font-bold text-[#f4d27d]">{typeText}</span>
+                    <span className="text-[10px] text-[#cbb697]">
+                      亮牌一回合（余{turnsLeft}手）
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-center gap-0.5">
+                    {p.qishouRevealTiles!.map((tile, idx) => (
+                      <MahjongTile
+                        key={`qr_${p.seatIndex}_${tile}_${idx}`}
+                        code={tile}
+                        size="xs"
+                        backStyle={tileBackStyle}
+                      />
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+
+          {room.viewerRole === 'player' && hasKaiShaiReveal && (
             <div className="th-panel th-animate-callout pointer-events-auto flex flex-wrap items-center justify-center gap-3 rounded-xl border-[#e4c26b]/80 px-4 py-2">
               <div className="text-left text-xs leading-tight">
                 <div className="font-display text-sm font-bold text-[#f2cf78]">
@@ -1036,7 +1198,8 @@ export const GameHud: React.FC<GameHudProps> = ({
             </div>
           )}
 
-          {!hasKaiShaiReveal &&
+          {room.viewerRole === 'player' &&
+            !hasKaiShaiReveal &&
             isMyDiscardTurn &&
             myPlayer?.mustDiscardDrawnTile &&
             myPlayer.drawnTile !== null && (
@@ -1181,7 +1344,7 @@ export const GameHud: React.FC<GameHudProps> = ({
         )}
       </div>
 
-      {/* ==================== 手牌上方操作栏（吃/碰/胡/补张/开骰/过，动态贴合 3D 手牌上沿不遮挡牌面） ==================== */}
+      {/* ==================== 手牌上方：AI 训练教练 + 出牌倒计时 + 操作栏（动态贴合 3D 手牌上沿） ==================== */}
       {hasBottomActionRow && (
         <div
           style={
@@ -1189,12 +1352,96 @@ export const GameHud: React.FC<GameHudProps> = ({
               ? { bottom: `${handActionBottomPx}px` }
               : undefined
           }
-          className={`pointer-events-none fixed inset-x-3 z-[25] flex justify-center sm:inset-x-8 md:inset-x-[120px] [@media(max-height:520px)]:inset-x-10 ${
+          className={`pointer-events-none fixed inset-x-3 z-[25] flex flex-col items-center gap-2 sm:inset-x-8 md:inset-x-[120px] [@media(max-height:520px)]:inset-x-10 [@media(max-height:520px)]:gap-1 ${
             handActionBottomPx === null
               ? 'bottom-[33%] max-sm:bottom-[45%] [@media(max-height:520px)]:bottom-[33%]'
               : ''
           }`}
         >
+          {/* AI 训练模式：每次出牌弹出 AI 一选 + 悬停/点选牌的实时和牌概率对比 */}
+          {trainingAdvice && (
+            <div className="th-panel th-animate-callout pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-2.5 rounded-xl border-[#62c298]/75 bg-[#121f19]/92 px-3 py-1.5 shadow-[0_8px_24px_rgba(0,0,0,0.52)] max-sm:gap-2 max-sm:px-2.5 max-sm:py-1">
+              <button
+                type="button"
+                onClick={() => selectDiscardOptionTile(trainingAdvice.best.tile)}
+                title="点击选中 AI 推荐打张"
+                className="flex items-center gap-2 rounded-lg border border-[#62c298]/55 bg-[#173628]/90 px-2 py-1 text-left transition-colors hover:border-[#8ef2c6] hover:bg-[#1e4634]"
+              >
+                <MahjongTile
+                  code={trainingAdvice.best.tile}
+                  size="xs"
+                  backStyle={tileBackStyle}
+                  highlighted
+                />
+                <div className="leading-tight">
+                  <div className="flex items-center gap-1 text-[11px] font-bold text-[#9cf4cc]">
+                    <span>AI 一选</span>
+                    <span className="text-[#fff4dc]">{tileLabel(trainingAdvice.best.tile)}</span>
+                  </div>
+                  <div className="font-num text-[11px] font-extrabold text-[#f7df8f]">
+                    胜率 {(trainingAdvice.best.winProb * 100).toFixed(1)}%
+                    <span className="ml-1.5 font-sans text-[10px] font-medium text-[#b5decb]">
+                      {formatShantenLabel(trainingAdvice.best.shanten)} · 进{trainingAdvice.best.ukeireCount}张
+                    </span>
+                  </div>
+                </div>
+              </button>
+
+              <div className="h-7 w-px bg-[#416353]/65 max-sm:hidden" />
+
+              {focusedTrainingEval ? (
+                <div className="flex items-center gap-2 rounded-lg border border-[#c9a45c]/45 bg-[#20160f]/90 px-2 py-1 text-left">
+                  <MahjongTile
+                    code={focusedTrainingEval.tile}
+                    size="xs"
+                    backStyle={tileBackStyle}
+                  />
+                  <div className="leading-tight">
+                    <div className="flex items-center gap-1.5 text-[11px] font-bold">
+                      <span className="text-[#dfc598]">你选</span>
+                      <span className="text-[#fff4dc]">{tileLabel(focusedTrainingEval.tile)}</span>
+                      <span
+                        className={`rounded px-1 py-[0.5px] text-[9px] font-extrabold ${
+                          focusedTrainingEval.tile === trainingAdvice.best.tile
+                            ? 'bg-[#1f6b4b] text-[#caffea]'
+                            : focusedTrainingEval.winProbDiff >= -0.02
+                              ? 'bg-[#5c4314] text-[#ffe7a3]'
+                              : 'bg-[#6b201b] text-[#ffc4be]'
+                        }`}
+                      >
+                        {focusedTrainingEval.verdict}
+                      </span>
+                    </div>
+                    <div className="font-num flex items-center gap-1.5 text-[11px] font-extrabold">
+                      <span className="text-[#ffe294]">
+                        胜率 {(focusedTrainingEval.winProb * 100).toFixed(1)}%
+                      </span>
+                      {focusedTrainingEval.tile !== trainingAdvice.best.tile && (
+                        <span
+                          className={
+                            focusedTrainingEval.winProbDiff >= 0
+                              ? 'text-[#86ebb8]'
+                              : 'text-[#ff9b92]'
+                          }
+                        >
+                          ({focusedTrainingEval.winProbDiff >= 0 ? '+' : ''}
+                          {(focusedTrainingEval.winProbDiff * 100).toFixed(1)}%)
+                        </span>
+                      )}
+                      <span className="font-sans text-[10px] font-medium text-[#c5b296]">
+                        {formatShantenLabel(focusedTrainingEval.shanten)} · 进{focusedTrainingEval.ukeireCount}张
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="text-[11px] leading-snug text-[#c6d8ce] max-sm:text-[10px]">
+                  悬停或点选任意手牌，即时查看<span className="font-bold text-[#f6d784]">该张和牌概率</span>
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-2.5 sm:gap-3 max-sm:gap-2 [@media(max-height:520px)]:gap-1.5">
             {room.turnPhase === 'qishou' && room.myQishouTypes && room.myQishouTypes.length > 0 && (
               <>
@@ -1232,10 +1479,15 @@ export const GameHud: React.FC<GameHudProps> = ({
                   tone="pass"
                   onClick={() => onSelfAction('pass')}
                 />
+                <ReactionCountdownPill
+                  deadline={room.turnDeadline}
+                  durationSec={room.turnDurationSec}
+                  clockOffsetMs={serverClockOffsetMs}
+                />
               </>
             )}
 
-            {isMyDiscardTurn && room.mySelfActions && (
+            {isMyDiscardTurn && hasSpecialSelfActions && room.mySelfActions && (
               <>
                 {room.mySelfActions.canHu && (
                   <ActionToken
@@ -1289,7 +1541,20 @@ export const GameHud: React.FC<GameHudProps> = ({
                     onClick={() => onSelfAction('midway_sixi')}
                   />
                 )}
+                <ReactionCountdownPill
+                  deadline={room.turnDeadline}
+                  durationSec={room.turnDurationSec}
+                  clockOffsetMs={serverClockOffsetMs}
+                />
               </>
+            )}
+
+            {isMyDiscardTurn && !hasSpecialSelfActions && (
+              <DiscardCountdownPill
+                deadline={room.turnDeadline}
+                durationSec={room.turnDurationSec}
+                clockOffsetMs={serverClockOffsetMs}
+              />
             )}
 
             {room.myReaction && (

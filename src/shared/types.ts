@@ -405,6 +405,9 @@ export interface ClientPlayerView {
   melds: Meld[];
   discards: TileCode[];
   qishouDeclared: string[];
+  qishouRevealTiles?: TileCode[];
+  qishouRevealTypes?: string[];
+  qishouRevealTurnsLeft?: number;
   isKaiShaiLocked: boolean;
   mustDiscardDrawnTile: boolean;
   gangRevealTiles?: TileCode[];

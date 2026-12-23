@@ -39,6 +39,8 @@ export interface ProjectedHandTileAnchor {
   code: TileCode;
   x: number;
   y: number;
+  playable?: boolean;
+  qishouRevealed?: boolean;
 }
 
 export interface SceneCallbacks {
@@ -160,6 +162,7 @@ export class MahjongSceneController {
     isDrawn: boolean;
     baseY: number;
     playable: boolean;
+    qishouRevealed: boolean;
   }[] = [];
   private latestDrawnMeshBySeat: (THREE.Group | null)[] = [null, null, null, null];
   private latestDrawnWorldBySeat: (THREE.Vector3 | null)[] = [null, null, null, null];
@@ -777,7 +780,9 @@ export class MahjongSceneController {
       state.viewerRole === 'player'
         ? `${state.players[baseSeat]?.isKaiShaiLocked ? 1 : 0}_${state.players[baseSeat]?.mustDiscardDrawnTile ? 1 : 0}`
         : '0_0';
-    const revealKey = state.players.map((p) => (p.gangRevealTiles ?? []).join(',')).join('|');
+    const revealKey = state.players
+      .map((p) => `${(p.gangRevealTiles ?? []).join(',')}~${(p.qishouRevealTiles ?? []).join(',')}`)
+      .join('|');
     const handKey = state.players.map((p) => `${p.handCount}:${p.melds.length}:${p.discards.length}`).join(';');
     const boardKey = [
       state.roomCode,
@@ -1123,14 +1128,37 @@ export class MahjongSceneController {
       }
 
       const oldHandLocked = isSelfFront && (p.isKaiShaiLocked || p.mustDiscardDrawnTile);
+      const qishouRevealList = p.qishouRevealTiles ?? [];
+      const qishouRevealCounts = new Array<number>(27).fill(0);
+      for (const rc of qishouRevealList) {
+        if (rc >= 0 && rc < 27) qishouRevealCounts[rc] += 1;
+      }
+      const oppRevealCount = !isRevealed
+        ? Math.min(qishouRevealList.length, regularCount + (p.hasDrawnTile ? 1 : 0))
+        : 0;
+      const oppRevealRegularCount = Math.min(oppRevealCount, regularCount);
+      const oppFlatY = yBase + (this.tilePool.tileD * oppScale) / 2 + 0.002;
+      const revealForwardShift = 0.055;
 
       for (let i = 0; i < regularCount; i++) {
-        const code = isRevealed ? p.hand![i] : null;
+        const isOppQishouSlot = !isRevealed && i < oppRevealRegularCount;
+        const code = isRevealed ? p.hand![i] : isOppQishouSlot ? qishouRevealList[i] : null;
+        let isQishouMarked = isOppQishouSlot;
+        if (isRevealed && code !== null && qishouRevealCounts[code] > 0) {
+          qishouRevealCounts[code] -= 1;
+          isQishouMarked = true;
+        }
         const mesh = this.tilePool.createTileMesh(code, this.tileBackStyle);
         const inBackRow = useTwoTierPortrait && i < backRowCount;
         const tx = inBackRow ? backStartX + i * stepX : frontStartX + (i - backRowCount) * stepX;
         const ty = inBackRow ? backRowY : standY;
-        const tz = inBackRow ? backRowZ : frontRowZ;
+        const baseTz = inBackRow ? backRowZ : frontRowZ;
+        const tz =
+          isSelfFront && isQishouMarked
+            ? baseTz - 0.018
+            : !isFrontRevealed && isQishouMarked
+              ? baseTz - revealForwardShift
+              : baseTz;
         mesh.position.set(tx, ty, tz);
 
         if (isFrontRevealed) {
@@ -1150,12 +1178,14 @@ export class MahjongSceneController {
               isDrawn: false,
               baseY: ty,
               playable: !oldHandLocked,
+              qishouRevealed: isQishouMarked,
             });
           }
-        } else if (isRevealed) {
+        } else if (isRevealed || isOppQishouSlot) {
           mesh.scale.setScalar(oppScale);
-          mesh.position.y = yBase + (this.tilePool.tileD * oppScale) / 2 + 0.002;
+          mesh.position.y = oppFlatY;
           mesh.rotation.x = -Math.PI / 2;
+          if (code !== null) this.trackFace(mesh, code, false);
         } else {
           mesh.scale.setScalar(oppScale);
           mesh.rotation.y = 0;
@@ -1165,10 +1195,26 @@ export class MahjongSceneController {
 
       // 新摸到的牌独立摆放在最右侧并保留清晰自然间隔
       if (p.hasDrawnTile) {
-        const code = isRevealed ? p.drawnTile : null;
+        const isOppQishouDrawn = !isRevealed && oppRevealCount > regularCount;
+        const code = isRevealed
+          ? p.drawnTile
+          : isOppQishouDrawn
+            ? qishouRevealList[regularCount]
+            : null;
+        let isDrawnQishouMarked = isOppQishouDrawn;
+        if (isRevealed && code !== null && qishouRevealCounts[code] > 0) {
+          qishouRevealCounts[code] -= 1;
+          isDrawnQishouMarked = true;
+        }
         const mesh = this.tilePool.createTileMesh(code, this.tileBackStyle);
         const dx = frontStartX + frontRegCount * stepX + (frontRegCount > 0 ? drawnGap : 0);
-        mesh.position.set(dx, standY, frontRowZ);
+        const dz =
+          isSelfFront && isDrawnQishouMarked
+            ? frontRowZ - 0.018
+            : !isFrontRevealed && isDrawnQishouMarked
+              ? frontRowZ - revealForwardShift
+              : frontRowZ;
+        mesh.position.set(dx, standY, dz);
 
         if (isFrontRevealed && code !== null) {
           mesh.scale.setScalar(activeFrontScale);
@@ -1183,12 +1229,14 @@ export class MahjongSceneController {
               isDrawn: true,
               baseY: standY,
               playable: true,
+              qishouRevealed: isDrawnQishouMarked,
             });
           }
-        } else if (isRevealed && code !== null) {
+        } else if ((isRevealed || isOppQishouDrawn) && code !== null) {
           mesh.scale.setScalar(oppScale);
-          mesh.position.y = yBase + (this.tilePool.tileD * oppScale) / 2 + 0.002;
+          mesh.position.y = oppFlatY;
           mesh.rotation.x = -Math.PI / 2;
+          this.trackFace(mesh, code, false);
         } else {
           mesh.scale.setScalar(oppScale);
           mesh.rotation.y = 0;
@@ -2344,11 +2392,18 @@ export class MahjongSceneController {
           }
         }
 
-        if (tileVisible && entry.playable) {
+        if (tileVisible && (entry.playable || entry.qishouRevealed)) {
           const qx = Math.round(tileCenterX / 2) * 2;
           const qy = Math.round(tileMinY / 2) * 2;
-          anchors.push({ key, code: entry.code, x: qx, y: qy });
-          anchorsKey += `${key}:${entry.code}:${qx},${qy}|`;
+          anchors.push({
+            key,
+            code: entry.code,
+            x: qx,
+            y: qy,
+            playable: entry.playable,
+            qishouRevealed: entry.qishouRevealed,
+          });
+          anchorsKey += `${key}:${entry.code}:${qx},${qy}:${entry.qishouRevealed ? 1 : 0}|`;
         }
       }
     } else {

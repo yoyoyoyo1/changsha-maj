@@ -117,6 +117,86 @@ export function evaluateQishouHu(hand: TileCode[]): string[] {
   return types;
 }
 
+/**
+ * 提取起手胡或中途四喜中真正参与成型的牌（用于亮牌一回合）：
+ * - 板板胡 / 缺一色：全手牌均参与校验，整手亮出；
+ * - 大四喜 / 中途四喜：仅亮出对应的 4 张同牌（双四喜则 8 张）；
+ * - 六六顺：仅亮出所有参与的刻子（每个刻子 3 张）；
+ * - 复合牌型（如大四喜 + 六六顺）：按牌码取所需张数最大值合并。
+ */
+export function getQishouRevealTiles(
+  hand: TileCode[],
+  types: string[],
+  sixiTile?: TileCode,
+): TileCode[] {
+  if (types.includes('板板胡') || types.includes('缺一色')) {
+    return sortTiles(hand);
+  }
+  const counts = countTiles(hand);
+  const need = new Array<number>(TOTAL_TILE_TYPES).fill(0);
+
+  if (sixiTile !== undefined && sixiTile >= 0 && sixiTile < TOTAL_TILE_TYPES && counts[sixiTile] >= 4) {
+    need[sixiTile] = Math.max(need[sixiTile], 4);
+  }
+  if (types.includes('大四喜') || (types.includes('中途四喜') && sixiTile === undefined)) {
+    for (let code = 0; code < TOTAL_TILE_TYPES; code++) {
+      if (counts[code] >= 4) need[code] = Math.max(need[code], 4);
+    }
+  }
+  if (types.includes('六六顺')) {
+    for (let code = 0; code < TOTAL_TILE_TYPES; code++) {
+      if (counts[code] >= 3) need[code] = Math.max(need[code], 3);
+    }
+  }
+
+  const revealed: TileCode[] = [];
+  for (let code = 0; code < TOTAL_TILE_TYPES; code++) {
+    const qty = Math.min(counts[code], need[code]);
+    for (let k = 0; k < qty; k++) revealed.push(code);
+  }
+  return revealed;
+}
+
+/** 合并同回合内新旧亮牌并按当前暗手张数上限裁剪，保证亮牌始终是暗手的真实子集。 */
+export function mergeRevealTiles(
+  existing: TileCode[],
+  added: TileCode[],
+  currentHand: TileCode[],
+): TileCode[] {
+  const handCounts = countTiles(currentHand);
+  const prevCounts = countTiles(existing);
+  const addCounts = countTiles(added);
+  const merged: TileCode[] = [];
+  for (let code = 0; code < TOTAL_TILE_TYPES; code++) {
+    const qty = Math.min(handCounts[code], Math.max(prevCounts[code], addCounts[code]));
+    for (let k = 0; k < qty; k++) merged.push(code);
+  }
+  return merged;
+}
+
+/** 从亮牌列表中扣除已打出或已副露的对应牌张，并按剩余暗手张数裁剪。 */
+export function consumeRevealTiles(
+  reveal: TileCode[],
+  removed: TileCode[],
+  remainingHand?: TileCode[],
+): TileCode[] {
+  if (reveal.length === 0) return [];
+  const next = [...reveal];
+  for (const tile of removed) {
+    const idx = next.indexOf(tile);
+    if (idx !== -1) next.splice(idx, 1);
+  }
+  if (!remainingHand) return sortTiles(next);
+  const handCounts = countTiles(remainingHand);
+  const revealCounts = countTiles(next);
+  const clamped: TileCode[] = [];
+  for (let code = 0; code < TOTAL_TILE_TYPES; code++) {
+    const qty = Math.min(handCounts[code], revealCounts[code]);
+    for (let k = 0; k < qty; k++) clamped.push(code);
+  }
+  return clamped;
+}
+
 export interface StandardDecomposition {
   pair: TileCode;
   allTriplets: boolean;

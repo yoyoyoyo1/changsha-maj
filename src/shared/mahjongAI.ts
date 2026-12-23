@@ -25,6 +25,7 @@ export interface AIOpponentPublicInfo {
   melds: Meld[];
   isKaiShaiLocked: boolean;
   gangRevealTiles: TileCode[];
+  qishouRevealTiles?: TileCode[];
 }
 
 export interface AIObservation {
@@ -77,6 +78,17 @@ export interface AIDiscardDecision {
   complexity: number;
 }
 
+export interface RankedDiscardCandidate {
+  tile: TileCode;
+  shanten: number;
+  ukeireTypes: number;
+  ukeireCount: number;
+  daHuUkeireCount: number;
+  catchableCount: number;
+  danger: number;
+  score: number;
+}
+
 export interface AIReactionDecision {
   action: ReactionAction;
   chiPair?: [TileCode, TileCode];
@@ -124,6 +136,9 @@ export function buildPublicVisibleCounts(obs: AIObservation): {
   for (const opp of obs.opponents) {
     for (const t of opp.discards) addPublic(t);
     for (const t of opp.gangRevealTiles) addPublic(t);
+    if (opp.qishouRevealTiles) {
+      for (const t of opp.qishouRevealTiles) addPublic(t);
+    }
     for (const m of opp.melds) {
       if (m.type !== 'an_gang') {
         for (const t of m.tiles) addPublic(t);
@@ -386,6 +401,7 @@ function evaluatePostDiscardState(
   ukeireTypes: number;
   ukeireCount: number;
   daHuUkeireCount: number;
+  catchableCount: number;
   detail: HandDistanceDetail;
   totalScore: number;
 } {
@@ -419,9 +435,74 @@ function evaluatePostDiscardState(
     ukeireTypes: uk.ukeireTypes,
     ukeireCount: uk.ukeireCount,
     daHuUkeireCount: uk.daHuUkeireCount,
+    catchableCount: uk.catchableCount,
     detail,
     totalScore: speedScore + shape,
   };
+}
+
+/** 枚举当前手牌全部唯一候选打张并按 AI 综合分降序排列（用于训练模式对比任意手牌）。 */
+export function rankAIDiscards(obs: AIObservation): RankedDiscardCandidate[] {
+  const full = obs.drawnTile !== null ? [...obs.hand, obs.drawnTile] : [...obs.hand];
+  if (full.length === 0) return [];
+  if (full.length === 1) {
+    return [
+      {
+        tile: full[0],
+        shanten: 0,
+        ukeireTypes: 0,
+        ukeireCount: 0,
+        daHuUkeireCount: 0,
+        catchableCount: 0,
+        danger: 0,
+        score: 0,
+      },
+    ];
+  }
+
+  const profile = getCatAIProfile(obs.breed);
+  const { publicOnly, publicCounts, ownTotalCounts } = buildPublicVisibleCounts(obs);
+  const uniqueTiles = Array.from(new Set(full));
+  const ranked: RankedDiscardCandidate[] = [];
+
+  for (const tile of uniqueTiles) {
+    const idx = full.indexOf(tile);
+    const remaining = full.slice(0, idx).concat(full.slice(idx + 1));
+    const post = evaluatePostDiscardState(
+      remaining,
+      obs.melds,
+      obs,
+      publicOnly,
+      publicCounts,
+      ownTotalCounts,
+      profile,
+    );
+    const danger = evaluateTileDanger(
+      tile,
+      obs,
+      publicCounts,
+      ownTotalCounts,
+      post.shanten,
+      profile,
+    );
+    const r = tileRank(tile);
+    const tieBreak = r === 1 || r === 9 ? 1.2 : 0;
+    const netScore = post.totalScore - danger + tieBreak;
+
+    ranked.push({
+      tile,
+      shanten: post.shanten,
+      ukeireTypes: post.ukeireTypes,
+      ukeireCount: post.ukeireCount,
+      daHuUkeireCount: post.daHuUkeireCount,
+      catchableCount: post.catchableCount,
+      danger,
+      score: netScore,
+    });
+  }
+
+  ranked.sort((a, b) => b.score - a.score || a.tile - b.tile);
+  return ranked;
 }
 
 /** 从手牌枚举最佳弃牌，输出向听数、进张信息与复杂度。 */

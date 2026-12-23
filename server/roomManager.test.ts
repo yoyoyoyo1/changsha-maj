@@ -660,3 +660,131 @@ test('AI 公开观测严格隐藏对手暗手与暗杠牌码', t => {
   assert.deepEqual(opp1.melds[0].tiles, []);
   assert.deepEqual(opp1.melds[1].tiles, [18, 18, 18]);
 });
+
+test('起手胡仅亮出参与成型的牌一回合（4手后自动翻回暗牌，打出同步扣减）', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { manager, room, code, view } = fixture(t);
+  // 1 号位持有纯六六顺（2万×3 + 5条×3 + 杂牌），不含板板胡/缺一色/大四喜
+  room.seats[0].hand = [0, 1, 2, 3, 4, 5, 9, 10, 11, 18, 19, 20, 22];
+  room.seats[0].drawnTile = 25;
+  room.seats[1].hand = [1, 1, 1, 13, 13, 13, 0, 3, 10, 19, 20, 22, 26];
+  room.seats[2].hand = [0, 2, 3, 4, 6, 7, 9, 11, 12, 14, 18, 21, 24];
+  room.seats[3].hand = [2, 3, 4, 5, 6, 8, 10, 12, 14, 15, 19, 21, 23];
+  room.wall = [24, 23, 21, 17, 16, 15, 14, 12];
+  room.wallSlots = [0, 1, 2, 3, 4, 5, 6, 7];
+
+  room.qishouQueue = [{ seat: 1, types: ['六六顺'] }];
+  manager['askQishou'](room);
+  assert.equal(room.turnPhase, 'qishou');
+
+  manager.handlePlayerSelfAction(code, 'test-1', 'qishou_hu');
+  // 0 号位看 1 号位：暗手仍隐藏，但参与六六顺的 6 张牌亮出，剩余 4 手
+  const snapAfterClaim = view(0);
+  const p1View = snapAfterClaim.players[1];
+  assert.equal(p1View.hand, null);
+  assert.deepEqual(p1View.qishouRevealTiles, [1, 1, 1, 13, 13, 13]);
+  assert.deepEqual(p1View.qishouRevealTypes, ['六六顺']);
+  assert.equal(p1View.qishouRevealTurnsLeft, 4);
+
+  t.mock.timers.tick(2250);
+  assert.equal(room.turnPhase, 'discard');
+  assert.equal(room.currentTurnSeat, 0);
+
+  // 第 1 手：0 号位打出 25（无人吃碰杠）-> 1 号位亮牌剩余 3 手
+  manager.handlePlayerDiscard(code, host.id, 25);
+  for (const s of [...room.pendingReactions.keys()]) {
+    manager.handlePlayerReaction(code, s === 0 ? host.id : `test-${s}`, 'pass');
+  }
+  assert.equal(view(0).players[1].qishouRevealTurnsLeft, 3);
+  assert.deepEqual(view(0).players[1].qishouRevealTiles, [1, 1, 1, 13, 13, 13]);
+
+  // 第 2 手：1 号位手切打出亮牌中的 1 张 2万（code 1）-> 亮牌扣减为 5 张，剩余 2 手
+  assert.equal(room.currentTurnSeat, 1);
+  manager.handlePlayerDiscard(code, 'test-1', 1);
+  for (const s of [...room.pendingReactions.keys()]) {
+    manager.handlePlayerReaction(code, s === 0 ? host.id : `test-${s}`, 'pass');
+  }
+  assert.deepEqual(view(0).players[1].qishouRevealTiles, [1, 1, 13, 13, 13]);
+  assert.equal(view(0).players[1].qishouRevealTurnsLeft, 2);
+
+  // 第 3 手：2 号位打出摸牌 -> 剩余 1 手
+  assert.equal(room.currentTurnSeat, 2);
+  manager.handlePlayerDiscard(code, 'test-2', room.seats[2].drawnTile!);
+  for (const s of [...room.pendingReactions.keys()]) {
+    manager.handlePlayerReaction(code, s === 0 ? host.id : `test-${s}`, 'pass');
+  }
+  assert.equal(view(0).players[1].qishouRevealTurnsLeft, 1);
+  assert.deepEqual(view(0).players[1].qishouRevealTiles, [1, 1, 13, 13, 13]);
+
+  // 第 4 手：3 号位打出摸牌 -> 满一回合，亮牌自动清空翻回暗牌
+  assert.equal(room.currentTurnSeat, 3);
+  manager.handlePlayerDiscard(code, 'test-3', room.seats[3].drawnTile!);
+  for (const s of [...room.pendingReactions.keys()]) {
+    manager.handlePlayerReaction(code, s === 0 ? host.id : `test-${s}`, 'pass');
+  }
+  assert.equal(view(0).players[1].qishouRevealTiles, undefined);
+  assert.equal(view(0).players[1].qishouRevealTurnsLeft, undefined);
+});
+
+test('中途四喜亮出四张参与牌一回合，暗杠立即清除且 4 手后自动翻回暗牌', t => {
+  // 场景 A：中途四喜后不杠，正常轮转 4 手后自动翻回暗牌
+  {
+    const { manager, room, code, view } = fixture(t);
+    room.seats[0].hadFirstTurn = true;
+    room.seats[0].hand = [0, 0, 0, 2, 3, 4, 10, 11, 12, 19, 20, 22, 26];
+    room.seats[0].drawnTile = 0;
+    room.seats[1].hand = [1, 2, 4, 5, 6, 7, 9, 12, 14, 15, 18, 21, 24];
+    room.seats[2].hand = [1, 3, 5, 6, 7, 8, 9, 13, 15, 16, 18, 23, 25];
+    room.seats[3].hand = [2, 4, 5, 6, 7, 8, 11, 13, 16, 17, 21, 23, 24];
+    room.wall = [25, 17, 16, 14, 12, 8];
+    room.wallSlots = [0, 1, 2, 3, 4, 5];
+
+    assert.equal(view(0).mySelfActions?.canMidwaySiXi, true);
+    manager.handlePlayerSelfAction(code, host.id, 'midway_sixi', 0);
+
+    // 对手视角仅见 0 号位亮出的 4 张一万，暗手其余牌严格隐藏
+    const oppView = view(1);
+    assert.equal(oppView.players[0].hand, null);
+    assert.deepEqual(oppView.players[0].qishouRevealTiles, [0, 0, 0, 0]);
+    assert.deepEqual(oppView.players[0].qishouRevealTypes, ['中途四喜']);
+    assert.equal(oppView.players[0].qishouRevealTurnsLeft, 4);
+
+    // 0 号位打出一张非亮牌 26 -> 4 张一万仍全亮，余 3 手
+    manager.handlePlayerDiscard(code, host.id, 26);
+    for (const s of [...room.pendingReactions.keys()]) {
+      manager.handlePlayerReaction(code, s === 0 ? host.id : `test-${s}`, 'pass');
+    }
+    assert.deepEqual(view(1).players[0].qishouRevealTiles, [0, 0, 0, 0]);
+    assert.equal(view(1).players[0].qishouRevealTurnsLeft, 3);
+
+    // 1、2、3 号位依次摸打 -> 回到 0 号位时满一回合自动翻回暗牌
+    for (const seatIdx of [1, 2, 3]) {
+      assert.equal(room.currentTurnSeat, seatIdx);
+      manager.handlePlayerDiscard(code, `test-${seatIdx}`, room.seats[seatIdx].drawnTile!);
+      for (const s of [...room.pendingReactions.keys()]) {
+        manager.handlePlayerReaction(code, s === 0 ? host.id : `test-${s}`, 'pass');
+      }
+    }
+    assert.equal(room.currentTurnSeat, 0);
+    assert.equal(view(1).players[0].qishouRevealTiles, undefined);
+    assert.equal(view(1).players[0].qishouRevealTurnsLeft, undefined);
+  }
+
+  // 场景 B：中途四喜后立刻暗杠该四张牌 -> 亮牌立即清空，不留幽灵牌
+  {
+    const { manager, room, code, view } = fixture(t);
+    room.seats[0].hadFirstTurn = true;
+    room.seats[0].hand = [0, 0, 0, 2, 3, 4, 10, 11, 12, 19, 20, 22, 26];
+    room.seats[0].drawnTile = 0;
+    room.wall = [25, 17, 16, 14];
+    room.wallSlots = [0, 1, 2, 3];
+
+    manager.handlePlayerSelfAction(code, host.id, 'midway_sixi', 0);
+    assert.deepEqual(view(1).players[0].qishouRevealTiles, [0, 0, 0, 0]);
+
+    manager.handlePlayerSelfAction(code, host.id, 'an_gang', 0);
+    assert.equal(view(1).players[0].qishouRevealTiles, undefined);
+    assert.equal(view(1).players[0].qishouRevealTurnsLeft, undefined);
+  }
+});
+

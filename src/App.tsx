@@ -1168,6 +1168,21 @@ export default function App() {
                         ))}
                       </div>
                     </div>
+
+                    <div className="flex items-center justify-between gap-2 pt-0.5">
+                      <span className="text-[11px] text-[#b49c7c]">出牌训练</span>
+                      <button
+                        type="button"
+                        onClick={() => updateSettings({ trainingMode: !settings.trainingMode })}
+                        className={`rounded px-2.5 py-1 text-xs font-bold transition-colors ${
+                          settings.trainingMode
+                            ? 'border border-[#62c298]/70 bg-[#1a4a36] text-[#c7f9e3]'
+                            : 'bg-[#261810] text-[#baa282] hover:bg-[#362216]'
+                        }`}
+                      >
+                        {settings.trainingMode ? 'AI 训练模式 · 已开启' : 'AI 训练模式 · 关闭'}
+                      </button>
+                    </div>
                   </div>
 
                   {/* 加入好友房间 */}
@@ -1259,10 +1274,12 @@ export default function App() {
           dialectBubblesEnabled={settings.dialect === 'changsha'}
           showDiscardPreview={settings.showDiscardPreview}
           showTingHelper={settings.showTingHelper}
+          trainingMode={settings.trainingMode}
           serverClockOffsetMs={serverClockOffsetMs}
           incomingFight={incomingFight}
           fightTarget={fightTarget}
           onSetCameraPreset={(p) => updateSettings({ cameraPreset: p })}
+          onToggleTrainingMode={() => updateSettings({ trainingMode: !settings.trainingMode })}
           onToggleFocusMode={() => setFocusMode((v) => !v)}
           onToggleMute={() => updateSettings({ muted: !settings.muted })}
           onOpenSettings={() => setShowSettingsModal(true)}
