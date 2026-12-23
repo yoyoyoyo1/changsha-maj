@@ -1,8 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { renderTileFaceCanvas } from '../engine/tileTextures';
 import { calculateTingInfo, tileLabel } from '../shared/mahjongRules';
 import { teahouseAudio } from '../engine/audio';
 import type { ProjectedLabel } from '../engine/mahjongSceneController';
 import type {
+  SelfAction,
+  ReactionAction,
   CameraPreset,
   FightEvent,
   FightMoveId,
@@ -49,10 +52,10 @@ interface GameHudProps {
   onSelectHandKey: (key: string | null) => void;
   onDiscardTile: (tile: TileCode) => void;
   onSelfAction: (
-    action: 'hu' | 'an_gang' | 'bu_gang' | 'midway_sixi' | 'discard_gang_reveal',
+    action: SelfAction,
     tile?: TileCode,
   ) => void;
-  onReact: (action: 'hu' | 'gang' | 'peng' | 'chi' | 'pass', chiPair?: [TileCode, TileCode]) => void;
+  onReact: (action: ReactionAction, chiPair?: [TileCode, TileCode]) => void;
   onOpenFightTarget: (target: { type: 'seat' | 'spectator'; id: string; name: string } | null) => void;
   onTriggerFight: (move: FightMoveId, targetType: 'seat' | 'spectator', targetId: string) => void;
   onParryFight: (fightId: string, counterBrawl: boolean) => void;
@@ -126,21 +129,32 @@ const CALLOUT_STYLES: Record<
   },
 };
 
+/** 复用三维牌面原图，避免倒计时刷新时重复绘制。 */
+function TilePreview({ tile }: { tile: TileCode }) {
+  const ref = React.useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    ref.current?.getContext('2d')?.drawImage(renderTileFaceCanvas(tile), 0, 0, 160, 210);
+  }, [tile]);
+  return <canvas width={160} height={210} className="w-[clamp(44px,5vw,76px)] rounded-md shadow-lg" ref={ref} aria-label={tileLabel(tile)} />;
+}
+
 const CalloutActionRibbon: React.FC<{
   label: string;
   subLabel?: string;
   tone: CalloutTone;
   onClick: () => void;
+  disabled?: boolean;
   ariaLabel?: string;
-}> = ({ label, subLabel, tone, onClick, ariaLabel }) => {
+}> = ({ label, subLabel, tone, onClick, disabled, ariaLabel }) => {
   const s = CALLOUT_STYLES[tone];
   const isCompactPass = tone === 'pass';
   return (
     <button
       type="button"
+      disabled={disabled}
       onClick={onClick}
       aria-label={ariaLabel ?? (subLabel ? `${label} ${subLabel}` : label)}
-      className="group relative flex flex-col items-center focus:outline-none"
+      className="group relative flex flex-col items-center disabled:grayscale disabled:opacity-60 focus-visible:outline-amber-300"
     >
       <div
         className={`relative flex items-center justify-center border-2 ${s.bg} ${s.border} ${s.glow} -skew-x-[15deg] rounded-md px-5 transition-transform duration-150 group-hover:scale-105 group-active:scale-95 ${
@@ -208,6 +222,18 @@ export const GameHud: React.FC<GameHudProps> = ({
   onTriggerTaunt,
   onSelectSpectatorSeat,
 }) => {
+  const [showDiscardPreview, setShowDiscardPreview] = useState(false);
+  // 按出牌序号计时，后续摸牌、吃碰不会取消上一张牌的提示。
+  const [discard, setDiscard] = useState<RoomStateSnapshot['lastDiscard']>(null);
+  useEffect(() => {
+    if (!showDiscardPreview || room.phase !== 'playing') setDiscard(null);
+    else if (room.lastDiscard) setDiscard(room.lastDiscard);
+  }, [room.lastDiscard?.id, room.phase, showDiscardPreview]);
+  useEffect(() => {
+    if (!discard) return;
+    const timer = window.setTimeout(() => setDiscard(null), discard.dice ? 2600 : 1450);
+    return () => clearTimeout(timer);
+  }, [discard]);
   const [nowMs, setNowMs] = useState(Date.now());
   const [showTauntWheel, setShowTauntWheel] = useState(false);
   const [copiedRoom, setCopiedRoom] = useState(false);
@@ -244,12 +270,12 @@ export const GameHud: React.FC<GameHudProps> = ({
 
   // Compute live Ting-Pai analysis (either on current 13-tile hand OR simulating discarding selected tile!)
   const tingList = useMemo(() => {
-    if (!myPlayer || !myPlayer.hand) return [];
+    if (!myPlayer?.hand || myPlayer.gangRevealTiles?.length) return [];
     const visible: TileCode[] = [];
     for (const p of room.players) {
-      visible.push(...p.discards);
+      visible.push(...p.discards, ...(p.gangRevealTiles ?? []));
       for (const m of p.melds) {
-        if (m.type !== 'an_gang') visible.push(...m.tiles);
+        visible.push(...m.tiles);
       }
     }
     const baseHand = [...myPlayer.hand];
@@ -265,7 +291,7 @@ export const GameHud: React.FC<GameHudProps> = ({
         }
         if (dropIdx >= 0 && dropIdx < fullHand.length) {
           const nextHand = fullHand.slice();
-          nextHand.splice(dropIdx, 1);
+          visible.push(...nextHand.splice(dropIdx, 1));
           return calculateTingInfo(nextHand, myPlayer.melds, visible, room.settings.kamoMode);
         }
       }
@@ -321,6 +347,15 @@ export const GameHud: React.FC<GameHudProps> = ({
 
   return (
     <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between">
+      {discard && room.phase === 'playing' && (
+        <div key={discard.id} role="status" className="pointer-events-none absolute left-[32%] top-[12%] z-30 flex -translate-x-1/2 items-center gap-2 rounded-xl border border-[#edc16e]/75 bg-[#211209]/95 p-2 pl-4 shadow-xl">
+          <div className="pr-1 text-sm font-bold text-[#ffe2a6]">
+            {room.players[discard.seat].catConfig.name}
+            <div className="text-[#fff6de]">{discard.dice ? `开骰 ${discard.dice.join('+')} · 弃${discard.tiles.length}张` : `打出 ${tileLabel(discard.tile)}`}</div>
+          </div>
+          {discard.tiles.map((tile, i) => <TilePreview tile={tile} key={i} />)}
+        </div>
+      )}
       {/* ==================== TOP SLIM BAR ==================== */}
       <div className="pointer-events-auto flex flex-wrap items-center justify-between gap-2 border-b border-[#c9a25c]/25 bg-[#180f0a]/90 px-3 py-1.5 text-xs">
         {/* Left: Match info & KaMo Mode indicator */}
@@ -521,7 +556,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                   : `${room.players[room.currentTurnSeat]?.catConfig.name}`}
               </div>
               <div className="text-[11px] text-[#b89f7d]">
-                {room.turnPhase === 'react' ? '吃/碰/杠/胡' : '思考出牌中'}
+                {room.turnPhase === 'react' ? '吃/碰/杠/胡' : room.turnPhase === 'haidi' ? '是否摸海底' : '思考出牌中'}
               </div>
             </div>
           </div>
@@ -550,6 +585,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                   <span className="max-w-[84px] truncate font-semibold text-[#f8ebd4]">
                     {player.catConfig.name}
                   </span>
+                  {player.isKaiShaiLocked && <span className="text-amber-300">锁听</span>}
                   <span className="font-mono text-[11px] text-[#e0c48d] tabular-nums">
                     {player.score}分
                   </span>
@@ -591,7 +627,7 @@ export const GameHud: React.FC<GameHudProps> = ({
         </div>
 
         {/* Last Action Callout Banner (起手胡 / 吃 / 碰 / 杠) */}
-        {room.lastAnim?.label && Date.now() - room.lastAnim.timestamp < 2400 && (
+        {room.lastAnim?.label && room.lastAnim.type !== 'discard' && !tingList.length && nowMs - room.lastAnim.timestamp < 1900 && (
           <div className="absolute left-1/2 top-5 -translate-x-1/2 rounded-lg border border-[#f0c766] bg-[#7c1f19]/95 px-5 py-1.5 font-display text-lg font-black tracking-wider text-[#fff2cf] shadow-xl">
             {room.players[room.lastAnim.seat]?.catConfig.name} · {room.lastAnim.label}
           </div>
@@ -678,7 +714,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                     onChange={onToggleDialectBubbles}
                     className="accent-[#d9a648]"
                   />
-                  气泡台词
+                  长沙话语音与气泡
                 </label>
                 <button
                   type="button"
@@ -688,6 +724,18 @@ export const GameHud: React.FC<GameHudProps> = ({
                   关闭
                 </button>
               </div>
+            </div>
+            <div className="mb-3 flex items-center justify-between text-[11px] text-[#cbb38e]">
+              <label className="inline-flex items-center gap-1">
+                <input type="checkbox" checked={showDiscardPreview} className="accent-[#d9a648]"
+                  onChange={e => setShowDiscardPreview(e.target.checked)} />
+                出牌大图提示
+              </label>
+              <label className="inline-flex items-center gap-2">
+                音量
+                <input type="range" min={0} max={1} step={0.05} defaultValue={teahouseAudio.getVolume()}
+                  aria-label="游戏音量" className="w-20 accent-[#d9a648]" onChange={e => teahouseAudio.setVolume(Number(e.target.value))} />
+              </label>
             </div>
             <div className="grid grid-cols-2 gap-2">
               {TAUNT_ACTIONS.map((t) => (
@@ -749,17 +797,17 @@ export const GameHud: React.FC<GameHudProps> = ({
 
       {/* ==================== BOTTOM-CENTER HU / CHI / PENG / GANG DOCK (STRICTLY BELOW 3D TABLE RAIL, NEVER COVERS TILES!) ==================== */}
       {room.viewerRole === 'player' && room.phase === 'playing' && (
-        <div className="pointer-events-none fixed inset-x-[156px] bottom-2.5 z-30 flex flex-col items-center gap-1.5">
-          {/* GANG-DICE 4-TILE REVEAL PANEL (开杠掷骰摸 4 张 · 没胡不准换牌须全部打出) */}
+        <div className="pointer-events-none fixed inset-x-2 bottom-14 md:inset-x-[156px] md:bottom-2.5 z-30 flex flex-col items-center gap-1.5">
+          {/* 显示开骰实际亮出的牌。 */}
           {isMyDiscardTurn && myPlayer?.gangRevealTiles && myPlayer.gangRevealTiles.length > 0 && (
             <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-2.5 rounded-xl border-2 border-[#f5c25b] bg-[#2a120a]/96 px-3.5 py-1.5 text-center shadow-2xl">
               <div className="flex items-center gap-1.5 text-xs font-bold text-[#ffe5a3]">
                 <span>
-                  开杠掷骰 {room.dice[0]}+{room.dice[1]}={room.dice[0] + room.dice[1]} · 摸{' '}
+                  开骰 {room.dice[0]}+{room.dice[1]} · 亮{' '}
                   {myPlayer.gangRevealTiles.length} 张
                 </span>
                 <span className="rounded bg-[#5e1d16] px-1.5 py-0.5 text-[10px] text-[#ffd6c9]">
-                  没胡不准换牌
+                  过胡后锁听
                 </span>
               </div>
               <div className="flex items-center gap-1.5">
@@ -788,62 +836,47 @@ export const GameHud: React.FC<GameHudProps> = ({
             </div>
           )}
 
-          {/* MANDATORY 1-TILE GANG REPLACEMENT DISCARD NOTICE (未听牌开杠固定补张不能胡必须打出) */}
+          {/* 海底和开骰锁定只允许摸切。 */}
           {isMyDiscardTurn &&
             (!myPlayer?.gangRevealTiles || myPlayer.gangRevealTiles.length === 0) &&
             myPlayer?.mustDiscardDrawnTile &&
             myPlayer.drawnTile !== null && (
               <div className="pointer-events-auto rounded-lg border border-[#f5b951] bg-[#361c0c]/95 px-3.5 py-1 text-xs font-bold text-[#ffe5a3] shadow-xl">
-                开杠补张锁定：{room.mySelfActions?.canHu ? '可胡牌！若不胡则' : '未能胡牌，'}必须直接打出补张牌「
+                {room.wallRemaining === 0 ? '海底' : '开骰锁定'} · {room.mySelfActions?.canHu ? '过胡后' : ''}自动打出「
                 {tileLabel(myPlayer.drawnTile)}」
               </div>
             )}
 
           {/* LARGE SLANTED CALLIGRAPHY ACTION RIBBONS (胡 / 吃 / 碰 / 杠 / 跳过 + 倒计时) */}
           <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-4 sm:gap-5">
-            {/* Self turn actions */}
+            {room.turnPhase === 'haidi' && room.currentTurnSeat === room.viewerSeat && <>
+              <CalloutActionRibbon label="摸海底" tone="gang" onClick={() => onSelfAction('haidi')} />
+              <CalloutActionRibbon label="过" subLabel="不摸" tone="pass" onClick={() => onSelfAction('pass')} />
+            </>}
             {isMyDiscardTurn && room.mySelfActions && (
               <>
                 {room.mySelfActions.canHu && (
                   <CalloutActionRibbon
-                    label={
-                      myPlayer?.gangRevealTiles && myPlayer.gangRevealTiles.length > 0
-                        ? '杠上花'
-                        : myPlayer?.drawnTile !== null
-                          ? '自摸'
-                          : '胡'
-                    }
+                    label="胡"
                     subLabel={room.mySelfActions.huFans?.join('·')}
                     tone="hu"
                     onClick={() => onSelfAction('hu')}
                   />
                 )}
-                {room.mySelfActions.mustDiscardGangReveal && (
-                  <CalloutActionRibbon
-                    label="全部打出"
-                    subLabel={`打出 ${myPlayer?.gangRevealTiles?.length ?? 4} 张补张（不准换牌）`}
-                    tone="pass"
-                    onClick={() => onSelfAction('discard_gang_reveal')}
-                  />
+                {room.mySelfActions.canHu && (
+                  <CalloutActionRibbon label="过" subLabel="不胡" tone="pass" onClick={() => onSelfAction('pass')} />
                 )}
-                {room.mySelfActions.anGangTiles.map((tile) => (
-                  <CalloutActionRibbon
-                    key={`ag_${tile}`}
-                    label="暗杠"
-                    subLabel={tileLabel(tile)}
-                    tone="gang"
-                    onClick={() => onSelfAction('an_gang', tile)}
-                  />
-                ))}
-                {room.mySelfActions.buGangTiles.map((tile) => (
-                  <CalloutActionRibbon
-                    key={`bg_${tile}`}
-                    label="后杠"
-                    subLabel={`补杠 ${tileLabel(tile)}`}
-                    tone="gang"
-                    onClick={() => onSelfAction('bu_gang', tile)}
-                  />
-                ))}
+                {[...room.mySelfActions.anGangTiles, ...room.mySelfActions.buGangTiles].map(tile => {
+                  const concealed = room.mySelfActions!.anGangTiles.includes(tile);
+                  const enabled = room.mySelfActions!.kaiShaiTiles.includes(tile);
+                  return <React.Fragment key={tile}>
+                    <CalloutActionRibbon label="补张" tone="gang" subLabel={tileLabel(tile) + ' · 补一张'}
+                      onClick={() => onSelfAction(concealed ? 'an_gang' : 'bu_gang', tile)} />
+                    <CalloutActionRibbon label="开骰" tone="gang" disabled={!enabled}
+                      subLabel={tileLabel(tile) + (enabled ? ' · 锁听' : ' · 需听牌')}
+                      onClick={() => onSelfAction('kai_shai', tile)} />
+                  </React.Fragment>;
+                })}
                 {room.mySelfActions.canMidwaySiXi && (
                   <CalloutActionRibbon
                     label="四喜"
@@ -871,11 +904,15 @@ export const GameHud: React.FC<GameHudProps> = ({
                 )}
                 {room.myReaction.canGang && (
                   <CalloutActionRibbon
-                    label="杠"
+                    label="补张"
                     subLabel={`明杠 ${tileLabel(room.myReaction.discardedTile)}`}
                     tone="gang"
                     onClick={() => onReact('gang')}
                   />
+                )}
+                {room.myReaction.canGang && (
+                  <CalloutActionRibbon label="开骰" tone="gang" disabled={!room.myReaction.canKaiShai}
+                    subLabel={room.myReaction.canKaiShai ? '明杠 · 锁听' : '需听牌'} onClick={() => onReact('kai_shai')} />
                 )}
                 {room.myReaction.canPeng && (
                   <CalloutActionRibbon
@@ -895,7 +932,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                   />
                 ))}
                 <CalloutActionRibbon
-                  label="跳过"
+                  label="过"
                   tone="pass"
                   onClick={() => onReact('pass')}
                 />
@@ -925,36 +962,13 @@ export const GameHud: React.FC<GameHudProps> = ({
               </span>
               <div className="leading-tight">
                 <div className="font-display text-xs font-bold text-[#ffd875]">{myPlayer.catConfig.name}</div>
-                <div className="font-mono text-[11px] text-[#cbb38e] tabular-nums">{myPlayer.score} 分</div>
+                <div className="font-mono text-[11px] text-[#cbb38e] tabular-nums">{myPlayer.score} 分{myPlayer.isKaiShaiLocked ? ' · 锁听' : ''}</div>
               </div>
             </div>
 
             {/* Bottom-Right Quick Discard & Taunt Actions */}
             <div className="pointer-events-auto flex items-center gap-2">
-              {isMyDiscardTurn && myPlayer.gangRevealTiles && myPlayer.gangRevealTiles.length > 0 ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSelectHandKey(null);
-                    onSelfAction('discard_gang_reveal');
-                  }}
-                  className="rounded-lg border border-[#ffd875] bg-[#b82820] px-4 py-2 text-xs font-bold text-[#fff7e0] shadow-xl hover:bg-[#d4332a] whitespace-nowrap"
-                >
-                  打出全部 {myPlayer.gangRevealTiles.length} 张补张牌
-                </button>
-              ) : isMyDiscardTurn && myPlayer.mustDiscardDrawnTile && myPlayer.drawnTile !== null ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSelectHandKey(null);
-                    onDiscardTile(myPlayer.drawnTile!);
-                  }}
-                  className="rounded-lg border border-[#ffd875] bg-[#b82820] px-4 py-2 text-xs font-bold text-[#fff7e0] shadow-xl hover:bg-[#d4332a] whitespace-nowrap"
-                >
-                  打出补张「{tileLabel(myPlayer.drawnTile)}」
-                </button>
-              ) : (
-                isMyDiscardTurn &&
+              {isMyDiscardTurn && !room.mySelfActions?.canHu && !myPlayer.mustDiscardDrawnTile &&
                 selectedHandKey &&
                 myPlayer.hand && (
                   <button
@@ -974,8 +988,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                   >
                     打出选中牌
                   </button>
-                )
-              )}
+                )}
               <button
                 type="button"
                 onClick={() => setShowTauntWheel((v) => !v)}

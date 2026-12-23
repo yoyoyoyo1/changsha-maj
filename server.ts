@@ -4,7 +4,7 @@ import path from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { teahouseStore } from './server/store.ts';
 import { roomManager } from './server/roomManager.ts';
-import type { FightMoveId, RoomSettings, TauntId, TileCode, UserProfile } from './src/shared/types.ts';
+import type { SelfAction, ReactionAction, FightMoveId, RoomSettings, TauntId, TileCode, UserProfile } from './src/shared/types.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const COOKIE_NAME = 'yuelu_session';
@@ -297,6 +297,13 @@ async function startServer() {
       const latestUser = teahouseStore.getUserById(authedUser.id);
       if (latestUser) authedUser = latestUser;
 
+      // 拒绝跨回合延迟到达的双击、旧标签页请求和离座连接。
+      if (type.startsWith('game:')) {
+        const room = activeRoomCode && roomManager.getRoom(activeRoomCode);
+        if (!room || room.turnId !== msg.turnId || room.clients.get(authedUser.id)?.ws !== ws) return;
+        if (Date.now() > room.turnDeadline) return;
+      }
+
       switch (type) {
         case 'room:join': {
           const roomCode = String(msg.roomCode ?? '').trim().toUpperCase();
@@ -327,25 +334,20 @@ async function startServer() {
         }
         case 'game:discard': {
           if (!activeRoomCode) return;
-          roomManager.handlePlayerDiscard(activeRoomCode, authedUser.id, Number(msg.tile) as TileCode);
+          roomManager.handlePlayerDiscard(activeRoomCode, authedUser.id, msg.tile as TileCode);
           break;
         }
         case 'game:self_action': {
           if (!activeRoomCode) return;
-          const action = String(msg.action ?? '') as
-            | 'hu'
-            | 'an_gang'
-            | 'bu_gang'
-            | 'midway_sixi'
-            | 'discard_gang_reveal';
-          const tile = msg.tile !== undefined ? (Number(msg.tile) as TileCode) : undefined;
+          const action = msg.action as SelfAction;
+          const tile = msg.tile as TileCode | undefined;
           roomManager.handlePlayerSelfAction(activeRoomCode, authedUser.id, action, tile);
           break;
         }
         case 'game:react': {
           if (!activeRoomCode) return;
-          const action = String(msg.action ?? '') as 'hu' | 'gang' | 'peng' | 'chi' | 'pass';
-          const chiPair = Array.isArray(msg.chiPair)
+          const action = msg.action as ReactionAction;
+          const chiPair = Array.isArray(msg.chiPair) && msg.chiPair.length === 2 && msg.chiPair.every(Number.isInteger)
             ? ([Number(msg.chiPair[0]), Number(msg.chiPair[1])] as [TileCode, TileCode])
             : undefined;
           roomManager.handlePlayerReaction(activeRoomCode, authedUser.id, action, chiPair);

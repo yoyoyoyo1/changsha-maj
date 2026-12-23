@@ -1,9 +1,14 @@
 import type { TauntId } from '../shared/types';
 
+import { voiceManager } from './VoiceManager';
+
 class TeahouseAudioEngine {
   private ctx: AudioContext | null = null;
   private muted = false;
+  private volume = 1;
+  private master?: GainNode;
 
+  /** 首次播放时建立统一的音量节点。 */
   private ensureContext(): AudioContext | null {
     if (this.muted) return null;
     if (typeof window === 'undefined') return null;
@@ -11,6 +16,9 @@ class TeahouseAudioEngine {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) return null;
       this.ctx = new AudioCtx();
+      this.master = this.ctx.createGain();
+      this.master.gain.value = this.volume;
+      this.master.connect(this.ctx.destination);
     }
     if (this.ctx.state === 'suspended') {
       this.ctx.resume().catch(() => {});
@@ -18,8 +26,22 @@ class TeahouseAudioEngine {
     return this.ctx;
   }
 
+  /** 同时控制音效、录音和语音合成。 */
   setMuted(m: boolean): void {
     this.muted = m;
+    this.setVolume(this.volume);
+  }
+
+  /** 让环境音效和报牌共用同一个音量。 */
+  setVolume(volume: number): void {
+    this.volume = Math.min(1, Math.max(0, volume));
+    if (this.master) this.master.gain.value = this.muted ? 0 : this.volume;
+    voiceManager.configure(this.muted, this.volume);
+  }
+
+  /** 重新进入牌局时沿用当前音量。 */
+  getVolume(): number {
+    return this.volume;
   }
 
   isMuted(): boolean {
@@ -49,7 +71,7 @@ class TeahouseAudioEngine {
     gain.gain.setValueAtTime(gainPeak, t);
     gain.gain.exponentialRampToValueAtTime(0.001, t + duration);
 
-    src.connect(filter).connect(gain).connect(ctx.destination);
+    src.connect(filter).connect(gain).connect(this.master!);
     src.start(t);
   }
 
@@ -76,7 +98,7 @@ class TeahouseAudioEngine {
     gain.gain.linearRampToValueAtTime(gainPeak, t + Math.min(0.015, duration * 0.2));
     gain.gain.exponentialRampToValueAtTime(0.0008, t + duration);
 
-    osc.connect(gain).connect(ctx.destination);
+    osc.connect(gain).connect(this.master!);
     osc.start(t);
     osc.stop(t + duration + 0.02);
   }
@@ -151,7 +173,7 @@ class TeahouseAudioEngine {
     gain.gain.linearRampToValueAtTime(angry ? 0.14 : 0.11, t + 0.03);
     gain.gain.exponentialRampToValueAtTime(0.001, t + duration);
 
-    osc.connect(filter).connect(gain).connect(ctx.destination);
+    osc.connect(filter).connect(gain).connect(this.master!);
     osc.start(t);
     osc.stop(t + duration + 0.03);
   }

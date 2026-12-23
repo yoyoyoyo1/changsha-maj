@@ -8,13 +8,14 @@ import {
   shouldRevealSeatHand,
 } from '../src/shared/matchConfig.ts';
 import {
-  calculateTingInfo,
+  isTing,
+  canKaiShai,
+  scoreBirds,
   canMingGang,
   canPeng,
   chooseAIDiscard,
   countTiles,
   createShuffledDeck,
-  drawGangReplacementTiles,
   evaluateHu,
   evaluateQishouHu,
   evaluateZhaNiao,
@@ -25,7 +26,11 @@ import {
   sortTiles,
   validateTileConservation,
 } from '../src/shared/mahjongRules.ts';
+import { openWall, dealOpening, drawGangReplacementTiles } from '../src/shared/wall.ts';
 import type {
+  ReactionAction,
+  SelfAction,
+  WinDetail,
   CatBreedId,
   CatConfig,
   ClientPlayerView,
@@ -63,13 +68,13 @@ interface InternalSeat {
   discards: TileCode[];
   qishouDeclared: string[];
   hadFirstTurn: boolean;
-  mustDiscardDrawnTile: boolean;
+  isKaiShaiLocked: boolean;
   gangRevealTiles: TileCode[];
 }
 
 interface PendingReactChoice {
   seat: number;
-  action: 'hu' | 'gang' | 'peng' | 'chi' | 'pass';
+  action: ReactionAction;
   chiPair?: [TileCode, TileCode];
 }
 
@@ -93,19 +98,23 @@ interface InternalRoom {
   wall: TileCode[];
   totalWall: number;
   currentTurnSeat: number;
-  turnPhase: 'discard' | 'react';
+  turnPhase: RoomStateSnapshot['turnPhase'];
+  turnId: number;
+  wallSlots: number[];
+  passedSelfHu: boolean;
+  seaQueue: number[];
+  seaTile?: TileCode;
   turnDeadline: number;
   turnDurationSec: number;
   seats: [InternalSeat, InternalSeat, InternalSeat, InternalSeat];
   spectators: Map<string, SpectatorEntity>;
   clients: Map<string, ClientConn>;
-  lastDiscard: { seat: number; tile: TileCode } | null;
-  lastDiscardBatch: TileCode[];
+  lastDiscard: RoomStateSnapshot['lastDiscard'];
+
   pendingReactions: Map<number, PendingReaction>;
   submittedReactions: Map<number, PendingReactChoice>;
-  pendingBuGang: { seat: number; tile: TileCode } | null;
-  justGanged: boolean;
-  lastDiscardWasGangBuZhang: boolean;
+  pendingBuGang: { seat: number; tile: TileCode; kaiShai: boolean } | null;
+
   qishouRecords: QishouHuClaim[];
   lastAnim: LastActionAnim | null;
   animSeq: number;
@@ -169,7 +178,7 @@ function createEmptySeat(seatIndex: number, excludeBreeds: CatBreedId[]): Intern
     discards: [],
     qishouDeclared: [],
     hadFirstTurn: false,
-    mustDiscardDrawnTile: false,
+    isKaiShaiLocked: false,
     gangRevealTiles: [],
   };
 }
@@ -186,6 +195,7 @@ export class RoomManager {
     }
   }
 
+  /** 定时兜底，确保超时或掉线不会挂起牌局。 */
   private sweepStalledRooms(): void {
     const now = Date.now();
     for (const room of this.rooms.values()) {
@@ -198,6 +208,8 @@ export class RoomManager {
         if (staleAi || staleHuman) {
           this.forceAdvanceDiscard(room, active.seatIndex);
         }
+      } else if (room.turnPhase === 'haidi') {
+        if (now > room.turnDeadline + 2000) this.answerSea(room, false);
       } else if (room.turnPhase === 'react') {
         const hasHuman = Array.from(room.pendingReactions.keys()).some((idx) => {
           const s = room.seats[idx];
@@ -217,6 +229,7 @@ export class RoomManager {
     }
   }
 
+  /** 真人超时先过胡，普通出牌阶段再次超时才代打。 */
   private forceAdvanceDiscard(room: InternalRoom, seatIdx: number): void {
     if (room.phase !== 'playing' || room.turnPhase !== 'discard' || room.currentTurnSeat !== seatIdx) {
       return;
@@ -224,6 +237,10 @@ export class RoomManager {
     const seat = room.seats[seatIdx];
     if (seat.gangRevealTiles.length > 0) {
       this.executeDiscardGangReveal(room, seatIdx);
+      return;
+    }
+    if (!seat.isAI && !seat.isManaged && this.computeSelfActions(room, seatIdx)?.canHu) {
+      this.passSelfHu(room, seat);
       return;
     }
     const fallbackTile = seat.drawnTile ?? seat.hand[seat.hand.length - 1];
@@ -277,6 +294,10 @@ export class RoomManager {
       dealerSeat: 0,
       dice: [3, 4],
       wall: [],
+      wallSlots: [],
+      turnId: 0,
+      passedSelfHu: false,
+      seaQueue: [],
       totalWall: 108,
       currentTurnSeat: 0,
       turnPhase: 'discard',
@@ -286,12 +307,11 @@ export class RoomManager {
       spectators: new Map(),
       clients: new Map(),
       lastDiscard: null,
-      lastDiscardBatch: [],
+
       pendingReactions: new Map(),
       submittedReactions: new Map(),
       pendingBuGang: null,
-      justGanged: false,
-      lastDiscardWasGangBuZhang: false,
+
       qishouRecords: [],
       lastAnim: null,
       animSeq: 0,
@@ -517,7 +537,7 @@ export class RoomManager {
   selectSeat(roomCode: string, user: UserProfile, targetSeat: number | 'spectator'): void {
     const room = this.getRoom(roomCode);
     if (!room) return;
-    if (room.phase !== 'lobby' && targetSeat !== 'spectator') return;
+    if (room.phase !== 'lobby') return;
 
     const currentSeat = room.seats.find((s) => s.userId === user.id);
 
@@ -533,7 +553,7 @@ export class RoomManager {
       return;
     }
 
-    if (targetSeat < 0 || targetSeat > 3) return;
+    if (!Number.isInteger(targetSeat) || targetSeat < 0 || targetSeat > 3) return;
     const dest = room.seats[targetSeat];
     if (!dest.isAI && dest.userId && dest.userId !== user.id) return;
 
@@ -552,9 +572,11 @@ export class RoomManager {
     this.broadcastState(room);
   }
 
+  /** 仅允许房主在大厅调整本场规则。 */
   updateSettings(roomCode: string, userId: string, patch: Partial<RoomSettings>): void {
     const room = this.getRoom(roomCode);
-    if (!room || room.hostUserId !== userId) return;
+    // 对局中冻结规则，避免响应时与结算时的卡摸和鸟数不同。
+    if (!room || room.phase !== 'lobby' || room.hostUserId !== userId) return;
     if (patch.birdCount !== undefined && [0, 2, 4, 6].includes(Number(patch.birdCount))) {
       room.settings.birdCount = Number(patch.birdCount) as 0 | 2 | 4 | 6;
     }
@@ -611,6 +633,7 @@ export class RoomManager {
 
   // ==================== MAHJONG ROUND ENGINE ====================
 
+  /** 重置本局锁定与响应，按开门槽位同步发牌。 */
   private startRound(room: InternalRoom): void {
     if (room.turnTimer) clearTimeout(room.turnTimer);
     if (room.aiTimer) clearTimeout(room.aiTimer);
@@ -619,37 +642,41 @@ export class RoomManager {
     room.phase = 'playing';
     room.settlement = null;
     room.lastDiscard = null;
-    room.lastDiscardBatch = [];
+
     room.pendingReactions.clear();
     room.submittedReactions.clear();
     room.pendingBuGang = null;
-    room.justGanged = false;
-    room.lastDiscardWasGangBuZhang = false;
+
     room.qishouRecords = [];
 
     const d1 = crypto.randomInt(1, 7);
     const d2 = crypto.randomInt(1, 7);
     room.dice = [d1, d2];
 
+    room.seaQueue = [];
+    room.seaTile = undefined;
     const deck = createShuffledDeck();
+    const deal = dealOpening(deck, room.dealerSeat);
+    const slots = openWall(room.dealerSeat, room.dice);
+    room.wallSlots = slots.slice(53);
     room.totalWall = deck.length;
 
     for (let i = 0; i < 4; i++) {
       const seat = room.seats[i];
-      seat.hand = sortTiles(deck.splice(0, 13));
+      seat.hand = sortTiles(deal.hands[i]);
       seat.drawnTile = null;
       seat.melds = [];
       seat.discards = [];
       seat.qishouDeclared = [];
       seat.hadFirstTurn = false;
-      seat.mustDiscardDrawnTile = false;
+      seat.isKaiShaiLocked = false;
       seat.gangRevealTiles = [];
     }
 
     // Dealer draws 14th tile into separated drawnTile slot
     const dealer = room.seats[room.dealerSeat];
-    dealer.drawnTile = deck.shift()!;
-    room.wall = deck;
+    dealer.drawnTile = deal.drawnTile;
+    room.wall = deal.wall;
     room.currentTurnSeat = room.dealerSeat;
     room.turnPhase = 'discard';
 
@@ -673,12 +700,13 @@ export class RoomManager {
       const first = room.qishouRecords[0];
       this.setAnim(room, 'qishou', first.seat, undefined, undefined, `起手胡 · ${first.types.join(' / ')}`);
     } else {
-      this.setAnim(room, 'draw', room.dealerSeat, undefined, dealer.drawnTile ?? undefined);
+      this.setAnim(room, 'draw', room.dealerSeat, undefined, dealer.drawnTile, undefined, { wallSlots: [slots[52]] });
     }
 
     this.beginDiscardPhase(room);
   }
 
+  /** 同步快照动画与公开动作，摸牌内容仅对有权限的视角可见。 */
   private setAnim(
     room: InternalRoom,
     type: LastActionAnim['type'],
@@ -686,7 +714,7 @@ export class RoomManager {
     fromSeat?: number,
     tile?: TileCode,
     label?: string,
-    extra?: { gangTiles?: TileCode[]; dice?: [number, number] },
+    extra?: { wallSlots?: number[]; gangTiles?: TileCode[]; dice?: [number, number] },
   ): void {
     room.animSeq += 1;
     room.lastAnim = {
@@ -695,11 +723,14 @@ export class RoomManager {
       seat,
       fromSeat,
       tile,
+      wallSlots: extra?.wallSlots,
       gangTiles: extra?.gangTiles,
       dice: extra?.dice,
       label,
       timestamp: Date.now(),
     };
+    // 出牌后可能立即摸牌，单独推送公开动作，避免快照合并漏报或泄露暗牌。
+    if (type !== 'draw') this.broadcastEvent(room, { type: 'game:action', action: room.lastAnim });
   }
 
   /**
@@ -732,6 +763,7 @@ export class RoomManager {
     return out;
   }
 
+  /** 一次开骰中多张可胡时取分数最高的一张。 */
   private findBestGangRevealHu(
     room: InternalRoom,
     seat: InternalSeat,
@@ -742,7 +774,7 @@ export class RoomManager {
       const huRes = evaluateHu(testHand, seat.melds, {
         isSelfDraw: true,
         kamoMode: room.settings.kamoMode,
-        isGangShangKaiHua: room.justGanged,
+        isGangShangKaiHua: true,
         isHaiDi: false,
         isTianHu: false,
       });
@@ -753,6 +785,7 @@ export class RoomManager {
     return best;
   }
 
+  /** 根据当前状态计算自摸、补张与开骰资格。 */
   private computeSelfActions(room: InternalRoom, seatIdx: number): SelfActionOptions | null {
     if (room.phase !== 'playing' || room.turnPhase !== 'discard' || room.currentTurnSeat !== seatIdx) {
       return null;
@@ -769,7 +802,7 @@ export class RoomManager {
         anGangTiles: [],
         buGangTiles: [],
         canMidwaySiXi: false,
-        mustDiscardGangReveal: true,
+        kaiShaiTiles: [],
       };
     }
 
@@ -780,32 +813,35 @@ export class RoomManager {
     const canSelfDrawNow = seat.drawnTile !== null;
     const isAll258Now = hasJiangJiangHu(full, seat.melds);
     const isTianHu = canSelfDrawNow && !seat.hadFirstTurn && seatIdx === room.dealerSeat && seat.melds.length === 0;
-    const isHaiDi = canSelfDrawNow && room.wall.length === 0;
+    const isHaiDi = canSelfDrawNow && room.seaTile !== undefined;
 
     const huRes =
       canSelfDrawNow || isAll258Now
         ? evaluateHu(full, seat.melds, {
             isSelfDraw: true,
             kamoMode: room.settings.kamoMode,
-            isGangShangKaiHua: canSelfDrawNow && room.justGanged,
+            isGangShangKaiHua: false,
             isHaiDi,
             isTianHu,
           })
         : { canHu: false, isDaHu: false, fanNames: [], multiplier: 0, blockedByKaMo: false };
 
-    // 长沙麻将支持「后杠」：任意己方出牌回合（非强制打补张状态）且保留海底牌（wall.length > 1）时均可补杠或暗杠
+    // 保留海底轮询资格，开骰锁听后不再允许改变副露。
     const { anGang, buGang } =
-      !seat.mustDiscardDrawnTile && room.wall.length > 1
+      !seat.isKaiShaiLocked && room.wall.length > 1
         ? getSelfGangOptions(full, seat.melds)
         : { anGang: [], buGang: [] };
 
-    // 中途四喜: 4 of a kind in concealed hand not yet claimed
-    const counts = countTiles(full);
-    const hasFour = counts.some((c) => c === 4);
-    const canMidwaySiXi = hasFour && !seat.qishouDeclared.includes('中途四喜') && !seat.qishouDeclared.includes('大四喜');
+    // 中途四喜仅允许未申报过的四张相同暗牌。
+    const hasFour = anGang.length > 0 || (room.wall.length === 1 && countTiles(full).includes(4));
+    const canMidwaySiXi = !seat.isKaiShaiLocked && room.seaTile === undefined && hasFour && !seat.qishouDeclared.includes('中途四喜') && !seat.qishouDeclared.includes('大四喜');
 
     return {
-      canHu: huRes.canHu,
+      kaiShaiTiles: room.wall.length < 2 ? [] : [
+        ...anGang.filter(t => canKaiShai(seat.hand, seat.drawnTile, seat.melds, t, 'an_gang')),
+        ...buGang.filter(t => canKaiShai(seat.hand, seat.drawnTile, seat.melds, t, 'bu_gang')),
+      ],
+      canHu: !room.passedSelfHu && huRes.canHu,
       huFans: huRes.canHu ? huRes.fanNames : undefined,
       anGangTiles: anGang,
       buGangTiles: buGang,
@@ -826,6 +862,7 @@ export class RoomManager {
     }, timeoutMs);
   }
 
+  /** 新的摸打阶段重置过胡标记和操作期限。 */
   private beginDiscardPhase(room: InternalRoom): void {
     if (room.turnTimer) clearTimeout(room.turnTimer);
     if (room.aiTimer) clearTimeout(room.aiTimer);
@@ -833,6 +870,8 @@ export class RoomManager {
     room.aiTimer = null;
 
     room.turnPhase = 'discard';
+    room.turnId++;
+    room.passedSelfHu = false;
     room.pendingReactions.clear();
     room.submittedReactions.clear();
     room.turnStartedAt = Date.now();
@@ -850,6 +889,7 @@ export class RoomManager {
     }
   }
 
+  /** 电脑按规则选择操作，断线托管不替真人确认胡牌。 */
   private scheduleAIMove(room: InternalRoom, delayMs: number): void {
     if (room.aiTimer) clearTimeout(room.aiTimer);
     room.aiTimer = setTimeout(() => {
@@ -861,16 +901,16 @@ export class RoomManager {
 
       try {
         const selfOpts = this.computeSelfActions(room, seatIdx);
-        if (selfOpts?.canHu && this.executeSelfHu(room, seatIdx)) {
+        if (seat.isAI && selfOpts?.canHu && this.executeSelfHu(room, seatIdx)) {
           return;
         }
-        // 开杠掷骰摸 4 张若未能胡牌，必须直接打出全部补张牌，不准换手牌！
+        // 托管过胡，亮牌一并落河。
         if (seat.gangRevealTiles.length > 0) {
           this.executeDiscardGangReveal(room, seatIdx);
           return;
         }
-        // 未听牌开杠补 1 张若未能胡牌，必须直接打出这张补张牌（不得换牌或再次开杠）
-        if (seat.mustDiscardDrawnTile && seat.drawnTile !== null) {
+        // 海底和开骰锁听只允许摸切，普通补张仍可自由选打。
+        if ((seat.isKaiShaiLocked || room.seaTile !== undefined) && seat.drawnTile !== null) {
           if (!this.executeDiscard(room, seatIdx, seat.drawnTile)) {
             this.forceAdvanceDiscard(room, seatIdx);
           }
@@ -880,7 +920,7 @@ export class RoomManager {
           selfOpts &&
           selfOpts.anGangTiles.length > 0 &&
           Math.random() < 0.75 &&
-          this.executeSelfGang(room, seatIdx, selfOpts.anGangTiles[0], 'an_gang')
+          this.executeSelfGang(room, seatIdx, selfOpts.anGangTiles[0], 'an_gang', selfOpts.kaiShaiTiles.includes(selfOpts.anGangTiles[0]))
         ) {
           return;
         }
@@ -888,7 +928,7 @@ export class RoomManager {
           selfOpts &&
           selfOpts.buGangTiles.length > 0 &&
           Math.random() < 0.75 &&
-          this.executeSelfGang(room, seatIdx, selfOpts.buGangTiles[0], 'bu_gang')
+          this.executeSelfGang(room, seatIdx, selfOpts.buGangTiles[0], 'bu_gang', selfOpts.kaiShaiTiles.includes(selfOpts.buGangTiles[0]))
         ) {
           return;
         }
@@ -905,36 +945,56 @@ export class RoomManager {
     }, delayMs);
   }
 
+  /** 只允许当前玩家在不存在待确认胡牌时请求出牌。 */
   handlePlayerDiscard(roomCode: string, userId: string, tile: TileCode): void {
     const room = this.getRoom(roomCode);
     if (!room || room.phase !== 'playing' || room.turnPhase !== 'discard') return;
     const seat = room.seats[room.currentTurnSeat];
-    if (seat.userId !== userId) return;
+    if (seat.userId !== userId || this.computeSelfActions(room, seat.seatIndex)?.canHu) return;
     this.executeDiscard(room, seat.seatIndex, tile);
   }
 
-  handlePlayerSelfAction(
-    roomCode: string,
-    userId: string,
-    action: 'hu' | 'an_gang' | 'bu_gang' | 'midway_sixi' | 'discard_gang_reveal',
-    tile?: TileCode,
-  ): void {
+  /** 自摸过后保留普通出牌和杠权，锁定及海底直接打出新牌。 */
+  private passSelfHu(room: InternalRoom, seat: InternalSeat): void {
+    if (seat.gangRevealTiles.length) {
+      this.executeDiscardGangReveal(room, seat.seatIndex);
+      return;
+    }
+    if (seat.isKaiShaiLocked || room.seaTile !== undefined) {
+      this.executeDiscard(room, seat.seatIndex, seat.drawnTile!);
+      return;
+    }
+    room.passedSelfHu = true;
+    room.turnId++;
+    room.turnStartedAt = Date.now();
+    room.turnDeadline = room.turnStartedAt + DISCARD_TIMEOUT_SEC * 1000;
+    this.armDiscardSafetyTimer(room, seat.seatIndex);
+    this.broadcastState(room);
+  }
+
+  /** 人类自行动作必须属于当前阶段和当前座位。 */
+  handlePlayerSelfAction(roomCode: string, userId: string, action: SelfAction, tile?: TileCode): void {
     const room = this.getRoom(roomCode);
-    if (!room || room.phase !== 'playing' || room.turnPhase !== 'discard') return;
+    if (!room || room.phase !== 'playing') return;
     const seat = room.seats[room.currentTurnSeat];
     if (seat.userId !== userId) return;
+    if (room.turnPhase === 'haidi') {
+      if (action === 'haidi' || action === 'pass') this.answerSea(room, action === 'haidi');
+      return;
+    }
 
-    if (action === 'hu') {
+    const opts = this.computeSelfActions(room, seat.seatIndex);
+    if (!opts) return;
+    if (action === 'hu' && opts.canHu) {
       this.executeSelfHu(room, seat.seatIndex);
-    } else if (action === 'discard_gang_reveal') {
-      this.executeDiscardGangReveal(room, seat.seatIndex);
-    } else if (action === 'an_gang' && tile !== undefined) {
-      this.executeSelfGang(room, seat.seatIndex, tile, 'an_gang');
-    } else if (action === 'bu_gang' && tile !== undefined) {
-      this.executeSelfGang(room, seat.seatIndex, tile, 'bu_gang');
+    } else if (action === 'pass' && opts.canHu) {
+      this.passSelfHu(room, seat);
+    } else if (tile !== undefined && (action === 'kai_shai' || action === 'an_gang' || action === 'bu_gang')) {
+      const type = opts.anGangTiles.includes(tile) ? 'an_gang' : 'bu_gang';
+      if (action !== type && action !== 'kai_shai') return;
+      this.executeSelfGang(room, seat.seatIndex, tile, type, action === 'kai_shai');
     } else if (action === 'midway_sixi') {
-      const selfOpts = this.computeSelfActions(room, seat.seatIndex);
-      if (selfOpts?.canMidwaySiXi) {
+      if (opts.canMidwaySiXi) {
         seat.qishouDeclared.push('中途四喜');
         const bonus = 2;
         for (let i = 0; i < 4; i++) {
@@ -947,23 +1007,16 @@ export class RoomManager {
     }
   }
 
+  /** 验证出牌来源并依次计算下家、对家、上家的可用操作。 */
   private executeDiscard(room: InternalRoom, seatIdx: number, tile: TileCode): boolean {
     if (room.phase !== 'playing' || room.turnPhase !== 'discard' || room.currentTurnSeat !== seatIdx) {
       return false;
     }
 
     const seat = room.seats[seatIdx];
-    // 开杠掷骰摸 4 张期间严禁换手牌：点任意补张牌直接打出全部补张牌，点手牌一律拒绝！
-    if (seat.gangRevealTiles.length > 0) {
-      if (seat.gangRevealTiles.includes(tile)) {
-        return this.executeDiscardGangReveal(room, seatIdx);
-      }
-      return false;
-    }
-    // 未听牌开杠补张后若未能胡牌，规则强制必须打出这张补张牌，禁止留在手里换牌！
-    if (seat.mustDiscardDrawnTile && seat.drawnTile !== null && tile !== seat.drawnTile) {
-      return false;
-    }
+    // 锁定时只移除独立摸牌槽，手牌里即使存在同码牌也不会被替换。
+    if (!Number.isInteger(tile) || seat.gangRevealTiles.length) return false;
+    if ((seat.isKaiShaiLocked || room.seaTile !== undefined) && tile !== seat.drawnTile) return false;
 
     // Validate tile exists BEFORE clearing timers so stale/duplicate clicks NEVER kill turnTimer!
     const matchesDrawn = seat.drawnTile === tile;
@@ -977,9 +1030,6 @@ export class RoomManager {
     room.turnTimer = null;
     room.aiTimer = null;
 
-    const wasGangBuZhang = seat.mustDiscardDrawnTile;
-    seat.mustDiscardDrawnTile = false;
-
     if (matchesDrawn) {
       seat.drawnTile = null;
     } else {
@@ -992,12 +1042,10 @@ export class RoomManager {
     seat.hand = sortTiles(seat.hand);
     seat.discards.push(tile);
     seat.hadFirstTurn = true;
-    room.justGanged = false;
-    room.lastDiscardWasGangBuZhang = wasGangBuZhang;
-    room.lastDiscardBatch = [tile];
+
     room.pendingBuGang = null;
-    room.lastDiscard = { seat: seatIdx, tile };
     this.setAnim(room, 'discard', seatIdx, undefined, tile);
+    room.lastDiscard = { seat: seatIdx, tile, id: room.animSeq, tiles: [tile] };
 
     // Evaluate reactions from the other 3 seats
     room.pendingReactions.clear();
@@ -1012,13 +1060,14 @@ export class RoomManager {
       const huRes = evaluateHu(testHand, other.melds, {
         isSelfDraw: false,
         kamoMode: room.settings.kamoMode,
-        isGangShangPao: wasGangBuZhang,
+        isHaiDi: room.seaTile !== undefined,
         isDiHu,
       });
-      const peng = canPeng(other.hand, tile);
+      const mayMeld = !other.isKaiShaiLocked && room.seaTile === undefined;
+      const peng = mayMeld && canPeng(other.hand, tile);
       // 保留最后 1 张海底牌：仅在 wall.length > 1 时允许明杠补张
-      const gang = room.wall.length > 1 && canMingGang(other.hand, tile);
-      const chiOptions = otherIdx === nextSeat ? getChiOptions(other.hand, tile) : [];
+      const gang = mayMeld && room.wall.length > 1 && canMingGang(other.hand, tile);
+      const chiOptions = mayMeld && otherIdx === nextSeat ? getChiOptions(other.hand, tile) : [];
 
       if (huRes.canHu || peng || gang || chiOptions.length > 0) {
         room.pendingReactions.set(otherIdx, {
@@ -1026,6 +1075,7 @@ export class RoomManager {
           huFans: huRes.canHu ? huRes.fanNames : undefined,
           canPeng: peng,
           canGang: gang,
+          canKaiShai: gang && canKaiShai(other.hand, null, other.melds, tile, 'ming_gang'),
           chiOptions,
           discardedTile: tile,
           fromSeat: seatIdx,
@@ -1061,18 +1111,16 @@ export class RoomManager {
 
     const batch = [...seat.gangRevealTiles];
     seat.gangRevealTiles = [];
-    seat.mustDiscardDrawnTile = false;
+    seat.isKaiShaiLocked = true;
     seat.hadFirstTurn = true;
     for (const t of batch) {
       seat.discards.push(t);
     }
 
     const lastTile = batch[batch.length - 1];
-    room.justGanged = false;
-    room.lastDiscardWasGangBuZhang = true;
-    room.lastDiscardBatch = batch;
+
     room.pendingBuGang = null;
-    room.lastDiscard = { seat: seatIdx, tile: lastTile };
+    room.lastDiscard = { seat: seatIdx, tile: lastTile, tiles: batch, dice: room.dice, id: room.animSeq + 1 };
     this.setAnim(room, 'discard', seatIdx, undefined, lastTile, `打出${batch.length}张开杠补张`, {
       gangTiles: batch,
     });
@@ -1098,18 +1146,15 @@ export class RoomManager {
         }
       }
 
-      const peng = !bestHu && canPeng(other.hand, lastTile);
-      const gang = !bestHu && room.wall.length > 1 && canMingGang(other.hand, lastTile);
-      const chiOptions = !bestHu && otherIdx === nextSeat ? getChiOptions(other.hand, lastTile) : [];
-
-      if (bestHu || peng || gang || chiOptions.length > 0) {
+      // 亮出的四张仅能胡，禁止对最后一张吃碰杠。
+      if (bestHu) {
         room.pendingReactions.set(otherIdx, {
-          canHu: Boolean(bestHu),
-          huFans: bestHu?.fanNames,
-          canPeng: peng,
-          canGang: gang,
-          chiOptions,
-          discardedTile: bestHu ? bestHu.tile : lastTile,
+          canHu: true,
+          huFans: bestHu.fanNames,
+          canPeng: false,
+          canGang: false,
+          chiOptions: [],
+          discardedTile: bestHu.tile,
           fromSeat: seatIdx,
         });
       }
@@ -1124,6 +1169,7 @@ export class RoomManager {
     return true;
   }
 
+  /** 进入限时响应，电脑和托管座位提前提交选择。 */
   private beginReactPhase(room: InternalRoom): void {
     if (room.turnTimer) clearTimeout(room.turnTimer);
     if (room.aiTimer) clearTimeout(room.aiTimer);
@@ -1131,6 +1177,7 @@ export class RoomManager {
     room.aiTimer = null;
 
     room.turnPhase = 'react';
+    room.turnId++;
     room.turnStartedAt = Date.now();
     room.turnDurationSec = REACT_TIMEOUT_SEC;
     room.turnDeadline = room.turnStartedAt + REACT_TIMEOUT_SEC * 1000;
@@ -1152,10 +1199,12 @@ export class RoomManager {
         const chasingJiangJiang = meldsAll258 && count258 >= 9;
 
         let choice: PendingReactChoice = { seat: seatIdx, action: 'pass' };
-        if (react.canHu) {
+        if (react.canHu && !seat.isAI) {
+          choice = { seat: seatIdx, action: 'pass' };
+        } else if (react.canHu) {
           choice = { seat: seatIdx, action: 'hu' };
         } else if (react.canGang && (!chasingJiangJiang || is258(react.discardedTile))) {
-          choice = { seat: seatIdx, action: 'gang' };
+          choice = { seat: seatIdx, action: react.canKaiShai ? 'kai_shai' : 'gang' };
         } else if (
           react.canPeng &&
           (!chasingJiangJiang
@@ -1170,7 +1219,10 @@ export class RoomManager {
       }
     }
 
-    // Always arm safety turnTimer for reaction phase
+    // 若电脑已选择胡，其他真人只有低优先级动作，无需空等十秒。
+    const waitingHuman = [...room.pendingReactions].some(([idx, r]) => r.canHu && !room.submittedReactions.has(idx));
+    const autoHu = [...room.submittedReactions.values()].some(c => c.action === 'hu');
+    // 统一超时按过。
     room.turnTimer = setTimeout(() => {
       if (room.phase !== 'playing' || room.turnPhase !== 'react') return;
       for (const seatIdx of room.pendingReactions.keys()) {
@@ -1181,7 +1233,7 @@ export class RoomManager {
       this.resolveReactions(room);
     }, (hasHumanReactor ? REACT_TIMEOUT_SEC * 1000 : 3000) + 250);
 
-    if (!hasHumanReactor) {
+    if (!hasHumanReactor || (autoHu && !waitingHuman)) {
       room.aiTimer = setTimeout(() => {
         room.aiTimer = null;
         if (room.phase !== 'playing' || room.turnPhase !== 'react') return;
@@ -1190,10 +1242,11 @@ export class RoomManager {
     }
   }
 
+  /** 每个座位一巡只接受一次有效响应。 */
   handlePlayerReaction(
     roomCode: string,
     userId: string,
-    action: 'hu' | 'gang' | 'peng' | 'chi' | 'pass',
+    action: ReactionAction,
     chiPair?: [TileCode, TileCode],
   ): void {
     const room = this.getRoom(roomCode);
@@ -1201,7 +1254,10 @@ export class RoomManager {
     const seat = room.seats.find((s) => s.userId === userId);
     if (!seat) return;
     const allowed = room.pendingReactions.get(seat.seatIndex);
-    if (!allowed) return;
+    if (!allowed || room.submittedReactions.has(seat.seatIndex)) return;
+    if (!['pass', 'hu', 'gang', 'kai_shai', 'chi', 'peng'].includes(action)) return;
+    if (seat.isKaiShaiLocked && action !== 'hu' && action !== 'pass') return;
+    if (action === 'kai_shai' && !allowed.canKaiShai) return;
 
     if (action === 'hu' && !allowed.canHu) return;
     if (action === 'gang' && !allowed.canGang) return;
@@ -1216,11 +1272,14 @@ export class RoomManager {
 
     room.submittedReactions.set(seat.seatIndex, { seat: seat.seatIndex, action, chiPair });
 
-    if (room.submittedReactions.size >= room.pendingReactions.size) {
+    const hasWin = [...room.submittedReactions.values()].some(c => c.action === 'hu');
+    const waitingForHu = [...room.pendingReactions].some(([idx, r]) => r.canHu && !room.submittedReactions.has(idx));
+    if (room.submittedReactions.size === room.pendingReactions.size || (hasWin && !waitingForHu)) {
       this.resolveReactions(room);
-    }
+    } else this.broadcastState(room);
   }
 
+  /** 收齐响应再按胡、杠、碰、吃执行，提交先后不影响优先级。 */
   private resolveReactions(room: InternalRoom): void {
     // Strict re-entrancy guard so timers/disconnects can NEVER double-apply melds or duplicate tiles!
     if (room.phase !== 'playing' || room.turnPhase !== 'react') return;
@@ -1236,24 +1295,19 @@ export class RoomManager {
 
     const fromSeat = room.pendingBuGang?.seat ?? room.lastDiscard?.seat ?? 0;
 
-    // Priority 1: Hu (closest seat clockwise from discarder wins tie)
-    const huChoices = choices.filter((c) => c.action === 'hu');
-    if (huChoices.length > 0) {
+    const huChoices = choices.filter(c => c.action === 'hu' && pendingSnapshot.get(c.seat)?.canHu);
+    if (huChoices.length) {
       huChoices.sort((a, b) => ((a.seat - fromSeat + 4) % 4) - ((b.seat - fromSeat + 4) % 4));
-      const winner = huChoices[0];
-      const winnerPending = pendingSnapshot.get(winner.seat);
-      const tile = room.pendingBuGang?.tile ?? winnerPending?.discardedTile ?? room.lastDiscard!.tile;
-      const isQiangGang = Boolean(room.pendingBuGang);
-      room.pendingBuGang = null;
-      this.finalizeWin(room, winner.seat, fromSeat, tile, false, isQiangGang);
+      const claims = huChoices.map(c => ({ seat: c.seat, tile: pendingSnapshot.get(c.seat)!.discardedTile }));
+      this.finalizeWin(room, claims, fromSeat, room.pendingBuGang ? 'rob' : 'discard');
       return;
     }
 
     // If we were waiting for 抢杠胡 on a Bu-Gang and everyone passed -> complete the Bu-Gang!
     if (room.pendingBuGang) {
-      const { seat, tile } = room.pendingBuGang;
+      const { seat, tile, kaiShai } = room.pendingBuGang;
       room.pendingBuGang = null;
-      this.completeBuGang(room, seat, tile);
+      this.completeBuGang(room, seat, tile, kaiShai);
       return;
     }
 
@@ -1261,33 +1315,35 @@ export class RoomManager {
     const fromDiscards = room.seats[fromSeat].discards;
     const hasDiscardTop = fromDiscards.length > 0 && fromDiscards[fromDiscards.length - 1] === tile;
 
-    // Priority 2: Gang
-    const gangChoice = choices.find((c) => c.action === 'gang');
+    // 胡牌优先，其次依次处理杠、碰、吃。
+    const gangChoice = choices.find(c => c.action === 'gang' || c.action === 'kai_shai');
     if (gangChoice && room.wall.length > 1 && hasDiscardTop) {
       const actor = room.seats[gangChoice.seat];
-      if (canMingGang(actor.hand, tile)) {
+      const kaiShai = gangChoice.action === 'kai_shai';
+      if (!actor.isKaiShaiLocked && canMingGang(actor.hand, tile) &&
+          (!kaiShai || canKaiShai(actor.hand, null, actor.melds, tile, 'ming_gang'))) {
         this.removeTiles(actor.hand, [tile, tile, tile]);
         fromDiscards.pop();
+        room.lastDiscard = null;
         actor.melds.push({ type: 'ming_gang', tiles: [tile, tile, tile, tile], fromSeat });
         actor.hadFirstTurn = true;
-        room.lastDiscardWasGangBuZhang = false;
-        room.lastDiscardBatch = [];
-        this.executeGangReplacementDraw(room, actor.seatIndex, '明杠', tile, fromSeat);
+
+        this.executeGangReplacementDraw(room, actor.seatIndex, '明杠', tile, kaiShai, fromSeat);
         return;
       }
     }
 
-    // Priority 3: Peng
+    // 执行碰牌。
     const pengChoice = choices.find((c) => c.action === 'peng');
     if (pengChoice && hasDiscardTop) {
       const actor = room.seats[pengChoice.seat];
-      if (canPeng(actor.hand, tile)) {
+      if (!actor.isKaiShaiLocked && canPeng(actor.hand, tile)) {
         this.removeTiles(actor.hand, [tile, tile]);
         fromDiscards.pop();
+        room.lastDiscard = null;
         actor.melds.push({ type: 'peng', tiles: [tile, tile, tile], fromSeat });
         actor.hadFirstTurn = true;
-        room.lastDiscardWasGangBuZhang = false;
-        room.lastDiscardBatch = [];
+
         room.currentTurnSeat = actor.seatIndex;
         this.setAnim(room, 'peng', actor.seatIndex, fromSeat, tile, '碰');
         this.beginDiscardPhase(room);
@@ -1295,19 +1351,19 @@ export class RoomManager {
       }
     }
 
-    // Priority 4: Chi
+    // 执行吃牌。
     const chiChoice = choices.find((c) => c.action === 'chi' && c.chiPair);
     if (chiChoice && chiChoice.chiPair && hasDiscardTop) {
       const actor = room.seats[chiChoice.seat];
       const [c0, c1] = chiChoice.chiPair;
-      if (actor.hand.includes(c0) && actor.hand.includes(c1)) {
+      if (!actor.isKaiShaiLocked && actor.hand.includes(c0) && actor.hand.includes(c1)) {
         this.removeTiles(actor.hand, chiChoice.chiPair);
         fromDiscards.pop();
+        room.lastDiscard = null;
         const meldTiles = sortTiles([c0, c1, tile]);
         actor.melds.push({ type: 'chi', tiles: meldTiles, fromSeat });
         actor.hadFirstTurn = true;
-        room.lastDiscardWasGangBuZhang = false;
-        room.lastDiscardBatch = [];
+
         room.currentTurnSeat = actor.seatIndex;
         this.setAnim(room, 'chi', actor.seatIndex, fromSeat, tile, '吃');
         this.beginDiscardPhase(room);
@@ -1319,14 +1375,18 @@ export class RoomManager {
     this.advanceToNextDraw(room, (fromSeat + 1) % 4);
   }
 
+  /** 杠牌确认前检查锁定、听牌资格和可抢杠的玩家。 */
   private executeSelfGang(
     room: InternalRoom,
     seatIdx: number,
     tile: TileCode,
     type: 'an_gang' | 'bu_gang',
+    kaiShai: boolean,
   ): boolean {
     const seat = room.seats[seatIdx];
-    if (seat.mustDiscardDrawnTile) return false;
+    const opts = this.computeSelfActions(room, seatIdx);
+    if (!opts || seat.isKaiShaiLocked || seat.gangRevealTiles.length) return false;
+    if (kaiShai && !opts.kaiShaiTiles.includes(tile)) return false;
     const full = this.getFullHand(seat);
 
     if (type === 'an_gang') {
@@ -1340,8 +1400,8 @@ export class RoomManager {
       seat.hand = sortTiles(seat.hand);
       seat.melds.push({ type: 'an_gang', tiles: [tile, tile, tile, tile] });
       seat.hadFirstTurn = true;
-      room.lastDiscardWasGangBuZhang = false;
-      this.executeGangReplacementDraw(room, seatIdx, '暗杠', tile);
+
+      this.executeGangReplacementDraw(room, seatIdx, '暗杠', tile, kaiShai);
       return true;
     }
 
@@ -1373,15 +1433,16 @@ export class RoomManager {
     }
 
     if (room.pendingReactions.size > 0) {
-      room.pendingBuGang = { seat: seatIdx, tile };
+      room.pendingBuGang = { seat: seatIdx, tile, kaiShai };
       this.beginReactPhase(room);
     } else {
-      this.completeBuGang(room, seatIdx, tile);
+      this.completeBuGang(room, seatIdx, tile, kaiShai);
     }
     return true;
   }
 
-  private completeBuGang(room: InternalRoom, seatIdx: number, tile: TileCode): void {
+  /** 抢杠响应结束后才将碰升级为杠。 */
+  private completeBuGang(room: InternalRoom, seatIdx: number, tile: TileCode, kaiShai: boolean): void {
     const seat = room.seats[seatIdx];
     if (seat.drawnTile === tile) {
       seat.drawnTile = null;
@@ -1399,225 +1460,181 @@ export class RoomManager {
       meld.type = 'bu_gang';
       meld.tiles = [tile, tile, tile, tile];
     }
-    room.lastDiscardWasGangBuZhang = false;
-    this.executeGangReplacementDraw(room, seatIdx, '补杠', tile);
+
+    seat.hadFirstTurn = true;
+    this.executeGangReplacementDraw(room, seatIdx, '补杠', tile, kaiShai);
   }
 
-  /**
-   * 长沙麻将「听牌才能掷骰 + 开杠掷骰摸 4 张」流程：
-   * - 已听牌：掷两枚骰子，按点数之和从非海底牌墙末尾倒数连续摸取最多 4 张；任意 1 张能胡算「杠上开花（大胡）」，都没胡不准换手牌、必须全部打出，点炮算「杠上炮（大胡）」。
-   * - 未听牌：禁止掷骰，直接从非海底牌墙末尾固定补 1 张；补张胡牌算「自摸」，不能胡必须打出该补张牌。
-   */
+  /** 副露确定后才取牌。补张进入摸牌槽，开骰亮牌始终与手牌分离。 */
   private executeGangReplacementDraw(
-    room: InternalRoom,
-    seatIdx: number,
-    gangLabel: string,
-    gangTile: TileCode,
-    fromSeat?: number,
+    room: InternalRoom, seatIdx: number, gangLabel: string, gangTile: TileCode,
+    kaiShai: boolean, fromSeat?: number,
   ): void {
     const seat = room.seats[seatIdx];
-    const isTing = calculateTingInfo(seat.hand, seat.melds, [], room.settings.kamoMode).length > 0;
-    const diceRoll: [number, number] | undefined = isTing
-      ? [crypto.randomInt(1, 7), crypto.randomInt(1, 7)]
-      : undefined;
+    const dice: [number, number] | undefined = kaiShai ? [crypto.randomInt(1, 7), crypto.randomInt(1, 7)] : undefined;
+    const draw = drawGangReplacementTiles(room.wall, kaiShai, dice, room.wallSlots);
+    if (!draw) throw new Error('杠牌时墙牌数量或槽位异常');
 
-    const drawRes = drawGangReplacementTiles(room.wall, isTing, diceRoll, 4);
-    if (!drawRes || drawRes.tiles.length === 0) {
-      this.finalizeDrawRound(room);
+    room.wall = draw.remainingWall;
+    room.wallSlots = draw.remainingSlots;
+    room.currentTurnSeat = seatIdx;
+    if (dice) room.dice = dice;
+    seat.drawnTile = kaiShai ? null : draw.tiles[0];
+    seat.gangRevealTiles = kaiShai ? draw.tiles : [];
+    const label = dice
+      ? `${gangLabel} · 开骰 ${dice.join('+')} · ${draw.tiles.length ? '倒数第' + draw.distance + '墩' : '跳过'} · 亮${draw.tiles.length}张`
+      : `${gangLabel} · 补张`;
+    this.setAnim(room, 'gang', seatIdx, fromSeat, gangTile, label, {
+      gangTiles: seat.gangRevealTiles, dice, wallSlots: draw.pickedSlots,
+    });
+
+    // 无可胡牌立即落河，零张仍锁定并顺延。可胡时才停下来询问。
+    if (kaiShai && !this.findBestGangRevealHu(room, seat)) {
+      room.turnPhase = 'discard';
+      if (draw.tiles.length) this.executeDiscardGangReveal(room, seatIdx);
+      else {
+        seat.isKaiShaiLocked = true;
+        this.advanceToNextDraw(room, (seatIdx + 1) % 4);
+      }
       return;
     }
-
-    room.wall = drawRes.remainingWall;
-    if (drawRes.rolledDice) {
-      room.dice = drawRes.rolledDice;
-    }
-
-    if (isTing) {
-      seat.drawnTile = null;
-      seat.gangRevealTiles = drawRes.tiles;
-      seat.mustDiscardDrawnTile = true;
-      room.justGanged = true;
-    } else {
-      seat.drawnTile = drawRes.tiles[0];
-      seat.gangRevealTiles = [];
-      seat.mustDiscardDrawnTile = true;
-      // 未听牌固定末尾补 1 张胡牌算自摸，不算杠上开花
-      room.justGanged = false;
-    }
-    room.currentTurnSeat = seatIdx;
-
-    const label = drawRes.rolledDice
-      ? `${gangLabel} · 听牌掷骰 ${drawRes.rolledDice[0]}+${drawRes.rolledDice[1]}=${drawRes.rolledDice[0] + drawRes.rolledDice[1]} 摸${drawRes.tiles.length}张`
-      : `${gangLabel} · 未听牌不掷骰 末尾补1张`;
-
-    this.setAnim(room, 'gang', seatIdx, fromSeat, gangTile, label, {
-      gangTiles: drawRes.tiles,
-      dice: drawRes.rolledDice ?? undefined,
-    });
     this.beginDiscardPhase(room);
   }
 
+  /** 胡牌请求再次通过服务端校验，过胡后同一摸牌不能再胡。 */
   private executeSelfHu(room: InternalRoom, seatIdx: number): boolean {
+    const opts = this.computeSelfActions(room, seatIdx);
+    if (!opts?.canHu) return false;
     const seat = room.seats[seatIdx];
-
-    // 已听牌开杠摸出的 4 张补张牌胡牌（杠上开花）
-    if (seat.gangRevealTiles.length > 0) {
-      const best = this.findBestGangRevealHu(room, seat);
-      if (!best) return false;
-      const idx = seat.gangRevealTiles.indexOf(best.tile);
-      if (idx !== -1) seat.gangRevealTiles.splice(idx, 1);
-      seat.drawnTile = best.tile;
-      seat.mustDiscardDrawnTile = false;
-      this.finalizeWin(room, seatIdx, null, best.tile, true, false);
-      return true;
-    }
-
-    const full = this.getFullHand(seat);
-    const canSelfDrawNow = seat.drawnTile !== null;
-    const isAll258Now = hasJiangJiangHu(full, seat.melds);
-    if (!canSelfDrawNow && !isAll258Now) return false;
-
-    const winningTile = seat.drawnTile ?? full[full.length - 1];
-    const isTianHu = canSelfDrawNow && !seat.hadFirstTurn && seatIdx === room.dealerSeat && seat.melds.length === 0;
-    const isHaiDi = canSelfDrawNow && room.wall.length === 0;
-
-    const huRes = evaluateHu(full, seat.melds, {
-      isSelfDraw: true,
-      kamoMode: room.settings.kamoMode,
-      isGangShangKaiHua: canSelfDrawNow && room.justGanged,
-      isHaiDi,
-      isTianHu,
-    });
-    if (!huRes.canHu) return false;
-    this.finalizeWin(room, seatIdx, null, winningTile, true, false);
+    const tile = opts.gangHuTile ?? seat.drawnTile ?? seat.hand[seat.hand.length - 1];
+    this.finalizeWin(room, [{ seat: seatIdx, tile }], null, opts.gangHuTile !== undefined ? 'flower' : 'self');
     return true;
   }
 
+  /** 只在准备抓下一张时进入海底，先结清上一张的所有响应。 */
   private advanceToNextDraw(room: InternalRoom, nextSeat: number): void {
-    this.drawTileForSeat(room, nextSeat, false);
-  }
-
-  private drawTileForSeat(room: InternalRoom, seatIdx: number, fromBack: boolean): void {
-    if (room.wall.length === 0) {
-      this.finalizeDrawRound(room);
-      return;
+    if (!room.wall.length) return this.finalizeDrawRound(room);
+    if (room.wall.length > 1) return this.drawTileForSeat(room, nextSeat);
+    room.seaQueue = [];
+    for (let offset = 0; offset < 4; offset++) {
+      const idx = (nextSeat + offset) % 4;
+      const seat = room.seats[idx];
+      if (isTing(seat.hand, seat.melds)) room.seaQueue.push(idx);
     }
-    const tile = fromBack ? room.wall.pop()! : room.wall.shift()!;
-    const seat = room.seats[seatIdx];
-    seat.drawnTile = tile;
-    seat.gangRevealTiles = [];
-    seat.mustDiscardDrawnTile = false;
-    room.lastDiscardWasGangBuZhang = false;
-    room.lastDiscardBatch = [];
-    room.currentTurnSeat = seatIdx;
-    this.setAnim(room, 'draw', seatIdx, undefined, tile);
-    this.beginDiscardPhase(room);
+    this.askSea(room);
   }
 
-  private finalizeWin(
-    room: InternalRoom,
-    winnerSeat: number,
-    loserSeat: number | null,
-    winningTile: TileCode,
-    isSelfDraw: boolean,
-    isQiangGangHu: boolean,
-  ): void {
+  /** 海底按逆时针每位听牌者只问一次。玩家超时跳过，电脑默认摸。 */
+  private askSea(room: InternalRoom): void {
     if (room.turnTimer) clearTimeout(room.turnTimer);
     if (room.aiTimer) clearTimeout(room.aiTimer);
-    room.turnTimer = null;
-    room.aiTimer = null;
+    if (!room.seaQueue.length) return this.finalizeDrawRound(room);
+    room.turnPhase = 'haidi';
+    room.currentTurnSeat = room.seaQueue[0];
+    room.turnStartedAt = Date.now();
+    room.turnDurationSec = REACT_TIMEOUT_SEC;
+    room.turnDeadline = room.turnStartedAt + REACT_TIMEOUT_SEC * 1000;
+    const id = ++room.turnId;
+    const seat = room.seats[room.currentTurnSeat];
+    room.turnTimer = setTimeout(() => {
+      if (room.turnId === id) this.answerSea(room, seat.isAI);
+    }, seat.isAI ? 650 : REACT_TIMEOUT_SEC * 1000);
+    this.broadcastState(room);
+  }
 
-    const winner = room.seats[winnerSeat];
+  /** 阶段、听牌资格和墙长同时满足才能取走海底。 */
+  private answerSea(room: InternalRoom, draw: boolean): void {
+    if (room.phase !== 'playing' || room.turnPhase !== 'haidi' || room.wall.length !== 1) return;
+    const seat = room.seats[room.currentTurnSeat];
+    if (room.seaQueue[0] !== seat.seatIndex) return;
+    room.seaQueue.shift();
+    if (!draw || !isTing(seat.hand, seat.melds)) return this.askSea(room);
+    room.seaTile = room.wall[0];
+    this.drawTileForSeat(room, seat.seatIndex);
+  }
 
-    // STRICT 108-TILE CONSERVATION FIX:
-    // Transfer winningTile cleanly out of loser's discard river (抓炮/杠上炮) or loser's hand (抢杠胡)
-    // into winner.drawnTile so there are NEVER 5 copies of any tile on screen or in settlement!
-    if (!isSelfDraw && loserSeat !== null) {
-      const loser = room.seats[loserSeat];
-      if (isQiangGangHu) {
-        if (loser.drawnTile === winningTile) {
-          loser.drawnTile = null;
-        } else {
-          const hIdx = loser.hand.indexOf(winningTile);
-          if (hIdx !== -1) loser.hand.splice(hIdx, 1);
-        }
-      } else {
-        const dIdx = loser.discards.lastIndexOf(winningTile);
-        if (dIdx !== -1) loser.discards.splice(dIdx, 1);
-      }
-      winner.drawnTile = winningTile;
+  /** 同步移除墙头牌码和槽位，强制摸切的玩家只有胡牌时才需等待选择。 */
+  private drawTileForSeat(room: InternalRoom, seatIdx: number): void {
+    const seat = room.seats[seatIdx];
+    seat.drawnTile = room.wall.shift()!;
+    const slot = room.wallSlots.shift()!;
+    room.currentTurnSeat = seatIdx;
+    this.setAnim(room, 'draw', seatIdx, undefined, seat.drawnTile, undefined, { wallSlots: [slot] });
+    this.beginDiscardPhase(room);
+    if ((room.seaTile !== undefined || seat.isKaiShaiLocked) && !this.computeSelfActions(room, seatIdx)?.canHu) {
+      const id = room.turnId;
+      // 留出飞牌动画时间，旧定时器不得推进新回合。
+      if (room.aiTimer) clearTimeout(room.aiTimer);
+      room.aiTimer = setTimeout(() => {
+        if (room.turnId === id && seat.drawnTile !== null) this.executeDiscard(room, seatIdx, seat.drawnTile);
+      }, 750);
+    }
+  }
+
+  /** 每位赢家独立验牌和定位鸟牌，再一次性入账。一炮多响只引用同一张实体弃牌。 */
+  private finalizeWin(
+    room: InternalRoom, claims: { seat: number; tile: TileCode }[], loserSeat: number | null,
+    source: 'self' | 'flower' | 'discard' | 'rob',
+  ): void {
+    const isSelfDraw = loserSeat === null;
+    const wins: WinDetail[] = [];
+    const deltas: WinDetail['scoreDeltas'] = [0, 0, 0, 0];
+    for (const { seat, tile } of claims) {
+      const winner = room.seats[seat];
+      const full = source === 'self' ? this.getFullHand(winner) : [...winner.hand, tile];
+      const hu = evaluateHu(full, winner.melds, {
+        isSelfDraw, kamoMode: room.settings.kamoMode,
+        isGangShangKaiHua: source === 'flower',
+        isGangShangPao: source === 'discard' && !!room.lastDiscard?.dice,
+        isQiangGangHu: source === 'rob',
+        isHaiDi: room.seaTile !== undefined,
+        isTianHu: source === 'self' && !winner.hadFirstTurn && seat === room.dealerSeat && !winner.melds.length,
+        isDiHu: source === 'discard' && !room.lastDiscard?.dice && !winner.hadFirstTurn && !winner.melds.length && room.wall.length >= 52,
+      });
+      if (!hu.canHu) throw new Error('胡牌请求与结算牌型不一致');
+      const birds = evaluateZhaNiao(room.wall, room.settings.birdCount, seat, room.seaTile);
+      const scoreDeltas = scoreBirds(hu.multiplier, seat, loserSeat, birds);
+      wins.push({ winnerSeat: seat, winningTile: tile, fanNames: hu.fanNames, basePoints: hu.multiplier, birds, scoreDeltas });
+      for (let i = 0; i < 4; i++) deltas[i] += scoreDeltas[i];
     }
 
-    const fullHand = this.getFullHand(winner);
-    const isTianHu = isSelfDraw && !winner.hadFirstTurn && winnerSeat === room.dealerSeat && winner.melds.length === 0;
-    const isDiHu = !isSelfDraw && !winner.hadFirstTurn && winner.melds.length === 0 && room.wall.length >= 52;
-    const isHaiDi = room.wall.length === 0;
-    const isGangShangPao = !isSelfDraw && !isQiangGangHu && room.lastDiscardWasGangBuZhang;
-
-    const huRes = evaluateHu(fullHand, winner.melds, {
-      isSelfDraw,
-      kamoMode: room.settings.kamoMode,
-      isGangShangKaiHua: isSelfDraw && room.justGanged,
-      isGangShangPao,
-      isQiangGangHu,
-      isHaiDi,
-      isTianHu,
-      isDiHu,
-    });
-
-    const { birds, hits } = evaluateZhaNiao(room.wall, room.settings.birdCount);
-    const basePoints = huRes.multiplier;
-    const birdFactor = 1 + hits; // Changsha bird multiplier / bonus per hit
-
-    const deltas: [number, number, number, number] = [0, 0, 0, 0];
-    if (isSelfDraw) {
-      const perLoser = basePoints * birdFactor;
-      for (let i = 0; i < 4; i++) {
-        if (i === winnerSeat) deltas[i] = perLoser * 3;
-        else deltas[i] = -perLoser;
-      }
-    } else if (loserSeat !== null) {
-      const total = basePoints * birdFactor * (huRes.isDaHu ? 2 : 1);
-      deltas[winnerSeat] = total;
-      deltas[loserSeat] = -total;
-    }
-
+    if (room.turnTimer) clearTimeout(room.turnTimer);
+    if (room.aiTimer) clearTimeout(room.aiTimer);
+    room.pendingBuGang = null;
+    room.phase = 'round_end';
+    const first = wins[0];
+    room.dealerSeat = first.winnerSeat;
     for (let i = 0; i < 4; i++) {
-      room.seats[i].score += deltas[i];
-      const uid = room.seats[i].userId;
-      if (uid && !room.seats[i].isAI) {
-        teahouseStore.recordRoundStats(uid, {
-          won: i === winnerSeat,
-          daHu: i === winnerSeat && huRes.isDaHu,
-          scoreDelta: deltas[i],
+      const player = room.seats[i];
+      const win = wins.find(w => w.winnerSeat === i);
+      player.score += deltas[i];
+      if (player.userId && !player.isAI) {
+        teahouseStore.recordRoundStats(player.userId, {
+          won: !!win, daHu: !!win && win.basePoints > 1, scoreDelta: deltas[i],
         });
       }
     }
 
-    room.phase = 'round_end';
-    room.dealerSeat = winnerSeat; // Winner becomes next dealer in Changsha Mahjong
+    // 结算展示虚拟胡牌手牌，不从牌河重复搬运同一张牌。
     room.settlement = {
-      winnerSeat,
-      loserSeat,
-      isSelfDraw,
-      winningTile,
-      fanNames: huRes.fanNames,
-      isDaHu: huRes.isDaHu,
-      basePoints,
-      birds,
-      birdHits: hits,
+      ...first, wins, loserSeat, isSelfDraw, isDaHu: first.basePoints > 1,
+      birdHits: first.birds.reduce((sum, bird) => sum + bird.times, 0),
       scoreDeltas: deltas,
-      allHands: room.seats.map((s, idx) =>
-        idx === winnerSeat ? sortTiles(fullHand) : sortTiles(this.getFullHand(s)),
-      ),
-      allMelds: room.seats.map((s) => s.melds),
+      allHands: room.seats.map((s, i) => {
+        const win = wins.find(w => w.winnerSeat === i);
+        return sortTiles(win && source !== 'self' ? [...s.hand, win.winningTile] : this.getFullHand(s));
+      }),
+      allMelds: room.seats.map(s => s.melds),
       qishouRecords: room.qishouRecords,
       isMatchOver: room.roundNumber >= room.settings.totalRounds,
     };
-    this.setAnim(room, 'hu', winnerSeat, loserSeat ?? undefined, winningTile, huRes.fanNames.join(' · '));
+    for (const win of wins) {
+      this.setAnim(room, 'hu', win.winnerSeat, loserSeat ?? undefined, win.winningTile, win.fanNames.join(' · '));
+    }
     this.broadcastState(room);
   }
 
+  /** 海底放弃或无人和牌后结束本局。 */
   private finalizeDrawRound(room: InternalRoom): void {
     if (room.turnTimer) clearTimeout(room.turnTimer);
     if (room.aiTimer) clearTimeout(room.aiTimer);
@@ -1625,6 +1642,7 @@ export class RoomManager {
     room.phase = 'round_end';
     room.dealerSeat = (room.dealerSeat + 1) % 4;
     room.settlement = {
+      wins: [],
       winnerSeat: null,
       loserSeat: null,
       isSelfDraw: false,
@@ -1874,6 +1892,7 @@ export class RoomManager {
 
   // ==================== SNAPSHOT BUILDING & BROADCASTING ====================
 
+  /** 快照只公开墙牌槽号，过滤其他玩家的暗牌和已提交的响应。 */
   buildSnapshotForUser(room: InternalRoom, userId: string): RoomStateSnapshot {
     const playerSeatObj = room.seats.find((s) => s.userId === userId);
     const viewerRole: 'player' | 'spectator' = playerSeatObj ? 'player' : 'spectator';
@@ -1907,13 +1926,14 @@ export class RoomManager {
         melds: s.melds,
         discards: s.discards,
         qishouDeclared: s.qishouDeclared,
-        mustDiscardDrawnTile: reveal ? s.mustDiscardDrawnTile : false,
+        isKaiShaiLocked: s.isKaiShaiLocked,
+        mustDiscardDrawnTile: s.isKaiShaiLocked || (room.seaTile !== undefined && s.drawnTile !== null),
         gangRevealTiles: s.gangRevealTiles.length > 0 ? [...s.gangRevealTiles] : undefined,
       };
     });
 
     const myReaction =
-      viewerRole === 'player' && room.turnPhase === 'react'
+      viewerRole === 'player' && room.turnPhase === 'react' && !room.submittedReactions.has(viewerSeat)
         ? room.pendingReactions.get(viewerSeat) ?? null
         : null;
 
@@ -1931,6 +1951,8 @@ export class RoomManager {
       dealerSeat: room.dealerSeat,
       dice: room.dice,
       wallRemaining: room.wall.length,
+      wallSlots: room.wallSlots,
+      turnId: room.turnId,
       totalWall: room.totalWall,
       currentTurnSeat: room.currentTurnSeat,
       turnPhase: room.turnPhase,
@@ -1943,7 +1965,8 @@ export class RoomManager {
       myReaction,
       mySelfActions,
       lastDiscard: room.lastDiscard,
-      lastAnim: room.lastAnim,
+      lastAnim: room.lastAnim?.type === 'draw' && !players[room.lastAnim.seat].hand
+        ? { ...room.lastAnim, tile: undefined } : room.lastAnim,
       settlement: room.settlement,
     };
   }

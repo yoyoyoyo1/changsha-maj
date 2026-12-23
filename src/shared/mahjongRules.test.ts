@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   createShuffledDeck,
-  drawGangReplacementTile,
-  drawGangReplacementTiles,
+  scoreBirds,
+  canKaiShai,
   validateTileConservation,
   evaluateHu,
   evaluateQishouHu,
@@ -17,6 +17,7 @@ import {
   hasJiangJiangHu,
   TOTAL_TILES,
 } from './mahjongRules';
+import { drawGangReplacementTiles, openWall, dealOpening } from './wall.ts';
 import type { Meld } from './types';
 
 // Tile codes:
@@ -139,10 +140,9 @@ test('Chi, Peng, MingGang, Zha-Niao and AI discard work accurately', () => {
   assert.equal(canMingGang(hand, 10), true);
   assert.equal(canPeng(hand, 0), false);
 
-  // Zha-Niao: 1万(0)=hit, 5条(13)=hit, 9筒(26)=hit, 3万(2)=miss
-  const { birds, hits } = evaluateZhaNiao([0, 13, 26, 2, 5], 4);
-  assert.equal(birds.length, 4);
-  assert.equal(hits, 3);
+  const birds = evaluateZhaNiao([0, 13, 26, 2, 5], 4, 0);
+  assert.deepEqual(birds.map(b => b.targetSeat), [0, 0, 0, 2]);
+  assert.deepEqual(scoreBirds(1, 0, null, birds), [32, -8, -16, -8]);
 
   // AI discard on 14 tiles returns a tile in hand
   const hand14 = [0, 1, 2, 3, 4, 5, 9, 10, 11, 21, 22, 4, 4, 17];
@@ -278,62 +278,58 @@ test('All Da-Hu patterns (全球人, 杠上开花, 抢杠胡, 海底捞月, 天�
   assert.ok(gsp.fanNames.includes('杠上炮'));
 });
 
-test('Changsha Mahjong Ting-dice gang replacement rule (听牌才能掷骰 + 保留海底牌)', () => {
-  // Wall of 10 tiles; index 9 (tile 26 = 9筒) is the reserved final HaiDi tile
-  const wall = [0, 1, 2, 3, 4, 5, 6, 7, 8, 26];
-
-  // 1. 未听牌: CANNOT roll dice -> rolledDice is null, draws fixed tail of non-HaiDi pool (index 8 -> tile 8), HaiDi preserved!
-  const nonTingRes = drawGangReplacementTile(wall, false, [3, 4]);
-  assert.ok(nonTingRes);
-  assert.equal(nonTingRes.rolledDice, null);
-  assert.equal(nonTingRes.tile, 8);
-  assert.equal(nonTingRes.pickedIndex, 8);
-  assert.equal(nonTingRes.remainingWall.length, 9);
-  assert.equal(nonTingRes.remainingWall[nonTingRes.remainingWall.length - 1], 26); // HaiDi preserved!
-
-  // 2. 已听牌: CAN roll dice -> sum = 2+3 = 5 -> counts back 5 from non-HaiDi tail (index 8 - 4 = 4 -> tile 4), HaiDi preserved!
-  const tingRes = drawGangReplacementTile(wall, true, [2, 3]);
-  assert.ok(tingRes);
-  assert.deepEqual(tingRes.rolledDice, [2, 3]);
-  assert.equal(tingRes.tile, 4);
-  assert.equal(tingRes.pickedIndex, 4);
-  assert.equal(tingRes.remainingWall.length, 9);
-  assert.equal(tingRes.remainingWall[tingRes.remainingWall.length - 1], 26); // HaiDi preserved!
-
-  // 3. Only 1 HaiDi tile left -> returns null so HaiDi tile is NEVER consumed by gang replacement!
-  assert.equal(drawGangReplacementTile([26], true, [1, 1]), null);
-  assert.equal(drawGangReplacementTile([26], false), null);
-  assert.equal(drawGangReplacementTile([], true, [2, 2]), null);
+test('开门后顺时针先上后下，庄家跳抓，尾部补牌不移动墙头', () => {
+  for (let dealer = 0; dealer < 4; dealer++) {
+    const slots = openWall(dealer, [3, 4]);
+    assert.equal(new Set(slots).size, 108);
+    assert.equal(slots[0] % 2, 0);
+    for (let i = 1; i < 108; i++) assert.equal(slots[i], (slots[i - 1] + 1) % 108);
+    const deal = dealOpening(slots, dealer);
+    assert.deepEqual(deal.hands[dealer].slice(0, 4), slots.slice(0, 4));
+    assert.equal(deal.hands[(dealer + 1) % 4][0], slots[4]);
+    assert.equal(deal.drawnTile, slots[52]);
+    const tail = drawGangReplacementTiles(deal.wall, false, undefined, slots.slice(53))!;
+    assert.deepEqual(tail.pickedSlots, [slots[106]]);
+    assert.equal(tail.remainingSlots[0], slots[53]);
+    assert.equal(tail.remainingSlots.at(-1), slots[107]);
+    assert.deepEqual(tail.remainingSlots, tail.remainingWall);
+  }
 });
 
-test('Changsha Mahjong 4-tile Ting gang dice draw (开杠掷骰摸 4 张 + 保留海底牌 + 牌数守恒)', () => {
-  // Wall of 10 tiles; index 9 (tile 26 = 9筒) is the reserved final HaiDi tile
-  const wall = [0, 1, 2, 3, 4, 5, 6, 7, 8, 26];
+test('开骰按墩定位，短墙改小点数，允许零至三张，保留海底', () => {
+  const wall = Array.from({ length: 16 }, (_, i) => i);
+  assert.deepEqual(drawGangReplacementTiles(wall, true, [3,4])!.tiles, [2,3,0,1]);
+  const short = drawGangReplacementTiles(wall.slice(0, 10), true, [3,4])!;
+  assert.equal(short.distance, 3);
+  assert.deepEqual(short.tiles, [4,5,2,3]);
+  assert.deepEqual(short.remainingSlots, [0,1,6,7,8,9]);
+  for (const [n, dice, count] of [[4,[6,6],0], [2,[1,1],1], [6,[1,2],2], [4,[1,3],3]] as const) {
+    const r = drawGangReplacementTiles(wall.slice(0,n), true, [...dice])!;
+    assert.equal(r.tiles.length, count);
+    assert.equal(r.remainingWall.length, n - count);
+  }
+  assert.equal(drawGangReplacementTiles([1], false), null);
+});
 
-  // 1. 已听牌: rolls dice and draws 4 tiles while preserving final HaiDi tile (26)
-  const ting4 = drawGangReplacementTiles(wall, true, [2, 3], 4);
-  assert.ok(ting4);
-  assert.deepEqual(ting4.rolledDice, [2, 3]);
-  assert.equal(ting4.tiles.length, 4);
-  assert.equal(ting4.remainingWall.length, 6);
-  assert.equal(ting4.remainingWall[ting4.remainingWall.length - 1], 26); // HaiDi preserved!
-  // Conservation check: drawn 4 + remaining 6 == original 10 with exact same multiset
-  assert.deepEqual([...ting4.tiles, ...ting4.remainingWall].sort((a, b) => a - b), [...wall].sort((a, b) => a - b));
+test('开骰必须杠前已听且杠后仍听', () => {
+  const ready = [0,0,0,9,10,11,18,19,20,13,14,4,4];
+  assert.equal(canKaiShai(ready, 0, [], 0, 'an_gang'), true);
+  // 杠前一万兼作顺子，摸进九筒后若暗杠会拆掉听口。
+  const broken = [0,0,0,0,1,2,3,4,5,13,14,7,7];
+  assert.ok(calculateTingInfo(broken, [], [], false).length);
+  assert.equal(canKaiShai(broken, 26, [], 0, 'an_gang'), false);
+  assert.equal(canKaiShai(ready, null, [], 0, 'ming_gang'), true);
+  assert.equal(canKaiShai([0,0,0,0,9,10,11,18,19,20,13,4,4], 14, [], 0, 'an_gang'), false);
+});
 
-  // 2. 已听牌 when only 3 tiles left (2 non-HaiDi + 1 HaiDi): draws 2 and STILL preserves HaiDi!
-  const shortWall = [11, 12, 26];
-  const tingShort = drawGangReplacementTiles(shortWall, true, [4, 5], 4);
-  assert.ok(tingShort);
-  assert.equal(tingShort.tiles.length, 2);
-  assert.deepEqual(tingShort.remainingWall, [26]);
-
-  // 3. 未听牌: cannot roll dice -> draws strictly 1 fixed tile from non-HaiDi tail
-  const nonTing1 = drawGangReplacementTiles(wall, false, [6, 6], 4);
-  assert.ok(nonTing1);
-  assert.equal(nonTing1.rolledDice, null);
-  assert.deepEqual(nonTing1.tiles, [8]);
-  assert.equal(nonTing1.remainingWall.length, 9);
-  assert.equal(nonTing1.remainingWall[nonTing1.remainingWall.length - 1], 26);
+test('海底七条双鸟，各方位与连中按赢家旋转', () => {
+  for (let winner = 0; winner < 4; winner++) {
+    const birds = evaluateZhaNiao([], 0, winner, 15);
+    const delta = scoreBirds(4, winner, null, birds);
+    assert.deepEqual([0,1,2,3].map(i => delta[(winner+i)%4]), [24,-4,-16,-4]);
+    const ranks = evaluateZhaNiao([0,1,2,3,4,5,6,7,8], 9, winner);
+    assert.deepEqual(ranks.map(b => b.targetSeat), [0,1,2,3,0,1,2,3,0].map(i => (winner+i)%4));
+  }
 });
 
 test('validateTileConservation detects 5-copy bugs (e.g. 五张六条) and passes across 50 simulated deals + gang draws', () => {
@@ -371,7 +367,7 @@ test('validateTileConservation detects 5-copy bugs (e.g. 五张六条) and passe
       const seat = turn % 4;
       if (steps % 7 === 0 && wall.length > 5 && hands[seat].length >= 4) {
         // Simulate 4-tile gang reveal + batch discard (no hand swap!)
-        const res = drawGangReplacementTiles(wall, true, [3, 4], 4);
+        const res = drawGangReplacementTiles(wall, true, [3, 4]);
         assert.ok(res);
         wall = res.remainingWall;
         // Reveal 4 tiles -> check conservation while revealed -> discard all 4 -> check again!

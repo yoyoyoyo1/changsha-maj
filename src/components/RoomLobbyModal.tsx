@@ -95,7 +95,7 @@ export const RoomLobbyModal: React.FC<RoomLobbyModalProps> = ({
 
           {/* Bird count */}
           <div>
-            <div className="mb-1.5 text-xs font-semibold text-[#e6c37a]">扎鸟数（1/5/9 中鸟）</div>
+            <div className="mb-1.5 text-xs font-semibold text-[#e6c37a]">抓鸟数（按赢家方位，每中一次翻倍）</div>
             <div className="flex gap-1">
               {([0, 2, 4, 6] as const).map((cnt) => (
                 <button

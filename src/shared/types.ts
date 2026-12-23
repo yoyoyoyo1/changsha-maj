@@ -165,7 +165,11 @@ export interface TingCandidate {
   modeTag: 'self_draw_only' | 'dahu_can_catch' | 'any';
 }
 
+export type SelfAction = 'hu' | 'pass' | 'an_gang' | 'bu_gang' | 'kai_shai' | 'midway_sixi' | 'haidi';
+export type ReactionAction = 'hu' | 'gang' | 'kai_shai' | 'peng' | 'chi' | 'pass';
+
 export interface PendingReaction {
+  canKaiShai?: boolean;
   canHu: boolean;
   huFans?: string[];
   canPeng: boolean;
@@ -182,7 +186,7 @@ export interface SelfActionOptions {
   anGangTiles: TileCode[];
   buGangTiles: TileCode[];
   canMidwaySiXi: boolean;
-  mustDiscardGangReveal?: boolean;
+  kaiShaiTiles: TileCode[];
 }
 
 export interface LastActionAnim {
@@ -191,13 +195,30 @@ export interface LastActionAnim {
   seat: number;
   fromSeat?: number;
   tile?: TileCode;
+  wallSlots?: number[];
   gangTiles?: TileCode[];
   dice?: [number, number];
   label?: string;
   timestamp: number;
 }
 
+export interface Bird {
+  tile: TileCode;
+  targetSeat: number;
+  times: number;
+}
+
+export interface WinDetail {
+  winnerSeat: number;
+  winningTile: TileCode;
+  fanNames: string[];
+  basePoints: number;
+  birds: Bird[];
+  scoreDeltas: [number, number, number, number];
+}
+
 export interface RoundSettlement {
+  wins: WinDetail[];
   winnerSeat: number | null; // null = 荒庄 (draw)
   loserSeat: number | null; // null if self-draw
   isSelfDraw: boolean;
@@ -205,7 +226,7 @@ export interface RoundSettlement {
   fanNames: string[];
   isDaHu: boolean;
   basePoints: number;
-  birds: { tile: TileCode; isHit: boolean }[];
+  birds: Bird[];
   birdHits: number;
   scoreDeltas: [number, number, number, number];
   allHands: TileCode[][];
@@ -230,7 +251,8 @@ export interface ClientPlayerView {
   melds: Meld[];
   discards: TileCode[];
   qishouDeclared: string[];
-  mustDiscardDrawnTile?: boolean;
+  isKaiShaiLocked: boolean;
+  mustDiscardDrawnTile: boolean;
   gangRevealTiles?: TileCode[];
 }
 
@@ -245,9 +267,11 @@ export interface RoomStateSnapshot {
   dealerSeat: number;
   dice: [number, number];
   wallRemaining: number;
+  wallSlots: number[];
+  turnId: number;
   totalWall: number;
   currentTurnSeat: number;
-  turnPhase: 'discard' | 'react';
+  turnPhase: 'discard' | 'react' | 'haidi';
   turnDeadline: number; // epoch ms
   turnDurationSec: number;
   players: ClientPlayerView[];
@@ -256,7 +280,7 @@ export interface RoomStateSnapshot {
   viewerSeat: number; // 0..3 for players, or focused seat for spectator
   myReaction: PendingReaction | null;
   mySelfActions: SelfActionOptions | null;
-  lastDiscard: { seat: number; tile: TileCode } | null;
+  lastDiscard: { seat: number; tile: TileCode; id: number; tiles: TileCode[]; dice?: [number, number] } | null;
   lastAnim: LastActionAnim | null;
   settlement: RoundSettlement | null;
 }

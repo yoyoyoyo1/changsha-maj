@@ -96,7 +96,8 @@ function makeValidProfile(uid: string): Record<string, unknown> {
 }
 
 test('firestore.rules exists and enforces all Eight Pillars & blueprint collections', () => {
-  const rules = fs.readFileSync(RULES_PATH, 'utf-8');
+  // Windows 检出可能采用 CRLF，统一行尾后再逐字检查规则。
+  const rules = fs.readFileSync(RULES_PATH, 'utf-8').replaceAll('\r\n', '\n');
   const bp = JSON.parse(fs.readFileSync(BLUEPRINT_PATH, 'utf-8')) as { firestore: Record<string, unknown> };
   assert.ok(rules.includes("rules_version = '2';"));
   assert.ok(rules.includes('match /{document=**} {\n      allow read, write: if false;'));

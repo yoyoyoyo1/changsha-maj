@@ -10,6 +10,7 @@ const BACK_COLORS: Record<TileBackStyle, { main: string; rim: string; grain: str
   azure: { main: '#2f5c8d', rim: '#24486f', grain: '#3d6ea3' },
 };
 
+/** 绘制带有节纹的竹节，八条复用同一轮廓旋转拼接。 */
 function drawBambooStick(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -17,9 +18,11 @@ function drawBambooStick(
   w: number,
   h: number,
   color: string,
+  angle = 0,
 ): void {
   ctx.save();
   ctx.translate(x, y);
+  ctx.rotate(angle);
   ctx.fillStyle = color;
   ctx.strokeStyle = '#1d2b1f';
   ctx.lineWidth = 2;
@@ -39,6 +42,7 @@ function drawBambooStick(
   ctx.restore();
 }
 
+/** 一条的雀鸟图案。 */
 function drawBirdOneTiao(ctx: CanvasRenderingContext2D, cx: number, cy: number): void {
   ctx.save();
   ctx.translate(cx, cy);
@@ -97,6 +101,7 @@ function drawBirdOneTiao(ctx: CanvasRenderingContext2D, cx: number, cy: number):
   ctx.restore();
 }
 
+/** 绘制筒子同心圆与一筒花心。 */
 function drawTongCircle(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -144,12 +149,18 @@ function drawTongCircle(
   ctx.restore();
 }
 
-function renderTileFaceCanvas(code: TileCode): HTMLCanvasElement {
+const faces = new Map<TileCode, HTMLCanvasElement>();
+
+/** 牌面和放大提示共用高清图，采用两倍像素密度并给左上角留出读数区。 */
+export function renderTileFaceCanvas(code: TileCode): HTMLCanvasElement {
+  const cached = faces.get(code);
+  if (cached) return cached;
   const canvas = document.createElement('canvas');
-  canvas.width = 256;
-  canvas.height = 336;
+  canvas.width = 512;
+  canvas.height = 672;
   const ctx = canvas.getContext('2d')!;
 
+  ctx.scale(2, 2);
   // Matte warm bone-ivory base (non-glaring, easy on the eyes under warm teahouse lights)
   ctx.fillStyle = '#e5decb';
   ctx.fillRect(0, 0, 256, 336);
@@ -208,7 +219,7 @@ function renderTileFaceCanvas(code: TileCode): HTMLCanvasElement {
     } else if (rank === 6) {
       for (const x of [72, 128, 184]) {
         drawBambooStick(ctx, x, 106, 22, 92, green);
-        drawBambooStick(ctx, x, 228, 22, 92, blue);
+        drawBambooStick(ctx, x, 228, 22, 92, green);
       }
     } else if (rank === 7) {
       drawBambooStick(ctx, 128, 76, 22, 72, red);
@@ -217,9 +228,13 @@ function renderTileFaceCanvas(code: TileCode): HTMLCanvasElement {
         drawBambooStick(ctx, x, 256, 22, 74, blue);
       }
     } else if (rank === 8) {
-      for (const x of [66, 108, 148, 190]) {
-        drawBambooStick(ctx, x, 106, 20, 90, green);
-        drawBambooStick(ctx, x, 228, 20, 90, blue);
+      // 上 M 下 W，端点相连，中央留缝。八根竹节全部为翠绿。
+      for (const side of [-1, 1]) {
+        for (let i = 0; i < 4; i++) {
+          const x = 128 + (i - 1.5) * 36;
+          const angle = side * (i % 2 === 0 ? -1 : 1) * Math.atan2(36, 92);
+          drawBambooStick(ctx, x, 172 + side * 64, 21, 113, green, angle);
+        }
       }
     } else {
       for (const x of [72, 128, 184]) {
@@ -282,9 +297,11 @@ function renderTileFaceCanvas(code: TileCode): HTMLCanvasElement {
     }
   }
 
+  faces.set(code, canvas);
   return canvas;
 }
 
+/** 牌背纹样。 */
 function renderTileBackCanvas(style: TileBackStyle): HTMLCanvasElement {
   const c = BACK_COLORS[style];
   const canvas = document.createElement('canvas');

@@ -9,6 +9,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
+    "test": "node --import tsx --test \"src/**/*.test.ts\" \"server/**/*.test.ts\" firestore.rules.test.ts",
     "lint": "tsc --noEmit"
   },
   "dependencies": {

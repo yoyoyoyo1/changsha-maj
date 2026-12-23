@@ -9,6 +9,7 @@ import {
 } from './services/firebaseProfile';
 import { api, createGameWebSocket, getAuthToken, setAuthToken } from './services/api';
 import { MahjongSceneController, type ProjectedLabel } from './engine/mahjongSceneController';
+import { voiceManager } from './engine/VoiceManager';
 import { teahouseAudio } from './engine/audio';
 import { AuthGatePanel } from './components/AuthGatePanel';
 import { CatWorkshopModal } from './components/CatWorkshopModal';
@@ -29,6 +30,7 @@ import type {
   TauntId,
   TileBackStyle,
   TileCode,
+  LastActionAnim,
   UserProfile,
 } from './shared/types';
 import {
@@ -111,7 +113,8 @@ export default function App() {
   const sendWs = useCallback((payload: Record<string, unknown>) => {
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(payload));
+      const isGame = String(payload.type).startsWith('game:');
+      ws.send(JSON.stringify(isGame ? { ...payload, turnId: roomRef.current?.turnId } : payload));
     }
   }, []);
 
@@ -150,6 +153,7 @@ export default function App() {
     });
     sceneRef.current = ctrl;
     return () => {
+      voiceManager.stop();
       ctrl.dispose();
       sceneRef.current = null;
     };
@@ -236,10 +240,15 @@ export default function App() {
           return;
         }
         const type = String(msg.type ?? '');
-        if (type === 'room:state') {
+        if (ws !== wsRef.current) return;
+        if (type === 'game:action') {
+          const action = msg.action as LastActionAnim;
+          voiceManager.play(action);
+          if (action.type === 'gang' && action.dice) sceneRef.current?.rollGangDice(action.dice);
+        } else if (type === 'room:state') {
           const nextState = msg.state as RoomStateSnapshot;
+          if (roomRef.current?.turnId !== nextState.turnId) setSelectedHandKey(null);
           setRoomState(nextState);
-          setSelectedHandKey(null);
           sceneRef.current?.syncRoomState(nextState, userRef.current?.id ?? null);
           if (nextState.viewerRole === 'spectator') {
             setCameraPreset((prev) =>
@@ -363,19 +372,20 @@ export default function App() {
     if (roomState.viewerRole !== 'player') return;
 
     const settlement = roomState.settlement;
-    const roundKey = `${roomState.roomCode}_r${roomState.roundNumber}_${settlement.winnerSeat ?? 'draw'}_${settlement.scoreDeltas.join('_')}`;
+    const roundKey = `${roomState.roomCode}_r${roomState.roundNumber}_t${roomState.turnId}`;
     if (savedRoundKeysRef.current.has(roundKey)) return;
     savedRoundKeysRef.current.add(roundKey);
 
     const mySeat = roomState.viewerSeat;
-    const won = settlement.winnerSeat === mySeat;
-    const daHu = won && settlement.isDaHu;
+    const win = settlement.wins.find(w => w.winnerSeat === mySeat);
+    const won = !!win;
+    const daHu = !!win && win.basePoints > 1;
     const scoreDelta = settlement.scoreDeltas[mySeat] ?? 0;
     const fanSummary =
       settlement.winnerSeat === null
         ? '流局'
         : won
-          ? settlement.fanNames.join('·') || '胡牌'
+          ? win!.fanNames.join('·') || '胡牌'
           : `${roomState.players[settlement.winnerSeat]?.catConfig.name ?? '对手'}胡牌`;
 
     const curStats = userRef.current?.stats ?? {
@@ -452,15 +462,8 @@ export default function App() {
       const myP = rm.players[rm.viewerSeat];
       if (!myP?.hand) return;
 
-      // 开杠掷骰摸出 4 张补张牌期间，禁止切牌/换牌；按 Enter 直接全部打出补张牌
-      if (myP.gangRevealTiles && myP.gangRevealTiles.length > 0) {
-        if (e.code === 'Enter' && rm.turnPhase === 'discard' && rm.currentTurnSeat === rm.viewerSeat) {
-          e.preventDefault();
-          setSelectedHandKey(null);
-          sendWs({ type: 'game:self_action', action: 'discard_gang_reveal' });
-        }
-        return;
-      }
+      // 必须明确选择胡或过，避免按回车时意外放弃。
+      if (rm.mySelfActions?.canHu || myP.gangRevealTiles?.length || myP.isKaiShaiLocked || rm.turnPhase === 'haidi') return;
 
       const keys: string[] =
         myP.mustDiscardDrawnTile && myP.drawnTile !== null
@@ -589,6 +592,7 @@ export default function App() {
       oldWs.onclose = null;
       oldWs.close();
     }
+    voiceManager.stop();
     setRoomState(null);
     setShowPauseModal(false);
     setFightTarget(null);
@@ -983,7 +987,10 @@ export default function App() {
           onSetTileBackStyle={setTileBackStyle}
           onToggleFocusMode={() => setFocusMode((v) => !v)}
           onToggleMute={handleToggleMute}
-          onToggleDialectBubbles={() => setDialectBubblesEnabled((v) => !v)}
+          onToggleDialectBubbles={() => {
+            voiceManager.setDialect(!dialectBubblesEnabled);
+            setDialectBubblesEnabled(!dialectBubblesEnabled);
+          }}
           onOpenPause={() => setShowPauseModal(true)}
           onSelectHandKey={setSelectedHandKey}
           onDiscardTile={(tile) => sendWs({ type: 'game:discard', tile })}
@@ -1031,7 +1038,10 @@ export default function App() {
                 <strong className="text-[#ffe8b3]">其余大胡（均无需 2/5/8 作将）</strong>：七小对、豪华七小对、清一色、碰碰胡、全球人、杠上开花、杠上炮、抢杠胡、海底捞月。
               </div>
               <div>
-                <strong className="text-[#ffe8b3]">平胡与开杠掷骰</strong>：平胡需 2/5/8 作将；支持后杠；已听牌开杠可掷骰摸 4 张（任意一张能胡算杠上开花），开骰没胡不准换牌须全部打出（点炮算杠上炮）；未听牌不掷骰固定末尾补 1 张。
+                <strong className="text-[#ffe8b3]">平胡与杠牌</strong>　平胡需 2、5、8 作将。补张从尾墩摸一张，可换打。杠前后均听牌可开骰，最多亮四张，过胡后整局摸切。
+              </div>
+              <div>
+                <strong className="text-[#ffe8b3]">海底和抓鸟</strong>　仅听牌者可摸海底，海底胡四分，海底牌算两鸟。以赢家为准，159 全家、26 下家、37 对家、48 上家，每中一次翻倍。
               </div>
             </div>
             <div className="space-y-2.5">

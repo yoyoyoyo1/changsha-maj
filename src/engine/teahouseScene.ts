@@ -897,6 +897,11 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
     targetV2: 5,
   };
 
+  // 让点数朝上后再绕世界竖轴偏转，避免顶面随偏角倾斜。
+  d1.rotation.order = d2.rotation.order = 'YXZ';
+  let dialKey = '';
+
+  /** 两枚骰子归位并显示真实点数。 */
   const snapDiceToValues = (v1: number, v2: number) => {
     const r1 = dieFaceRotations[v1] ?? dieFaceRotations[2];
     const r2 = dieFaceRotations[v2] ?? dieFaceRotations[5];
@@ -916,6 +921,9 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
     teacups,
     lanterns,
     updateCenterDial(round, remaining, activeSeat, kamoMode) {
+      const key = [round, remaining, activeSeat, kamoMode].join('/');
+      if (key === dialKey) return;
+      dialKey = key;
       drawCenterDial(centerDialCanvas, round, remaining, activeSeat, kamoMode);
       centerDialTexture.needsUpdate = true;
     },

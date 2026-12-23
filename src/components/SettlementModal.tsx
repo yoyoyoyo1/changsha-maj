@@ -29,7 +29,7 @@ export const SettlementModal: React.FC<SettlementModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-      <div className="w-full max-w-2xl rounded-xl border border-[#d6ad58]/60 bg-[#1e130c] p-5 shadow-2xl">
+      <div className="max-h-[94vh] overflow-y-auto w-full max-w-2xl rounded-xl border border-[#d6ad58]/60 bg-[#1e130c] p-5 shadow-2xl">
         {/* Match Finale Banner when all selected rounds complete */}
         {isMatchOver && (
           <div className="mb-3.5 flex items-center justify-between rounded-lg border border-[#ffd875]/70 bg-[#4a1c15] px-4 py-2 text-xs font-bold text-[#ffe9ad]">
@@ -48,13 +48,13 @@ export const SettlementModal: React.FC<SettlementModalProps> = ({
             </div>
             <div>
               <h2 className="font-display text-xl font-bold text-[#fff3de]">
-                {winner
+                {st.wins.length > 1 ? `一炮${st.wins.length === 2 ? '双' : '三'}响` : winner
                   ? `${winner.catConfig.name} ${st.isSelfDraw ? '自摸胡牌！' : '抓炮胡牌！'}`
                   : '本局荒庄流局'}
               </h2>
               <div className="mt-0.5 text-xs text-[#cbb38e]">
                 第 {room.roundNumber} / {totalRounds} 局结算
-                {winner && st.winningTile !== null && (
+                {winner && st.wins.length === 1 && st.winningTile !== null && (
                   <>
                     {' · '}胡牌：{tileLabel(st.winningTile)}
                     {loser ? `（${loser.catConfig.name} 点炮）` : '（三家同付）'}
@@ -67,34 +67,39 @@ export const SettlementModal: React.FC<SettlementModalProps> = ({
           <div className="text-right">
             <div className="text-xs text-[#bda584]">番型</div>
             <div className="font-display text-base font-bold text-[#ffd875]">
-              {st.fanNames.join(' · ')}
+              {st.wins.length > 1 ? `${loser?.catConfig.name} 点炮` : st.fanNames.join(' · ')}
             </div>
           </div>
         </div>
 
-        {/* Zha-Niao Birds */}
-        {st.birds.length > 0 && (
-          <div className="mb-4 rounded-lg border border-[#4c3422] bg-[#140c07] p-3">
+        {/* 一炮多响时按每位赢家的座位显示命中对象。 */}
+        {st.wins.filter(win => win.birds.length > 0 || st.wins.length > 1).map(win => (
+          <div key={win.winnerSeat} className="mb-4 rounded-lg border border-[#4c3422] bg-[#140c07] p-3">
             <div className="mb-2 flex items-center justify-between text-xs">
-              <span className="font-semibold text-[#e6c37a]">扎鸟开奖（1 / 5 / 9 中鸟加番）</span>
-              <span className="font-bold text-[#ffd875] tabular-nums">共中 {st.birdHits} 鸟</span>
+              <span className="font-semibold text-[#e6c37a]">{st.wins.length === 1 ? '扎鸟开奖' :
+                `${room.players[win.winnerSeat].catConfig.name} · ${tileLabel(win.winningTile)} · ${win.fanNames.join(' / ')}`}</span>
+              <span className="font-bold text-[#ffd875] tabular-nums">{win.basePoints} 分起 · +{win.scoreDeltas[win.winnerSeat]} 分</span>
             </div>
             <div className="flex flex-wrap gap-2">
-              {st.birds.map((b, i) => (
-                <div
-                  key={i}
-                  className={`rounded border px-2.5 py-1 text-xs font-bold ${
-                    b.isHit
-                      ? 'border-[#e8c266] bg-[#7c231c] text-[#fff4d6]'
-                      : 'border-[#3d291b] bg-[#21150e] text-[#9c8468]'
-                  }`}
-                >
-                  {tileLabel(b.tile)} {b.isHit ? '· 中鸟' : ''}
-                </div>
-              ))}
+              {win.birds.map((b, i) => {
+                const hit = b.targetSeat === win.winnerSeat || st.loserSeat === null || b.targetSeat === st.loserSeat;
+                return (
+                  <div
+                    key={i}
+                    className={`rounded border px-2.5 py-1 text-xs font-bold ${
+                      hit
+                        ? 'border-[#e8c266] bg-[#7c231c] text-[#fff4d6]'
+                        : 'border-[#3d291b] bg-[#21150e] text-[#9c8468]'
+                    }`}
+                  >
+                    {tileLabel(b.tile)} · {b.targetSeat === win.winnerSeat ? '全家' : room.players[b.targetSeat].catConfig.name}
+                    {hit ? (b.times === 2 ? ' 双鸟 ×4' : ' ×2') : ' 未中'}
+                  </div>
+                );
+              })}
             </div>
           </div>
-        )}
+        ))}
 
         {/* Qishou Hu bonuses if any */}
         {st.qishouRecords.length > 0 && (
@@ -110,7 +115,7 @@ export const SettlementModal: React.FC<SettlementModalProps> = ({
         <div className="mb-5 space-y-2">
           {room.players.map((p, idx) => {
             const delta = st.scoreDeltas[idx];
-            const isWin = idx === st.winnerSeat;
+            const isWin = st.wins.some(w => w.winnerSeat === idx);
             return (
               <div
                 key={idx}

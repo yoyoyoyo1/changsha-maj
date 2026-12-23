@@ -1,4 +1,4 @@
-import type { Meld, Suit, TileCode, TingCandidate } from './types.ts';
+import type { Bird, Meld, Suit, TileCode, TingCandidate } from './types.ts';
 
 export const TOTAL_TILE_TYPES = 27; // 0-8 万, 9-17 条, 18-26 筒
 export const TOTAL_TILES = 108; // 27 * 4
@@ -281,7 +281,7 @@ export function evaluateHu(hand: TileCode[], melds: Meld[], ctx: HuContext): HuR
   if (isQingYiSe) fanNames.push('清一色');
   if (isPengPengHu) fanNames.push('碰碰胡');
   if (isQuanQiuRen) fanNames.push('全球人');
-  if (ctx.isHaiDi) fanNames.push('海底捞月');
+  if (ctx.isHaiDi) fanNames.push(ctx.isSelfDraw ? '海底捞月' : '海底炮');
   if (ctx.isGangShangKaiHua) fanNames.push('杠上开花');
   if (ctx.isGangShangPao) fanNames.push('杠上炮');
   if (ctx.isQiangGangHu) fanNames.push('抢杠胡');
@@ -303,14 +303,15 @@ export function evaluateHu(hand: TileCode[], melds: Meld[], ctx: HuContext): HuR
       canHu: true,
       isDaHu: false,
       fanNames: ['平胡'],
-      multiplier: ctx.isSelfDraw ? 2 : 1,
+      multiplier: 1,
       blockedByKaMo: false,
     };
   }
 
   // Da-Hu scoring: each Da-Hu fan stacks! Base 6 points per Da-Hu fan (豪华七小对 counts as double)
   const daHuUnits = fanNames.reduce((acc, f) => acc + (f === '豪华七小对' ? 2 : 1), 0);
-  const multiplier = daHuUnits * 6;
+  // 海底按四分大胡结算，其余大胡保留原有叠加计分。
+  const multiplier = ctx.isHaiDi ? 4 : daHuUnits * 6;
 
   return {
     canHu: true,
@@ -345,12 +346,12 @@ export function calculateTingInfo(
     const selfRes = evaluateHu(testHand, melds, { isSelfDraw: true, kamoMode });
     if (!selfRes.canHu) continue;
 
-    const catchRes = evaluateHu(testHand, melds, { isSelfDraw: false, kamoMode });
+    // 同一牌型在卡摸模式下只有大胡可抓炮，无须再次拆牌。
     const remaining = Math.max(0, 4 - visibleCounts[code]);
 
     let modeTag: TingCandidate['modeTag'] = 'any';
     if (kamoMode) {
-      modeTag = catchRes.canHu ? 'dahu_can_catch' : 'self_draw_only';
+      modeTag = selfRes.isDaHu ? 'dahu_can_catch' : 'self_draw_only';
     }
 
     candidates.push({
@@ -422,91 +423,38 @@ export function getSelfGangOptions(
   return { anGang, buGang };
 }
 
-export interface GangReplacementDrawResult {
-  tile: TileCode;
-  remainingWall: TileCode[];
-  rolledDice: [number, number] | null;
-  pickedIndex: number;
-}
-
-export interface GangMultiDrawResult {
-  tiles: TileCode[];
-  remainingWall: TileCode[];
-  rolledDice: [number, number] | null;
-  pickedIndices: number[];
-}
-
-/**
- * 长沙麻将「听牌才能掷骰 + 开杠掷骰摸 4 张」纯函数：
- * - 始终保留牌墙末尾最后 1 张作为海底牌（若 wall.length <= 1 则无法开杠补张，返回 null）。
- * - 未听牌 (isTing = false)：禁止掷骰 (rolledDice = null)，固定从非海底牌墙末尾补 1 张。
- * - 已听牌 (isTing = true)：掷两枚骰子，按点数之和从非海底牌墙末尾倒数连续摸取最多 4 张补张牌（同样保留最后 1 张海底牌）。
- */
-export function drawGangReplacementTiles(
-  wall: TileCode[],
-  isTing: boolean,
-  diceRoll?: [number, number],
-  tingDrawCount = 4,
-): GangMultiDrawResult | null {
-  if (wall.length <= 1) return null;
-
-  // Preserve wall[wall.length - 1] as the final HaiDi (海底) tile
-  const drawableCount = wall.length - 1;
-  const remainingWall = wall.slice();
-
-  if (!isTing) {
-    const pickedIndex = drawableCount - 1;
-    const [tile] = remainingWall.splice(pickedIndex, 1);
-    return {
-      tiles: [tile],
-      remainingWall,
-      rolledDice: null,
-      pickedIndices: [pickedIndex],
-    };
+/** 只判断是否听牌，命中第一张即返回，排除自己已占满四张的牌。 */
+export function isTing(hand: TileCode[], melds: Meld[]): boolean {
+  if (hand.length + melds.length * 3 !== 13) return false;
+  const counts = countTiles(hand);
+  for (const meld of melds) for (const t of meld.tiles) counts[t]++;
+  for (let t = 0; t < TOTAL_TILE_TYPES; t++) {
+    if (counts[t] < 4 && evaluateHu([...hand, t], melds, { isSelfDraw: true, kamoMode: false }).canHu) return true;
   }
-
-  const d1 = Math.max(1, Math.min(6, Math.floor(diceRoll?.[0] ?? 1)));
-  const d2 = Math.max(1, Math.min(6, Math.floor(diceRoll?.[1] ?? 1)));
-  const rolledDice: [number, number] = [d1, d2];
-  const diceSum = d1 + d2;
-  const countToDraw = Math.min(Math.max(1, tingDrawCount), drawableCount);
-  const tiles: TileCode[] = [];
-  const pickedIndices: number[] = [];
-
-  for (let i = 0; i < countToDraw; i++) {
-    const currentDrawable = remainingWall.length - 1; // keep final HaiDi untouched!
-    if (currentDrawable <= 0) break;
-    const offsetFromTail = (diceSum - 1) % currentDrawable;
-    const pickIdx = currentDrawable - 1 - offsetFromTail;
-    const [tile] = remainingWall.splice(pickIdx, 1);
-    tiles.push(tile);
-    pickedIndices.push(pickIdx);
-  }
-
-  return {
-    tiles,
-    remainingWall,
-    rolledDice,
-    pickedIndices,
-  };
+  return false;
 }
 
-/**
- * Single-tile convenience wrapper (preserved for backwards compatibility).
- */
-export function drawGangReplacementTile(
-  wall: TileCode[],
-  isTing: boolean,
-  diceRoll?: [number, number],
-): GangReplacementDrawResult | null {
-  const res = drawGangReplacementTiles(wall, isTing, diceRoll, 1);
-  if (!res || res.tiles.length === 0) return null;
-  return {
-    tile: res.tiles[0],
-    remainingWall: res.remainingWall,
-    rolledDice: res.rolledDice,
-    pickedIndex: res.pickedIndices[0],
-  };
+/** 验证原听牌和杠后听牌，模拟副露时不修改实际手牌。 */
+export function canKaiShai(
+  hand: TileCode[], drawn: TileCode | null, melds: Meld[], tile: TileCode,
+  type: 'an_gang' | 'ming_gang' | 'bu_gang',
+): boolean {
+  if (!isTing(hand, melds)) return false;
+  const after = drawn === null ? [...hand] : [...hand, drawn];
+  const needed = type === 'an_gang' ? 4 : type === 'ming_gang' ? 3 : 1;
+  for (let i = 0; i < needed; i++) {
+    const index = after.indexOf(tile);
+    if (index < 0) return false;
+    after.splice(index, 1);
+  }
+  const next = [...melds];
+  const gang: Meld = { type, tiles: [tile, tile, tile, tile] };
+  if (type === 'bu_gang') {
+    const index = next.findIndex(m => m.type === 'peng' && m.tiles[0] === tile);
+    if (index < 0) return false;
+    next[index] = gang;
+  } else next.push(gang);
+  return isTing(after, next);
 }
 
 /**
@@ -540,23 +488,31 @@ export function validateTileConservation(allTileGroups: TileCode[][]): {
   };
 }
 
-/**
- * Zha-Niao (扎鸟): draw N tiles from wall, 1/5/9 count as hits.
- */
+/** 从赢家视角定位鸟牌。海底只有一张实体鸟，计两次命中。 */
 export function evaluateZhaNiao(
-  wall: TileCode[],
-  birdCount: 0 | 2 | 4 | 6,
-): { birds: { tile: TileCode; isHit: boolean }[]; hits: number } {
-  const drawCount = Math.min(birdCount, wall.length);
-  const birds: { tile: TileCode; isHit: boolean }[] = [];
-  let hits = 0;
-  for (let i = 0; i < drawCount; i++) {
-    const tile = wall[i];
-    const hit = is159(tile);
-    if (hit) hits++;
-    birds.push({ tile, isHit: hit });
+  wall: TileCode[], birdCount: number, winner: number, seaTile?: TileCode,
+): Bird[] {
+  const tiles = seaTile === undefined ? wall.slice(0, birdCount) : [seaTile];
+  return tiles.map(tile => ({
+    tile,
+    targetSeat: (winner + tileRank(tile) - 1) % 4,
+    times: seaTile === undefined ? 1 : 2,
+  }));
+}
+
+/** 自摸逐家计算，点炮仅放炮者付款，命中赢家的鸟作用于所有付款者。 */
+export function scoreBirds(base: number, winner: number, loser: number | null, birds: Bird[]) {
+  const deltas: [number, number, number, number] = [0, 0, 0, 0];
+  for (let seat = 0; seat < 4; seat++) {
+    if (seat === winner || (loser !== null && loser !== seat)) continue;
+    let hits = 0;
+    for (const bird of birds) {
+      if (bird.targetSeat === winner || bird.targetSeat === seat) hits += bird.times;
+    }
+    deltas[seat] = -base * 2 ** hits;
+    deltas[winner] -= deltas[seat];
   }
-  return { birds, hits };
+  return deltas;
 }
 
 /**
