@@ -10,6 +10,12 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "test": "node --import tsx --test \"src/**/*.test.ts\" \"server/**/*.test.ts\" firestore.rules.test.ts",
+    "test:core": "node --import tsx --test \"src/mahjong-core/**/*.test.ts\" src/shared/mahjongRules.test.ts server/engineParity.test.ts server/roomManager.test.ts",
+    "table:m12": "node scripts/nanikiru/table.ts",
+    "bench:m13": "node scripts/nanikiru/benchmark.ts",
+    "export:m15": "node scripts/nanikiru/export.ts",
+    "eval:onnx": "node scripts/nanikiru/eval.ts",
+    "arena": "node scripts/nanikiru/arena.ts",
     "lint": "tsc --noEmit"
   },
   "dependencies": {
@@ -24,6 +30,7 @@
     "express": "^4.21.2",
     "firebase": "^13.5.1",
     "lucide-react": "^0.546.0",
+    "onnxruntime-node": "^1.31.1",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "three": "^0.188.0",
@@ -31,6 +38,7 @@
     "ws": "^8.23.4"
   },
   "devDependencies": {
+    "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
@@ -38,7 +46,6 @@
     "esbuild": "^0.25.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
-    "typescript": "^7.0.2",
-    "@types/express": "^4.17.21"
+    "typescript": "^7.0.2"
   }
 }

@@ -6,6 +6,23 @@ const ANY_PAIR = 10;
 const END = new Uint8Array(15).fill(99);
 END[0] = 0;
 const suitCache = new Map<number, Uint8Array>();
+let installedCosts: Uint8Array | undefined;
+
+/** 离线线程可注册只读的五进制单色表。网页和房间默认沿用按需计算。 */
+export function installSuitCosts(table: Uint8Array): void {
+  if (table.length !== 5 ** 9 * 15) throw new RangeError('单色表尺寸错误');
+  installedCosts = table;
+}
+
+/** 保留原始动态规划作为独立校验基准，不经过预计算表。 */
+export function referenceSuitCosts(key: number): Uint8Array {
+  return suitCosts(key);
+}
+
+/** 读取一门花色的 15 项目标距离，离线模拟只做定长查表。 */
+function lookupCosts(key: number): Uint8Array {
+  return installedCosts ? installedCosts.subarray(key * 15, key * 15 + 15) : suitCosts(key);
+}
 
 /**
  * 从一到九枚举目标牌型，求各类目标最少需要再摸几张。多余手牌可舍弃。
@@ -99,7 +116,7 @@ export class HandDistance {
       else singles++;
     }
 
-    const a = suitCosts(wan), b = suitCosts(tiao), c = suitCosts(tong);
+    const a = lookupCosts(wan), b = lookupCosts(tiao), c = lookupCosts(tong);
     const groups = this.groups;
     let normal = 99;
     // 枚举三门各出几个面子，平胡须由其中一门提供 258 将。

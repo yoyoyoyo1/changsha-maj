@@ -1,0 +1,254 @@
+"""Colab 监督冷启动。按整轮恢复训练，在验证集上选出最优策略并导出。"""
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+from time import perf_counter
+
+import torch
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, IterableDataset, get_worker_info
+
+from dataset import batches, read_manifest, require, verify_dataset
+from model import SCORE_SCALE, build_actor, build_critic, export_checked
+
+
+class ShardBatches(IterableDataset):
+    """把 NumPy 解包器桥接至 PyTorch，加载进程各自只持有当前分片。"""
+
+    def __init__(self, args, meta, split, epoch):
+        """保存可序列化的调度参数，不跨进程共享已解压文件。"""
+        self.args, self.meta, self.split, self.epoch = args, meta, split, epoch
+
+    def __iter__(self):
+        """所有进程先得到同一片序，再按照进程编号分工。"""
+        worker = get_worker_info()
+        yield from batches(self.args.data, self.meta, self.split, self.args.batch_size, self.epoch,
+                           worker.id if worker else 0, worker.num_workers if worker else 1,
+                           include_oracle=self.args.oracle)
+
+
+def lr_for_step(step, total_steps, base_lr, min_lr, schedule):
+    """支持 constant 与 warmup+cosine 退火，适合在 Gen 1 3 轮基础上继续精训。"""
+    if schedule == "constant" or total_steps <= 1:
+        return base_lr
+    warmup = max(1, int(total_steps * 0.05))
+    if step < warmup:
+        return base_lr * (step + 1) / warmup
+    progress = min(1.0, (step - warmup) / max(1, total_steps - warmup))
+    return min_lr + 0.5 * (base_lr - min_lr) * (1.0 + math.cos(math.pi * progress))
+
+
+def run_epoch(args, meta, epoch, model, critic, device, optimizer, critic_opt, scaler, split,
+              global_step=0, total_steps=1):
+    """训练或验证一轮，在设备端累计指标，避免每步拷回预测。"""
+    train = split == "train"
+    gpu = device.type == "cuda"
+    model.train(train)
+    if critic is not None:
+        critic.train(train)
+    loader = DataLoader(ShardBatches(args, meta, split, epoch), batch_size=None,
+                        num_workers=args.workers, pin_memory=gpu)
+    sums = torch.zeros(10, dtype=torch.float64, device=device)
+    start = perf_counter()
+    count = 0
+    for step, batch in enumerate(loader, start=1):
+        if args.oracle:
+            x, mask, action, delta, ox = [item.to(device, non_blocking=gpu) for item in batch]
+        else:
+            x, mask, action, delta = [item.to(device, non_blocking=gpu) for item in batch]
+            ox = None
+        if train:
+            cur_lr = lr_for_step(global_step, total_steps, args.lr, args.min_lr, args.schedule)
+            for pg in optimizer.param_groups:
+                pg["lr"] = cur_lr
+            if critic_opt is not None:
+                for pg in critic_opt.param_groups:
+                    pg["lr"] = cur_lr
+            optimizer.zero_grad(set_to_none=True)
+            if critic_opt is not None:
+                critic_opt.zero_grad(set_to_none=True)
+            global_step += 1
+
+        # 半精度仅用于 CUDA 前向。策略损失忽略唯一动作，价值头学习全部决策。
+        with torch.set_grad_enabled(train):
+            with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=gpu):
+                logits, value, _ = model(x, mask)
+            free = mask.sum(1) > 1
+            discards = (action < 54) & (mask[:, :54].sum(1) > 1)
+            ce = F.cross_entropy(logits, action, reduction="none", label_smoothing=args.label_smoothing if train else 0.0)
+            error = value[:, 0] - delta
+            mse = (error / SCORE_SCALE).square()
+            loss = ce.sum() / free.sum().clamp(min=1) + args.value_weight * mse.mean()
+            if train:
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                scaler.step(optimizer)
+
+            if critic is not None and ox is not None:
+                with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=gpu):
+                    oval = critic(x, ox)
+                oerr = oval[:, 0] - delta
+                omse = (oerr / SCORE_SCALE).square()
+                if train:
+                    scaler.scale(omse.mean()).backward()
+                    scaler.unscale_(critic_opt)
+                    torch.nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
+                    scaler.step(critic_opt)
+            else:
+                oerr = torch.zeros_like(error)
+                omse = torch.zeros_like(mse)
+
+            if train:
+                scaler.update()
+
+        with torch.no_grad():
+            right = logits.argmax(1) == action
+            sums += torch.stack([ce.sum(), mse.sum(), error.abs().sum(), free.sum(), (right & free).sum(),
+                                 discards.sum(), (right & discards).sum(), right.sum(),
+                                 omse.sum(), oerr.abs().sum()])
+            count += len(action)
+        if step % 500 == 0:
+            print(f"第 {epoch} 轮 {split} 已处理 {count:,} 条", flush=True)
+        if args.smoke and step == 3:
+            break
+
+    require(count > 0 and (args.smoke or count == meta["stats"][split]), "样本重复或缺失")
+    ce, mse, mae, free, hits, discards, correct, all_hits, omse_s, omae_s = sums.tolist()
+    require(all(math.isfinite(i) for i in (ce, mse, mae, omse_s, omae_s)), "损失异常，请检查精度设置或学习率")
+    metrics = dict(samples=count, policyCE=ce / max(1, free), valueMSE=mse * SCORE_SCALE**2 / count,
+                   scoreMAE=mae / count, top1=all_hits / count, freeTop1=hits / max(1, free),
+                   discardTop1=correct / max(1, discards), freeCount=int(free), discardCount=int(discards),
+                   samplesPerSecond=round(count / (perf_counter() - start), 1))
+    if critic is not None:
+        metrics["oracleMSE"] = omse_s * SCORE_SCALE**2 / count
+        metrics["oracleMAE"] = omae_s / count
+    return metrics, global_step
+
+
+def save_checkpoint(path, data):
+    """完整写入临时文件再替换，断开连接后仍可读取上次成功的检查点。"""
+    temp = path.with_suffix(".tmp")
+    torch.save(data, temp)
+    temp.replace(path)
+
+
+def main():
+    """解析训练参数，恢复同一批数据的权重与优化器，在训练结束或恢复后执行导出。"""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data", type=Path, default=Path("."))
+    parser.add_argument("--out", type=Path, default=Path("runs/gen1"))
+    parser.add_argument("--epochs", type=int, default=6)
+    parser.add_argument("--batch-size", type=int, default=512)
+    parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--min-lr", type=float, default=1e-4)
+    parser.add_argument("--schedule", choices=("cosine", "constant"), default="cosine")
+    parser.add_argument("--label-smoothing", type=float, default=0.0)
+    parser.add_argument("--value-weight", type=float, default=0.25)
+    parser.add_argument("--init-from", type=Path, default=None)
+    parser.add_argument("--arch", choices=("auto", "v1", "v2"), default="auto", help="网络骨干：auto 按数据版本自动选 V1/V2")
+    parser.add_argument("--oracle", action="store_true", help="同时训练非对称 Oracle Critic，供 PPO 热启动")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--export-only", action="store_true")
+    args = parser.parse_args()
+    require(args.batch_size > 0 and args.epochs > 0 and args.workers >= 0, "训练参数异常")
+    if args.smoke:
+        require(not args.resume and not args.export_only, "冒烟测试请独立运行")
+        args.epochs, args.workers, args.out = 1, 0, args.out / "smoke"
+    root, out = args.data, args.out
+    out.mkdir(parents=True, exist_ok=True)
+    last, best = out / "last.pt", out / "best.pt"
+    require(args.resume or args.export_only or args.smoke or not (last.exists() or best.exists()),
+            "输出目录已有权重，使用 --resume 或选择新目录")
+    meta = read_manifest(root)
+    arch = ("v2" if meta["featureVersion"] == 2 else "v1") if args.arch == "auto" else args.arch
+    if args.oracle:
+        require((root / "oracle.json").exists(), "开启 --oracle 需要目录内包含 oracle.json 与 oracle 分片")
+    identity = dict(manifestSHA256=hashlib.sha256((root / "manifest.json").read_bytes()).hexdigest(),
+                    teacher=meta["teacher"], smoke=args.smoke, arch=arch, featureVersion=meta["featureVersion"])
+    if not args.export_only:
+        verify_dataset(root, oracle=args.oracle)
+    torch.manual_seed(20261223)
+    device = torch.device("cuda" if torch.cuda.is_available() and not args.export_only else "cpu")
+    model = build_actor(arch, in_channels=meta["channels"]).to(device)
+    critic = build_critic(arch, in_channels=meta["channels"]).to(device) if args.oracle else None
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.0001)
+    critic_opt = torch.optim.AdamW(critic.parameters(), lr=args.lr, weight_decay=0.0001) if critic is not None else None
+    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
+    print("设备", device, "策略参数量", sum(p.numel() for p in model.parameters()),
+          ("OracleCritic 参数量 " + str(sum(p.numel() for p in critic.parameters()))) if critic else "", flush=True)
+
+    # 支持从已有 Gen 1 best.pt 热启动续训或追加 Oracle Critic 预训练。
+    start, best_ce, history, global_step = 1, math.inf, [], 0
+    if args.resume and last.exists() and not args.export_only:
+        saved = torch.load(last, map_location="cpu", weights_only=True)
+        require(saved["identity"] == identity and best.exists(), "数据版本已变或最优权重缺失")
+        model.load_state_dict(saved["model"])
+        optimizer.load_state_dict(saved["optimizer"])
+        scaler.load_state_dict(saved["scaler"])
+        if critic is not None:
+            if "critic" in saved:
+                critic.load_state_dict(saved["critic"])
+                if "criticOptimizer" in saved and critic_opt is not None:
+                    critic_opt.load_state_dict(saved["criticOptimizer"])
+            else:
+                critic.init_from_actor(model)
+        start, best_ce, history = saved["epoch"] + 1, saved["bestCE"], saved["history"]
+        global_step = saved.get("globalStep", (start - 1) * math.ceil(meta["stats"]["train"] / args.batch_size))
+        del saved
+        print("恢复到第", start - 1, "轮")
+    elif args.init_from is not None and not args.export_only:
+        init_ckpt = torch.load(args.init_from, map_location="cpu", weights_only=True)
+        model.load_state_dict(init_ckpt["model"])
+        if critic is not None:
+            if "critic" in init_ckpt:
+                critic.load_state_dict(init_ckpt["critic"])
+            else:
+                critic.init_from_actor(model)
+        print("已从权重热启动:", args.init_from)
+
+    steps_per_epoch = math.ceil(meta["stats"]["train"] / args.batch_size)
+    total_steps = max(1, args.epochs * steps_per_epoch)
+    if not args.export_only:
+        for epoch in range(start, args.epochs + 1):
+            metrics = {"epoch": epoch}
+            metrics["train"], global_step = run_epoch(
+                args, meta, epoch, model, critic, device, optimizer, critic_opt, scaler, "train",
+                global_step=global_step, total_steps=total_steps,
+            )
+            print(epoch, "train", metrics["train"], flush=True)
+            metrics["valid"], _ = run_epoch(
+                args, meta, epoch, model, critic, device, optimizer, critic_opt, scaler, "valid",
+                global_step=global_step, total_steps=total_steps,
+            )
+            print(epoch, "valid", metrics["valid"], flush=True)
+            history.append(metrics)
+            state = dict(identity=identity, arch=arch, featureVersion=meta["featureVersion"],
+                         channels=meta["channels"], epoch=epoch, model=model.state_dict(), valid=metrics["valid"])
+            if critic is not None:
+                state["critic"] = critic.state_dict()
+            if metrics["valid"]["policyCE"] < best_ce:
+                best_ce = metrics["valid"]["policyCE"]
+                save_checkpoint(best, state)
+            last_state = dict(**state, bestCE=best_ce, globalStep=global_step,
+                              optimizer=optimizer.state_dict(), scaler=scaler.state_dict(), history=history)
+            if critic_opt is not None:
+                last_state["criticOptimizer"] = critic_opt.state_dict()
+            save_checkpoint(last, last_state)
+            (out / "history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
+
+    require(best.exists(), "没有可导出的模型，请先训练")
+    saved = torch.load(best, map_location="cpu", weights_only=True)
+    require(saved["identity"] == identity, "模型与数据版本不匹配")
+    model.load_state_dict(saved["model"])
+    export_checked(model, root, meta, out, dict(**identity, epoch=saved["epoch"], valid=saved["valid"],
+                                                hasOracleCritic="critic" in saved),
+                   filename="Model_V2_SL.onnx" if arch == "v2" else "Model_Weak.onnx")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,434 @@
+import { strict as assert } from 'node:assert';
+import { chooseGen0 } from '../../src/mahjong-core/ai/gen0.ts';
+import { ACTION_COUNT, RuleAdapter, decodeAction } from '../../src/mahjong-core/engine/RuleAdapter.ts';
+import { auditState, type OracleState } from '../../src/mahjong-core/engine/state.ts';
+import {
+  CHANNELS, CHANNELS_V2, PUBLIC_BYTES, PUBLIC_BYTES_V2,
+  packPublic, packPublicV2, unpackPublic, unpackPublicV2,
+  type PlayerView,
+} from '../../src/mahjong-core/features/encoder.ts';
+import { loadOrBuildSuitTable } from '../../src/mahjong-core/inference/nodePolicy.ts';
+import type { SuitTable } from '../../src/mahjong-core/lookup/suitTable.ts';
+import { tileRank } from '../../src/shared/mahjongRules.ts';
+
+const ORACLE_CHANNELS = 16;
+const OP_RESET = 1;
+const OP_STEP = 2;
+const OP_SHUTDOWN = 3;
+
+type AgentRole = 0 | 1 | 2; // 0=learner, 1=opponent_nn, 2=gen0(native)
+type BirdOption = 0 | 2 | 4 | 6;
+
+interface ResetConfig {
+  numEnvs: number;
+  seed: number;
+  featureVersion?: 1 | 2;
+  birdCount?: BirdOption;
+  birdCounts?: BirdOption[];
+  autoReset?: boolean;
+  modes?: AgentRole[][];
+  seeds?: number[];
+  dealers?: number[];
+  kamoModes?: boolean[];
+}
+
+interface EnvSlot {
+  envId: number;
+  game: RuleAdapter;
+  seed: number;
+  dealIndex: number;
+  roles: AgentRole[];
+  steps: number;
+  active: boolean;
+}
+
+interface PendingQuery {
+  envId: number;
+  seat: number;
+  role: 0 | 1;
+  forced: 0 | 1;
+  view: PlayerView;
+  slot: EnvSlot;
+}
+
+interface FinishedRound {
+  envId: number;
+  seed: number;
+  scoreDeltas: [number, number, number, number];
+  trainDeltasX1000: [number, number, number, number];
+  winMask: number;
+  dahuMask: number;
+  loserSeat: number;
+  isDraw: number;
+  steps: number;
+}
+
+/** 精确计算从 N 张余墙（含 H 张命中牌）中无放回抓 k 张鸟时的期望倍率 E[2^hits]。 */
+export function expectedBirdMultiplier(n: number, h: number, k: number): number {
+  if (k <= 0 || n <= 0) return 1;
+  const draws = Math.min(k, n);
+  let dist = [1];
+  for (let step = 0; step < draws; step++) {
+    const next = new Array<number>(dist.length + 1).fill(0);
+    const remN = n - step;
+    for (let hits = 0; hits < dist.length; hits++) {
+      const p = dist[hits];
+      if (!p) continue;
+      const remH = h - hits;
+      const hitProb = remH > 0 ? remH / remN : 0;
+      next[hits] += p * (1 - hitProb);
+      next[hits + 1] += p * hitProb;
+    }
+    dist = next;
+  }
+  let expected = 0;
+  for (let hits = 0; hits < dist.length; hits++) expected += dist[hits] * (1 << hits);
+  return expected;
+}
+
+/**
+ * Rao-Blackwell 期望抓鸟去噪净分（严格无偏且保持零和）：
+ * - 海底胡鸟牌已确定，沿用实际分；
+ * - 普通胡牌将随机抓鸟倍率替换为余墙超几何期望倍率，保留即时奖 bonusScoreDeltas。
+ */
+export function computeDenoisedScoreDeltas(end: OracleState): [number, number, number, number] {
+  const res = end.result!;
+  if (res.wins.length === 0 || end.seaTile !== undefined) {
+    return [...res.scoreDeltas];
+  }
+  const out: [number, number, number, number] = [...res.bonusScoreDeltas];
+  const wall = end.wall;
+  const birdCount = end.settings.birdCount;
+  for (const w of res.wins) {
+    for (let seat = 0; seat < 4; seat++) {
+      if (seat === w.winnerSeat || (res.loserSeat !== null && res.loserSeat !== seat)) continue;
+      let hitTiles = 0;
+      for (const tile of wall) {
+        const target = (w.winnerSeat + tileRank(tile) - 1) % 4;
+        if (target === w.winnerSeat || target === seat) hitTiles++;
+      }
+      const mult = expectedBirdMultiplier(wall.length, hitTiles, birdCount);
+      const loss = w.basePoints * mult;
+      out[seat] -= loss;
+      out[w.winnerSeat] += loss;
+    }
+  }
+  return out;
+}
+
+const ORACLE_SCRATCH_COUNTS = new Uint8Array(27);
+const ORACLE_SCRATCH_ANGANG = new Uint8Array(27);
+const ORACLE_SCRATCH_WALL = new Uint8Array(27);
+const ENABLE_AUDIT = process.env.PPO_AUDIT === '1';
+
+/** 与 training/colab/dataset.py:unpack_oracle 逐位一致的 16 通道 Oracle 编码（零拷贝，仅训练期 Critic 使用）。 */
+export function encodeOracleFeatures(
+  game: RuleAdapter,
+  seat: number,
+  out: Float32Array,
+  offset: number,
+): void {
+  const state = game.peekOracleState();
+  const base = offset * ORACLE_CHANNELS * 27;
+  out.fill(0, base, base + ORACLE_CHANNELS * 27);
+
+  for (let k = 1; k < 4; k++) {
+    const p = state.seats[(seat + k) % 4];
+    ORACLE_SCRATCH_COUNTS.fill(0);
+    ORACLE_SCRATCH_ANGANG.fill(0);
+    for (const t of p.hand) ORACLE_SCRATCH_COUNTS[t]++;
+    if (p.drawnTile !== null) ORACLE_SCRATCH_COUNTS[p.drawnTile]++;
+    for (const meld of p.melds) {
+      if (meld.type === 'an_gang') ORACLE_SCRATCH_ANGANG[meld.tiles[0]] = 1;
+    }
+    const chBase = base + (k - 1) * 4 * 27;
+    for (let t = 0; t < 27; t++) {
+      const c = ORACLE_SCRATCH_COUNTS[t];
+      out[chBase + t] = c * 0.25;
+      out[chBase + 27 + t] = c >= 2 ? 1 : 0;
+      out[chBase + 54 + t] = c >= 3 ? 1 : 0;
+      out[chBase + 81 + t] = ORACLE_SCRATCH_ANGANG[t];
+    }
+  }
+
+  ORACLE_SCRATCH_WALL.fill(0);
+  for (const t of state.wall) ORACLE_SCRATCH_WALL[t]++;
+  const wallBase = base + 12 * 27;
+  for (let t = 0; t < 27; t++) {
+    const w = ORACLE_SCRATCH_WALL[t];
+    out[wallBase + t] = w >= 1 ? 1 : 0;
+    out[wallBase + 27 + t] = w >= 2 ? 1 : 0;
+    out[wallBase + 54 + t] = w >= 3 ? 1 : 0;
+    out[wallBase + 81 + t] = w >= 4 ? 1 : 0;
+  }
+}
+
+class BridgeSession {
+  private readonly table: SuitTable;
+  private envs: EnvSlot[] = [];
+  private pending: PendingQuery[] = [];
+  private autoReset = true;
+  private featureVersion: 1 | 2 = 1;
+  private birdCounts: BirdOption[] = [4];
+  private nextSeed = 20261223;
+  private nextDealIndex = 0;
+  private readonly rowScratchV1 = new Uint8Array(PUBLIC_BYTES);
+  private readonly rowScratchV2 = new Uint8Array(PUBLIC_BYTES_V2);
+
+  constructor(table: SuitTable) {
+    this.table = table;
+  }
+
+  private pickBirds(dealIndex: number): BirdOption {
+    return this.birdCounts[dealIndex % this.birdCounts.length];
+  }
+
+  reset(cfg: ResetConfig): Buffer {
+    assert.ok(Number.isInteger(cfg.numEnvs) && cfg.numEnvs >= 1 && cfg.numEnvs <= 1024, 'numEnvs 越界');
+    this.autoReset = cfg.autoReset ?? true;
+    this.featureVersion = cfg.featureVersion === 2 ? 2 : 1;
+    this.birdCounts = cfg.birdCounts?.length ? cfg.birdCounts : [cfg.birdCount ?? 4];
+    this.nextSeed = cfg.seed >>> 0;
+    this.nextDealIndex = 0;
+    this.envs = [];
+    this.pending = [];
+
+    for (let i = 0; i < cfg.numEnvs; i++) {
+      const seed = cfg.seeds ? (cfg.seeds[i] >>> 0) : this.nextSeed++;
+      const dealIndex = this.nextDealIndex++;
+      const dealerSeat = cfg.dealers ? cfg.dealers[i] : dealIndex % 4;
+      const kamoMode = cfg.kamoModes ? cfg.kamoModes[i] : dealIndex % 8 < 4;
+      const roles: AgentRole[] = cfg.modes?.[i] ? [...cfg.modes[i]] : [0, 0, 0, 0];
+      const game = new RuleAdapter(
+        seed,
+        { dealerSeat, kamoMode, birdCount: this.pickBirds(dealIndex) },
+        this.table,
+      );
+      this.envs.push({ envId: i, game, seed, dealIndex, roles, steps: 0, active: true });
+    }
+
+    return this.advanceAll();
+  }
+
+  step(actions: Int32Array): Buffer {
+    if (actions.length !== this.pending.length) {
+      throw new Error(`动作数量不匹配: expected=${this.pending.length} got=${actions.length}`);
+    }
+    for (let i = 0; i < this.pending.length; i++) {
+      const q = this.pending[i];
+      const actionId = actions[i];
+      if (actionId < 0 || actionId >= ACTION_COUNT || !q.view.legal_action_mask[actionId]) {
+        throw new Error(`收到非法动作: env=${q.envId} seat=${q.seat} actionId=${actionId}`);
+      }
+      q.slot.game.step(decodeAction(q.view, actionId));
+      q.slot.steps++;
+    }
+    this.pending = [];
+    return this.advanceAll();
+  }
+
+  private advanceAll(): Buffer {
+    const finished: FinishedRound[] = [];
+    const queries: PendingQuery[] = [];
+    let stepTotal = 0;
+
+    for (const slot of this.envs) {
+      if (!slot.active) continue;
+      while (true) {
+        if (slot.game.isTerminal()) {
+          const end = slot.game.peekOracleState();
+          if (ENABLE_AUDIT) auditState(end);
+          const res = end.result!;
+          const denoised = computeDenoisedScoreDeltas(end);
+          let winMask = 0;
+          let dahuMask = 0;
+          for (const w of res.wins) {
+            winMask |= 1 << w.winnerSeat;
+            if (w.fanNames.some((f) => f !== '平胡')) dahuMask |= 1 << w.winnerSeat;
+          }
+          finished.push({
+            envId: slot.envId,
+            seed: slot.seed,
+            scoreDeltas: res.scoreDeltas,
+            trainDeltasX1000: [
+              Math.round(denoised[0] * 1000),
+              Math.round(denoised[1] * 1000),
+              Math.round(denoised[2] * 1000),
+              Math.round(denoised[3] * 1000),
+            ],
+            winMask,
+            dahuMask,
+            loserSeat: res.loserSeat ?? -1,
+            isDraw: res.wins.length === 0 ? 1 : 0,
+            steps: slot.steps,
+          });
+
+          if (!this.autoReset) {
+            slot.active = false;
+            break;
+          }
+          const seed = this.nextSeed++;
+          const dealIndex = this.nextDealIndex++;
+          slot.seed = seed;
+          slot.dealIndex = dealIndex;
+          slot.steps = 0;
+          slot.game.reset(seed, {
+            dealerSeat: dealIndex % 4,
+            kamoMode: dealIndex % 8 < 4,
+            birdCount: this.pickBirds(dealIndex),
+          });
+          continue;
+        }
+
+        const seat = slot.game.getDecisionSeat();
+        const role = slot.roles[seat];
+        const view = slot.game.getPublicState(seat);
+        stepTotal++;
+        if (role === 2) {
+          const style = (slot.seed + seat) % 5;
+          const id = chooseGen0(view, this.table, style);
+          slot.game.step(decodeAction(view, id));
+          slot.steps++;
+          continue;
+        }
+
+        queries.push({
+          envId: slot.envId,
+          seat,
+          role,
+          forced: view.legalActions.length === 1 ? 1 : 0,
+          view,
+          slot,
+        });
+        break;
+      }
+    }
+
+    this.pending = queries;
+    return this.packResponse(queries, finished, stepTotal);
+  }
+
+  private packResponse(queries: PendingQuery[], finished: FinishedRound[], stepTotal: number): Buffer {
+    const M = queries.length;
+    const F = finished.length;
+    const ch = this.featureVersion === 2 ? CHANNELS_V2 : CHANNELS;
+    const headerBytes = 16;
+    const finishedBytes = F * 64; // 16 int32 per finished round
+    const metaBytes = M * 16;
+    const featBytes = M * ch * 27 * 4;
+    const maskBytes = M * ACTION_COUNT * 4;
+    const oracleBytes = M * ORACLE_CHANNELS * 27 * 4;
+    const total = headerBytes + finishedBytes + metaBytes + featBytes + maskBytes + oracleBytes;
+    const buf = Buffer.allocUnsafe(total);
+
+    buf.writeUInt32LE(M, 0);
+    buf.writeUInt32LE(F, 4);
+    buf.writeUInt32LE(stepTotal >>> 0, 8);
+    buf.writeUInt32LE(ch, 12);
+
+    let off = headerBytes;
+    for (const r of finished) {
+      buf.writeInt32LE(r.envId, off);
+      buf.writeUInt32LE(r.seed >>> 0, off + 4);
+      buf.writeInt32LE(r.scoreDeltas[0], off + 8);
+      buf.writeInt32LE(r.scoreDeltas[1], off + 12);
+      buf.writeInt32LE(r.scoreDeltas[2], off + 16);
+      buf.writeInt32LE(r.scoreDeltas[3], off + 20);
+      buf.writeInt32LE(r.winMask, off + 24);
+      buf.writeInt32LE(r.dahuMask, off + 28);
+      buf.writeInt32LE(r.loserSeat, off + 32);
+      buf.writeInt32LE(r.isDraw, off + 36);
+      buf.writeInt32LE(r.steps, off + 40);
+      buf.writeInt32LE(r.trainDeltasX1000[0], off + 44);
+      buf.writeInt32LE(r.trainDeltasX1000[1], off + 48);
+      buf.writeInt32LE(r.trainDeltasX1000[2], off + 52);
+      buf.writeInt32LE(r.trainDeltasX1000[3], off + 56);
+      buf.writeInt32LE(0, off + 60);
+      off += 64;
+    }
+
+    for (const q of queries) {
+      buf.writeInt32LE(q.envId, off);
+      buf.writeInt32LE(q.seat, off + 4);
+      buf.writeInt32LE(q.role, off + 8);
+      buf.writeInt32LE(q.forced, off + 12);
+      off += 16;
+    }
+
+    const features = new Float32Array(buf.buffer, buf.byteOffset + off, M * ch * 27);
+    off += featBytes;
+    const masks = new Float32Array(buf.buffer, buf.byteOffset + off, M * ACTION_COUNT);
+    off += maskBytes;
+    const oracle = new Float32Array(buf.buffer, buf.byteOffset + off, M * ORACLE_CHANNELS * 27);
+
+    for (let i = 0; i < M; i++) {
+      const q = queries[i];
+      if (this.featureVersion === 2) {
+        packPublicV2(q.view, this.table, this.rowScratchV2);
+        const unpacked = unpackPublicV2(this.rowScratchV2);
+        features.set(unpacked.features, i * ch * 27);
+        masks.set(unpacked.legal_action_mask, i * ACTION_COUNT);
+      } else {
+        packPublic(q.view, this.table, this.rowScratchV1);
+        const unpacked = unpackPublic(this.rowScratchV1);
+        features.set(unpacked.features, i * ch * 27);
+        masks.set(unpacked.legal_action_mask, i * ACTION_COUNT);
+      }
+      encodeOracleFeatures(q.slot.game, q.seat, oracle, i);
+    }
+
+    return buf;
+  }
+}
+
+function writeFrame(payload: Buffer): void {
+  const lenBuf = Buffer.allocUnsafe(4);
+  lenBuf.writeUInt32LE(payload.length, 0);
+  process.stdout.write(lenBuf);
+  process.stdout.write(payload);
+}
+
+async function runStdioLoop() {
+  const tablePath = process.argv.find((a) => a.startsWith('--table='))?.slice(8);
+  const table = loadOrBuildSuitTable(tablePath);
+  const session = new BridgeSession(table);
+
+  let pendingBuf = Buffer.alloc(0);
+  for await (const chunk of process.stdin) {
+    const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    pendingBuf = pendingBuf.length ? Buffer.concat([pendingBuf, incoming]) : incoming;
+
+    while (pendingBuf.length >= 4) {
+      const frameLen = pendingBuf.readUInt32LE(0);
+      if (pendingBuf.length < 4 + frameLen) break;
+      const frame = pendingBuf.subarray(4, 4 + frameLen);
+      pendingBuf = pendingBuf.subarray(4 + frameLen);
+
+      const opcode = frame[0];
+      const body = frame.subarray(1);
+      if (opcode === OP_SHUTDOWN) {
+        process.exit(0);
+      } else if (opcode === OP_RESET) {
+        const cfg = JSON.parse(body.toString('utf8')) as ResetConfig;
+        writeFrame(session.reset(cfg));
+      } else if (opcode === OP_STEP) {
+        const actions = new Int32Array(body.byteLength / 4);
+        for (let i = 0; i < actions.length; i++) actions[i] = body.readInt32LE(i * 4);
+        writeFrame(session.step(actions));
+      } else {
+        throw new Error(`未知 opcode: ${opcode}`);
+      }
+    }
+  }
+}
+
+const isEntrypoint =
+  Boolean(process.argv[1]) &&
+  import.meta.url.endsWith(process.argv[1].replace(/\\/g, '/').split('/').pop()!);
+
+if (isEntrypoint) {
+  runStdioLoop().catch((err) => {
+    console.error('[ppoBridge] fatal:', err);
+    process.exit(1);
+  });
+}

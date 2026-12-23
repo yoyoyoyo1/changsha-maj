@@ -6,6 +6,7 @@ import path from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { TeahouseStore, teahouseStore } from './server/store.ts';
 import { RoomManager, roomManager as defaultRoomManager } from './server/roomManager.ts';
+import { loadDefaultGamePolicy, type GameAIPolicy } from './server/aiPolicy.ts';
 import type { SelfAction, ReactionAction, FightMoveId, RoomSettings, TauntId, TileCode, UserProfile } from './src/shared/types.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -194,6 +195,7 @@ function verifySameOriginOrHeader(req: express.Request): boolean {
 export interface AppServerOptions {
   store?: TeahouseStore;
   roomManager?: RoomManager;
+  aiPolicy?: GameAIPolicy | null;
   attachVite?: boolean;
   verifyIdToken?: (token: string) => Promise<{ uid: string; name?: string }>;
 }
@@ -203,6 +205,23 @@ export async function createAppServer(options: AppServerOptions = {}) {
   const rm = options.roomManager ?? defaultRoomManager;
   const verifyTokenFn = options.verifyIdToken ?? verifyFirebaseIdToken;
   const attachVite = options.attachVite ?? true;
+
+  let ownedPolicy: GameAIPolicy | null = null;
+  if (options.aiPolicy !== undefined) {
+    rm.setAIPolicy(options.aiPolicy);
+  } else if (!rm.getAIPolicy()) {
+    try {
+      ownedPolicy = await loadDefaultGamePolicy();
+      if (ownedPolicy) {
+        rm.setAIPolicy(ownedPolicy);
+        console.log(
+          `[AI] 已接入 ONNX 实战策略 ${ownedPolicy.name} (${ownedPolicy.modelPath}, epoch=${ownedPolicy.info?.epoch ?? '?'})`,
+        );
+      }
+    } catch (err) {
+      console.error('[AI] ONNX 模型加载失败，回退内置规则策略:', err);
+    }
+  }
 
   const app = express();
   app.set('trust proxy', 1);
@@ -237,7 +256,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   // ==================== REST API ROUTES ====================
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, service: 'yuelu-teahouse-mahjong' });
+    res.json({ ok: true, service: 'yuelu-teahouse-mahjong', ai: rm.getAIStatus() });
   });
 
   app.get('/api/auth/preset-codes', (_req, res) => {
@@ -665,6 +684,11 @@ export async function createAppServer(options: AppServerOptions = {}) {
         await vite.close();
       }
       rm.destroy();
+      if (ownedPolicy) {
+        if (rm.getAIPolicy() === ownedPolicy) rm.setAIPolicy(null);
+        await ownedPolicy.release();
+        ownedPolicy = null;
+      }
     },
   };
 }

@@ -1,0 +1,56 @@
+{
+  "featureVersion": 1,
+  "actionVersion": 1,
+  "channels": 64,
+  "tiles": 27,
+  "actionCount": 171,
+  "actionIds": {
+    "discard": 0,
+    "ting": 27,
+    "an_gang": 54,
+    "bu_gang": 81,
+    "kai_shai": 108,
+    "midway_sixi": 135,
+    "chi_low": 162,
+    "chi_middle": 163,
+    "chi_high": 164,
+    "peng": 165,
+    "gang": 166,
+    "hu": 167,
+    "pass": 168,
+    "qishou_hu": 169,
+    "haidi": 170
+  },
+  "manifestSHA256": "97a9e6f16e2fc2a072ac523839214267509ffaaa9f53d1673c181304bc47b5ac",
+  "teacher": "m13-gen0-v1",
+  "smoke": false,
+  "epoch": 5,
+  "valid": {
+    "samples": 246996,
+    "policyCE": 0.08762487437281864,
+    "valueMSE": 231.7511991037431,
+    "scoreMAE": 8.681945917911342,
+    "top1": 0.9639710764546794,
+    "freeTop1": 0.9638215265779042,
+    "discardTop1": 0.968864167088061,
+    "freeCount": 245975,
+    "discardCount": 176003,
+    "samplesPerSecond": 43751.6
+  },
+  "embeddingSize": 128,
+  "inputs": [
+    "features",
+    "legal_action_mask"
+  ],
+  "outputs": [
+    "logits",
+    "value",
+    "embedding"
+  ],
+  "opset": 17,
+  "sha256": "134e8558d09afa967ed647600bc40442ca76ca7a2116ebfe8b9a2c174f61275f",
+  "verifiedBatchSizes": [
+    1,
+    16
+  ]
+}

@@ -4,6 +4,8 @@
 
 [本地启动](#本地启动) · [单人闯关](#单人闯关) · [六关路线](#六关路线) · [计分规则](#分数怎么算) · [商店速查](#商店速查) · [万局复测](#方案-b-的万局复测) · [开发与验证](#开发与验证)
 
+麻将 AI 项目的进度、训练文件和接手步骤见[开发交接](HANDOFF.md)。
+
 ## 本地启动
 
 本项目已在 Node.js 24 和 npm 11 下验证。在项目根目录执行以下命令，已有依赖时可跳过安装。
@@ -158,6 +160,10 @@ npm run dev
 | --- | --- |
 | `npm run lint` | 检查 TypeScript 类型 |
 | `npm test` | 运行项目自动化测试 |
+| `npm run test:core` | 验证[何切无头内核](ARCHITECTURE.md)与房间规则的一致性 |
+| `npm run table:m12` | 生成单色向听与进张查表，并与原动态规划核验 |
+| `npm run bench:m13` | 在本机执行 [Gen 0 百万局基准](M1.3百万局基准.md)，默认 8 线程，只保留统计断点 |
+| `npm run export:m15 -- --resume` | 导出 [M1.5 监督训练数据](training/colab/README.md)，默认十万局，按片校验并续跑 |
 | `node --import tsx --test src/rogue/runEngine.test.ts` | 单独验证闯关规则和六关流程 |
 | `npm run build` | 构建前端生产包到 `dist/` |
 
