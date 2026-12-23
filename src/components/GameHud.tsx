@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { api } from '../services/api';
 import {
   calculateDiscardTingOptions,
   calculateTingInfo,
@@ -7,6 +8,7 @@ import {
   type DiscardTingOption,
 } from '../shared/mahjongRules';
 import { analyzeTrainingTurn, formatShantenLabel } from '../shared/trainingAdvisor';
+import { getAIProfileShortLabel } from '../shared/matchConfig';
 import { teahouseAudio } from '../engine/audio';
 import { CatAvatar } from './CatAvatar';
 import { MahjongTile } from './MahjongTile';
@@ -15,6 +17,7 @@ import type {
   ProjectedLabel,
 } from '../engine/mahjongSceneController';
 import type {
+  AIAdviceResult,
   SelfAction,
   ReactionAction,
   CameraPreset,
@@ -329,8 +332,9 @@ const ActionToken: React.FC<{
   onClick: () => void;
   disabled?: boolean;
   disabledReason?: string;
+  recommended?: boolean;
   children?: React.ReactNode;
-}> = ({ label, subLabel, tone, onClick, disabled, disabledReason, children }) => {
+}> = ({ label, subLabel, tone, onClick, disabled, disabledReason, recommended, children }) => {
   const s = TOKEN_STYLES[tone];
   const isHu = tone === 'hu';
   const isPass = tone === 'pass';
@@ -351,6 +355,10 @@ const ActionToken: React.FC<{
       className={`th-animate-callout group relative inline-flex items-center justify-center gap-2 sm:gap-2.5 rounded-xl border-2 transition-transform duration-100 active:scale-95 focus-visible:outline-amber-300 ${shellClass} ${
         disabled ? 'cursor-not-allowed opacity-70' : 'hover:-translate-y-0.5'
       } ${
+        recommended && !disabled
+          ? 'ring-2 ring-[#7cf2be] shadow-[0_0_18px_rgba(92,235,170,0.72)]'
+          : ''
+      } ${
         isHu
           ? 'h-[66px] min-w-[116px] px-5 sm:min-w-[126px] sm:px-6 max-sm:h-[48px] max-sm:min-w-[86px] max-sm:px-3.5 [@media(max-height:520px)]:h-[42px] [@media(max-height:520px)]:min-w-[68px] [@media(max-height:520px)]:px-2.5'
           : isPass
@@ -358,6 +366,11 @@ const ActionToken: React.FC<{
             : 'h-[62px] min-w-[96px] px-4 sm:min-w-[108px] sm:px-5 max-sm:h-[46px] max-sm:min-w-[72px] max-sm:px-3 [@media(max-height:520px)]:h-[40px] [@media(max-height:520px)]:min-w-[60px] [@media(max-height:520px)]:px-2'
       }`}
     >
+      {recommended && !disabled && (
+        <span className="pointer-events-none absolute -top-2.5 left-1/2 z-20 -translate-x-1/2 whitespace-nowrap rounded-full border border-[#a8ffe0] bg-gradient-to-b from-[#1e8760] to-[#0f4f37] px-1.5 py-[1px] text-[9px] font-black tracking-wide text-[#effff8] shadow-md">
+          AI一选
+        </span>
+      )}
       <span
         aria-hidden="true"
         className={`pointer-events-none absolute inset-[3px] rounded-[7px] border ${innerClass}`}
@@ -548,6 +561,31 @@ export const GameHud: React.FC<GameHudProps> = ({
 }) => {
   const [discard, setDiscard] = useState<RoomStateSnapshot['lastDiscard']>(null);
   const [visibleAnimId, setVisibleAnimId] = useState<number | null>(null);
+  const [nnAdvice, setNnAdvice] = useState<AIAdviceResult | null>(null);
+  const [nnAdviceLoading, setNnAdviceLoading] = useState(false);
+  const [nnAdviceError, setNnAdviceError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setNnAdvice(null);
+    setNnAdviceError(null);
+    setNnAdviceLoading(false);
+  }, [room.turnId, room.turnPhase, room.phase, room.roomCode]);
+
+  const handleRequestNNAdvice = useCallback(async () => {
+    const reqTurnId = room.turnId;
+    setNnAdviceLoading(true);
+    setNnAdviceError(null);
+    try {
+      const res = await api.getRoomAIAdvice(room.roomCode);
+      if (res.advice.turnId === reqTurnId) {
+        setNnAdvice(res.advice);
+      }
+    } catch (err) {
+      setNnAdviceError(err instanceof Error ? err.message : '获取 AI 一选失败');
+    } finally {
+      setNnAdviceLoading(false);
+    }
+  }, [room.roomCode, room.turnId]);
   const [showTauntWheel, setShowTauntWheel] = useState(false);
   const [showTingPopover, setShowTingPopover] = useState(false);
   const [showCamMenu, setShowCamMenu] = useState(false);
@@ -689,7 +727,21 @@ export const GameHud: React.FC<GameHudProps> = ({
     return trainingAdvice.byTile.get(focusedTileCode) ?? null;
   }, [trainingAdvice, focusedTileCode]);
 
-  const hasHandTopMarkers = hasTingMarkers || Boolean(trainingAdvice);
+  const activeNNAdvice =
+    nnAdvice && nnAdvice.turnId === room.turnId && room.phase === 'playing' ? nnAdvice : null;
+  const nnTop1 = activeNNAdvice?.candidates[0] ?? null;
+
+  const canRequestNNAdvice = Boolean(
+    room.phase === 'playing' &&
+      room.viewerRole === 'player' &&
+      (isMyDiscardTurn ||
+        Boolean(room.myReaction) ||
+        (room.turnPhase === 'qishou' && Boolean(room.myQishouTypes?.length)) ||
+        (room.turnPhase === 'haidi' && room.currentTurnSeat === room.viewerSeat)),
+  );
+
+  const hasHandTopMarkers =
+    hasTingMarkers || Boolean(trainingAdvice) || Boolean(nnTop1?.actionType === 'discard');
 
   useEffect(() => {
     onTingMarkersChange?.(hasHandTopMarkers);
@@ -828,6 +880,14 @@ export const GameHud: React.FC<GameHudProps> = ({
             >
               {room.settings.kamoMode ? '卡摸' : '常规'}
             </span>
+            {room.players.some((p) => p.isAI) && (
+              <>
+                <span className="hidden text-[#6f5840] sm:inline">·</span>
+                <span className="hidden font-semibold text-[#8ee6bd] whitespace-nowrap sm:inline">
+                  {getAIProfileShortLabel(room.settings.aiProfile)}
+                </span>
+              </>
+            )}
           </div>
 
           {!room.isSinglePlayer && !room.isWatchAIOnly && (
@@ -1048,17 +1108,25 @@ export const GameHud: React.FC<GameHudProps> = ({
 
       {/* ==================== 手牌上方可听打张角标、AI 一选角标与亮牌角标 ==================== */}
       {handTileAnchors.length > 0 &&
-        (hasTingMarkers || Boolean(trainingAdvice) || handTileAnchors.some((a) => a.qishouRevealed)) && (
+        (hasTingMarkers ||
+          Boolean(trainingAdvice) ||
+          Boolean(nnTop1?.actionType === 'discard') ||
+          handTileAnchors.some((a) => a.qishouRevealed)) && (
           <div className="pointer-events-none fixed inset-0 z-[22] overflow-hidden">
             {handTileAnchors.map((anchor) => {
               const opt =
                 hasTingMarkers && anchor.playable !== false
                   ? discardTingMap.get(anchor.code)
                   : undefined;
+              const isNNTop1Tile =
+                Boolean(nnTop1 && nnTop1.actionType === 'discard' && nnTop1.tile === anchor.code) &&
+                anchor.playable !== false;
               const isAiBest =
-                Boolean(trainingAdvice) &&
-                anchor.playable !== false &&
-                anchor.code === trainingAdvice!.best.tile;
+                isNNTop1Tile ||
+                (!activeNNAdvice &&
+                  Boolean(trainingAdvice) &&
+                  anchor.playable !== false &&
+                  anchor.code === trainingAdvice!.best.tile);
               const isRevealedTile = Boolean(anchor.qishouRevealed);
               if (!opt && !isAiBest && !isRevealedTile) return null;
               const isActive = anchor.key === selectedHandKey || anchor.key === hoveredHandKey;
@@ -1078,7 +1146,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                   <div className="flex items-center gap-0.5">
                     {isAiBest && (
                       <span className="inline-flex items-center rounded-full border border-[#8cf0c3]/95 bg-gradient-to-b from-[#1f7a58] to-[#114a34] px-1.5 py-[2px] text-[10px] leading-none font-extrabold tracking-tight text-[#ecfff6] shadow-[0_2px_8px_rgba(45,190,130,0.55)] [@media(max-height:520px)]:px-1 [@media(max-height:520px)]:text-[9px]">
-                        AI
+                        {isNNTop1Tile ? 'AI一选' : 'AI'}
                       </span>
                     )}
                     {isRevealedTile && (
@@ -1442,19 +1510,133 @@ export const GameHud: React.FC<GameHudProps> = ({
             </div>
           )}
 
+          {/* 神经网络 AI 一选浮层（展示 Top-3 推荐概率与本局预期净分） */}
+          {(activeNNAdvice || nnAdviceError) && (
+            <div className="pointer-events-auto mb-1 w-[min(calc(100vw-24px),360px)] rounded-xl border border-[#5ed8a5]/75 bg-[#0f241b]/94 px-3 py-2 shadow-[0_8px_24px_rgba(0,0,0,0.55)] backdrop-blur-sm">
+              {nnAdviceError ? (
+                <div className="flex items-center justify-between gap-2 text-[11px] text-[#ffb8ae]">
+                  <span>{nnAdviceError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setNnAdviceError(null)}
+                    className="text-[#c8b296] hover:text-white"
+                  >
+                    ✕
+                  </button>
+                </div>
+              ) : activeNNAdvice ? (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <div className="flex items-center gap-1.5">
+                      <span className="rounded bg-[#1a6849] px-1.5 py-0.5 text-[10px] font-black text-[#e6fff4]">
+                        AI 一选
+                      </span>
+                      <span className="text-[10px] text-[#98d8bd]">{activeNNAdvice.modelName}</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`font-num text-[11px] font-bold ${
+                          activeNNAdvice.expectedValue > 0.2
+                            ? 'text-[#7bf0b8]'
+                            : activeNNAdvice.expectedValue < -0.2
+                              ? 'text-[#ff9c90]'
+                              : 'text-[#d8c6a8]'
+                        }`}
+                      >
+                        预期 {activeNNAdvice.expectedValue >= 0 ? '+' : ''}
+                        {activeNNAdvice.expectedValue.toFixed(1)} 分
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setNnAdvice(null)}
+                        className="text-[11px] text-[#8eb6a3] hover:text-white"
+                        aria-label="收起 AI 一选"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  </div>
+                  <div className="space-y-1">
+                    {activeNNAdvice.candidates.map((cand, idx) => {
+                      const pct = Math.round(cand.prob * 100);
+                      const isDiscard = cand.actionType === 'discard' && cand.tile !== undefined;
+                      return (
+                        <button
+                          key={cand.id}
+                          type="button"
+                          onClick={() => {
+                            if (isDiscard && cand.tile !== undefined) {
+                              selectDiscardOptionTile(cand.tile);
+                            }
+                          }}
+                          className={`group flex w-full items-center gap-2 rounded-lg border px-2 py-1 text-left transition-colors ${
+                            idx === 0
+                              ? 'border-[#6ee7b7]/70 bg-[#153c2b]/90 text-[#ecfff6]'
+                              : 'border-[#2b5241]/60 bg-[#102b20]/70 text-[#c6e4d6] hover:border-[#4c8f73]'
+                          }`}
+                        >
+                          <span
+                            className={`font-num w-4 text-[10px] font-black ${
+                              idx === 0 ? 'text-[#8cf0c3]' : 'text-[#7ea996]'
+                            }`}
+                          >
+                            #{idx + 1}
+                          </span>
+                          <span className="min-w-[84px] text-xs font-bold">{cand.label}</span>
+                          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[#0a1a13]">
+                            <div
+                              className={`h-full rounded-full ${
+                                idx === 0
+                                  ? 'bg-gradient-to-r from-[#34d399] to-[#a7f3d0]'
+                                  : 'bg-[#4f8f75]'
+                              }`}
+                              style={{ width: `${Math.max(4, pct)}%` }}
+                            />
+                          </div>
+                          <span className="font-num w-9 text-right text-[11px] font-bold">
+                            {pct}%
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          )}
+
           <div className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-2.5 sm:gap-3 max-sm:gap-2 [@media(max-height:520px)]:gap-1.5">
+            {canRequestNNAdvice && (
+              <button
+                type="button"
+                disabled={nnAdviceLoading}
+                onClick={() => void handleRequestNNAdvice()}
+                title="调用神经网络查询当前回合 AI 一选与 Top-3 推荐"
+                className={`inline-flex h-[40px] items-center gap-1.5 rounded-xl border px-3 text-xs font-bold shadow-md transition-all active:scale-95 disabled:opacity-60 max-sm:h-[36px] max-sm:px-2.5 [@media(max-height:520px)]:h-[34px] ${
+                  activeNNAdvice
+                    ? 'border-[#7cf2be] bg-[#16523a] text-[#ecfff6]'
+                    : 'border-[#48a87e]/80 bg-[#123628]/92 text-[#b8f5da] hover:border-[#7cf2be] hover:bg-[#184b36]'
+                }`}
+              >
+                <Lightbulb className={`h-3.5 w-3.5 ${nnAdviceLoading ? 'animate-pulse' : ''}`} />
+                <span>{nnAdviceLoading ? '算牌中…' : 'AI 一选'}</span>
+              </button>
+            )}
+
             {room.turnPhase === 'qishou' && room.myQishouTypes && room.myQishouTypes.length > 0 && (
               <>
                 <ActionToken
                   label="起手胡"
                   subLabel={`${room.myQishouTypes.join('·')} · 摇骰`}
                   tone="hu"
+                  recommended={nnTop1?.actionType === 'qishou_hu'}
                   onClick={() => onSelfAction('qishou_hu')}
                 />
                 <ActionToken
                   label="不胡"
                   subLabel="放弃起手胡"
                   tone="pass"
+                  recommended={nnTop1?.actionType === 'pass'}
                   onClick={() => onSelfAction('pass')}
                 />
                 <ReactionCountdownPill
@@ -1471,12 +1653,14 @@ export const GameHud: React.FC<GameHudProps> = ({
                   label="摸海底"
                   subLabel="最后一张 · 双鸟"
                   tone="kaishai"
+                  recommended={nnTop1?.actionType === 'haidi'}
                   onClick={() => onSelfAction('haidi')}
                 />
                 <ActionToken
                   label="过"
                   subLabel="放弃摸牌"
                   tone="pass"
+                  recommended={nnTop1?.actionType === 'pass'}
                   onClick={() => onSelfAction('pass')}
                 />
                 <ReactionCountdownPill
@@ -1494,6 +1678,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                     label="胡"
                     subLabel={room.mySelfActions.huFans?.map(displayFan).join('·') || '自摸胡牌'}
                     tone="hu"
+                    recommended={nnTop1?.actionType === 'hu'}
                     onClick={() => onSelfAction('hu')}
                   />
                 )}
@@ -1502,6 +1687,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                     label="过"
                     subLabel="放弃胡牌"
                     tone="pass"
+                    recommended={nnTop1?.actionType === 'pass'}
                     onClick={() => onSelfAction('pass')}
                   />
                 )}
@@ -1515,6 +1701,10 @@ export const GameHud: React.FC<GameHudProps> = ({
                           label="补张"
                           subLabel={concealed ? '暗杠补一张' : '加杠补一张'}
                           tone="bu"
+                          recommended={
+                            nnTop1?.actionType === (concealed ? 'an_gang' : 'bu_gang') &&
+                            nnTop1?.tile === tile
+                          }
                           onClick={() => onSelfAction(concealed ? 'an_gang' : 'bu_gang', tile)}
                         >
                           <MahjongTile code={tile} size="xs" backStyle={tileBackStyle} />
@@ -1525,6 +1715,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                           tone="kaishai"
                           disabled={!enabled}
                           disabledReason="开杠后需处于听牌状态方可开骰"
+                          recommended={nnTop1?.actionType === 'kai_shai' && nnTop1?.tile === tile}
                           onClick={() => onSelfAction('kai_shai', tile)}
                         >
                           <MahjongTile code={tile} size="xs" backStyle={tileBackStyle} disabled={!enabled} />
@@ -1538,6 +1729,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                     label="四喜"
                     subLabel="摇骰算分"
                     tone="sixi"
+                    recommended={nnTop1?.actionType === 'midway_sixi'}
                     onClick={() => onSelfAction('midway_sixi')}
                   />
                 )}
@@ -1581,6 +1773,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                     label="胡"
                     subLabel={room.myReaction.huFans?.map(displayFan).join('·') || '点炮胡'}
                     tone="hu"
+                    recommended={nnTop1?.actionType === 'hu'}
                     onClick={() => onReact('hu')}
                   />
                 )}
@@ -1589,6 +1782,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                     label="补张"
                     subLabel="明杠补一张"
                     tone="bu"
+                    recommended={nnTop1?.actionType === 'gang'}
                     onClick={() => onReact('gang')}
                   />
                 )}
@@ -1599,6 +1793,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                     tone="kaishai"
                     disabled={!room.myReaction.canKaiShai}
                     disabledReason="开杠后需处于听牌状态方可开骰"
+                    recommended={nnTop1?.actionType === 'kai_shai'}
                     onClick={() => onReact('kai_shai')}
                   />
                 )}
@@ -1607,16 +1802,23 @@ export const GameHud: React.FC<GameHudProps> = ({
                     label="碰"
                     subLabel={tileLabel(room.myReaction.discardedTile)}
                     tone="peng"
+                    recommended={nnTop1?.actionType === 'peng'}
                     onClick={() => onReact('peng')}
                   />
                 )}
                 {room.myReaction.chiOptions.map((pair, idx) => {
                   const seq = sortTiles([pair[0], pair[1], room.myReaction!.discardedTile]);
+                  const isRecChi =
+                    nnTop1?.actionType === 'chi' &&
+                    Boolean(nnTop1.chiPair) &&
+                    ((nnTop1.chiPair![0] === pair[0] && nnTop1.chiPair![1] === pair[1]) ||
+                      (nnTop1.chiPair![0] === pair[1] && nnTop1.chiPair![1] === pair[0]));
                   return (
                     <ActionToken
                       key={idx}
                       label="吃"
                       tone="chi"
+                      recommended={isRecChi}
                       onClick={() => onReact('chi', pair)}
                     >
                       <div className="flex items-end gap-[3px]">
@@ -1633,7 +1835,12 @@ export const GameHud: React.FC<GameHudProps> = ({
                     </ActionToken>
                   );
                 })}
-                <ActionToken label="过" tone="pass" onClick={() => onReact('pass')} />
+                <ActionToken
+                  label="过"
+                  tone="pass"
+                  recommended={nnTop1?.actionType === 'pass'}
+                  onClick={() => onReact('pass')}
+                />
 
                 <ReactionCountdownPill
                   deadline={room.turnDeadline}

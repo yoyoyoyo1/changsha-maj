@@ -1,5 +1,10 @@
 import { existsSync } from 'node:fs';
-import type { Action } from '../src/mahjong-core/engine/RuleAdapter.ts';
+import {
+  ACTION_COUNT,
+  ACTION_ID,
+  decodeAction,
+  type Action,
+} from '../src/mahjong-core/engine/RuleAdapter.ts';
 import type { PlayerView } from '../src/mahjong-core/features/encoder.ts';
 import {
   loadNodePolicy,
@@ -8,11 +13,24 @@ import {
   type NodePolicyHandle,
 } from '../src/mahjong-core/inference/nodePolicy.ts';
 import type { SuitTable } from '../src/mahjong-core/lookup/suitTable.ts';
+import { AI_PROFILE_CATALOG } from '../src/shared/matchConfig.ts';
+import { sortTiles, tileLabel } from '../src/shared/mahjongRules.ts';
+import type {
+  AIActionCandidate,
+  AIAdviceResult,
+  AIDecisionRating,
+  AIProfileId,
+  AIProfileOption,
+  PaipuAIDecisionReview,
+  PaipuAIReview,
+  TileCode,
+} from '../src/shared/types.ts';
 
 export interface GameAIPrediction {
   id: number;
   action: Action;
   value: number;
+  logits?: Float32Array;
 }
 
 export interface GameAIPolicy {
@@ -34,12 +52,300 @@ export interface GameAIStatus {
   fallbacks: number;
 }
 
-const DEFAULT_MODEL_DIR = 'models/gen1';
+/** 各可选 AI 类别对应的模型目录映射。 */
+const PROFILE_MODEL_DIRS: Record<Exclude<AIProfileId, 'auto' | 'rule'>, string> = {
+  'v2-gen3': 'models/v2-gen3',
+  'v2-gen2': 'models/v2-gen2',
+  gen1: 'models/gen1',
+};
+
+/** 优先加载终极 V2 PPO 模型，不存在时自动回落至 V1 Gen 1。 */
+const DEFAULT_MODEL_CANDIDATES = ['models/v2-gen3', 'models/v2-gen2', 'models/gen1'];
+const ADVICE_TEMPERATURE = 1.6;
+
+function hasModelDirReady(dir: string): boolean {
+  const { modelPath, infoPath } = resolveModelFiles(dir);
+  return existsSync(modelPath) && existsSync(infoPath);
+}
+
+/** 扫描本地可用模型权重，返回供前端开房选择的 AI 类别清单及推荐默认档位。 */
+export function listAIProfileOptions(): AIProfileOption[] {
+  const mode = (process.env.MAHJONG_AI_MODE ?? 'onnx').trim().toLowerCase();
+  const neuralEnabled = mode !== 'rule' && mode !== 'off' && mode !== 'disabled';
+  let defaultAssigned = false;
+
+  return AI_PROFILE_CATALOG.map((item) => {
+    const available =
+      item.id === 'rule'
+        ? true
+        : neuralEnabled && hasModelDirReady(PROFILE_MODEL_DIRS[item.id as Exclude<AIProfileId, 'auto' | 'rule'>]);
+    const isDefault = available && !defaultAssigned;
+    if (isDefault) defaultAssigned = true;
+    return {
+      ...item,
+      available,
+      isDefault,
+    };
+  });
+}
+
+/** 判断已加载的策略是否对应指定 AI 类别（避免重复加载同一份 ONNX 权重）。 */
+export function policyMatchesProfile(policy: GameAIPolicy | null, profile: AIProfileId): boolean {
+  if (!policy || profile === 'rule') return false;
+  if (profile === 'auto') return true;
+  const lowerPath = (policy.modelPath ?? '').replace(/\\/g, '/').toLowerCase();
+  const lowerName = policy.name.toLowerCase();
+  if (profile === 'v2-gen3') return lowerPath.includes('/v2-gen3/') || lowerName.includes('v2-gen3');
+  if (profile === 'v2-gen2') return lowerPath.includes('/v2-gen2/') || lowerName.includes('v2-gen2');
+  if (profile === 'gen1') return lowerPath.includes('/gen1/') || lowerName.includes('gen1');
+  return false;
+}
+
+/** 按房间指定的 AI 类别按需加载对应 ONNX 策略；rule 返回 null，缺失文件时返回 null。 */
+export async function loadGamePolicyByProfile(profile: AIProfileId): Promise<GameAIPolicy | null> {
+  if (profile === 'rule') return null;
+  if (profile === 'auto') return loadDefaultGamePolicy();
+  const dir = PROFILE_MODEL_DIRS[profile];
+  if (!dir || !hasModelDirReady(dir)) return null;
+  const handle = await loadNodePolicy(dir, { threads: 2 });
+  return wrapNodePolicy(handle);
+}
+
+/** 将 171 维动作空间中的任意合法动作转为简明中文标签。 */
+export function formatActionLabel(id: number, action: Action, offeredTile?: TileCode): string {
+  switch (action.type) {
+    case 'discard': {
+      const isTing = id >= ACTION_ID.ting && id < ACTION_ID.an_gang;
+      return `打 ${tileLabel(action.tile)}${isTing ? '(听)' : ''}`;
+    }
+    case 'an_gang':
+      return `暗杠 ${tileLabel(action.tile)}`;
+    case 'bu_gang':
+      return `加杠 ${tileLabel(action.tile)}`;
+    case 'kai_shai':
+      return `开骰 ${tileLabel(action.tile)}`;
+    case 'midway_sixi':
+      return `四喜 ${tileLabel(action.tile)}`;
+    case 'chi': {
+      const seq =
+        offeredTile !== undefined
+          ? sortTiles([action.chiPair[0], action.chiPair[1], offeredTile])
+          : sortTiles([...action.chiPair]);
+      return `吃 ${seq.map(tileLabel).join('')}`;
+    }
+    case 'peng':
+      return offeredTile !== undefined ? `碰 ${tileLabel(offeredTile)}` : '碰';
+    case 'gang':
+      return offeredTile !== undefined ? `明杠 ${tileLabel(offeredTile)}` : '明杠';
+    case 'hu':
+      return '胡牌';
+    case 'pass':
+      return '过';
+    case 'qishou_hu':
+      return '起手胡';
+    case 'haidi':
+      return '摸海底';
+  }
+}
+
+/** 从模型 logits[171] 经合法掩码 + 温度 Softmax 提取 Top-K 推荐动作及全量合法概率。 */
+export function extractTopCandidates(
+  view: PlayerView,
+  logits: Float32Array | undefined,
+  fallbackId: number,
+  topK = 3,
+  temperature = ADVICE_TEMPERATURE,
+): { candidates: AIActionCandidate[]; probs: Float32Array } {
+  const probs = new Float32Array(ACTION_COUNT);
+  const legalIds = view.legalActionIds;
+  const offered = view.myReaction?.discardedTile;
+
+  if (!logits || logits.length < ACTION_COUNT || legalIds.length === 0) {
+    if (legalIds.length > 0 && view.legal_action_mask[fallbackId]) {
+      probs[fallbackId] = 1;
+      const act = decodeAction(view, fallbackId);
+      return {
+        probs,
+        candidates: [
+          {
+            id: fallbackId,
+            actionType: act.type,
+            label: formatActionLabel(fallbackId, act, offered),
+            tile: 'tile' in act ? act.tile : offered,
+            chiPair: act.type === 'chi' ? [...act.chiPair] : undefined,
+            isTing: fallbackId >= ACTION_ID.ting && fallbackId < ACTION_ID.an_gang,
+            prob: 1,
+            logit: 0,
+          },
+        ],
+      };
+    }
+    return { probs, candidates: [] };
+  }
+
+  const invT = 1 / Math.max(0.1, temperature);
+  let maxScaled = -Infinity;
+  for (const id of legalIds) {
+    const v = logits[id] * invT;
+    if (v > maxScaled) maxScaled = v;
+  }
+  let sumExp = 0;
+  for (const id of legalIds) {
+    const e = Math.exp(logits[id] * invT - maxScaled);
+    probs[id] = e;
+    sumExp += e;
+  }
+  if (sumExp > 0) {
+    for (const id of legalIds) probs[id] /= sumExp;
+  }
+
+  const sorted = [...legalIds].sort((a, b) => logits[b] - logits[a] || a - b);
+  const candidates: AIActionCandidate[] = [];
+  for (const id of sorted.slice(0, Math.max(1, topK))) {
+    const act = decodeAction(view, id);
+    candidates.push({
+      id,
+      actionType: act.type,
+      label: formatActionLabel(id, act, offered),
+      tile: 'tile' in act ? act.tile : act.type === 'peng' || act.type === 'gang' ? offered : undefined,
+      chiPair: act.type === 'chi' ? [...act.chiPair] : undefined,
+      isTing: id >= ACTION_ID.ting && id < ACTION_ID.an_gang,
+      prob: Number(probs[id].toFixed(4)),
+      logit: Number(logits[id].toFixed(3)),
+    });
+  }
+  return { candidates, probs };
+}
+
+/** 对当前玩家视角生成单步「AI 一选 + Top-3 推荐 + 预期净分」。 */
+export async function buildAIAdvice(
+  policy: GameAIPolicy,
+  view: PlayerView,
+  turnId: number,
+): Promise<AIAdviceResult> {
+  const [pred] = await policy.predict([view]);
+  const { candidates } = extractTopCandidates(view, pred.logits, pred.id, 3);
+  return {
+    turnId,
+    turnPhase: view.turnPhase as AIAdviceResult['turnPhase'],
+    seatIndex: view.seatIndex,
+    modelName: policy.name,
+    expectedValue: Number(pred.value.toFixed(2)),
+    candidates,
+  };
+}
+
+export interface RecordedDecisionSample {
+  view: PlayerView;
+  playerActionId: number;
+}
+
+/** 对整局真人玩家的全部关键决策做单次批量神经网络复盘检讨，统计一致率、恶手/疑问手及期望分曲线。 */
+export async function analyzeRoundDecisions(
+  policy: GameAIPolicy,
+  samples: RecordedDecisionSample[],
+): Promise<PaipuAIReview | null> {
+  const freeSamples = samples.filter((s) => s.view.legalActions.length > 1);
+  if (freeSamples.length === 0) return null;
+
+  const preds = await policy.predict(freeSamples.map((s) => s.view));
+  const decisions: PaipuAIDecisionReview[] = [];
+  let top1Matches = 0;
+  let top3Matches = 0;
+  let blunderCount = 0;
+  let inaccuracyCount = 0;
+  let goodCount = 0;
+  let prevValue: number | null = null;
+
+  for (let i = 0; i < freeSamples.length; i++) {
+    const { view, playerActionId } = freeSamples[i];
+    const pred = preds[i];
+    const { candidates, probs } = extractTopCandidates(view, pred.logits, pred.id, 3);
+    if (candidates.length === 0) continue;
+
+    const top1 = candidates[0];
+    const offered = view.myReaction?.discardedTile;
+    const playerAction = decodeAction(view, playerActionId);
+    const playerProb = Number(probs[playerActionId].toFixed(4));
+    const playerLogit = pred.logits ? pred.logits[playerActionId] : top1.logit;
+    const logitGap = Number(Math.max(0, top1.logit - playerLogit).toFixed(3));
+    const expectedValue = Number(pred.value.toFixed(2));
+    const valueDelta = prevValue === null ? 0 : Number((expectedValue - prevValue).toFixed(2));
+    prevValue = expectedValue;
+
+    let rating: AIDecisionRating;
+    if (playerActionId === top1.id) {
+      rating = 'match';
+      top1Matches++;
+      top3Matches++;
+    } else {
+      if (candidates.some((c) => c.id === playerActionId)) top3Matches++;
+      if (logitGap >= 3.2 && playerProb < 0.06) {
+        rating = 'blunder';
+        blunderCount++;
+      } else if (playerProb >= 0.16 || logitGap <= 1.2) {
+        rating = 'good';
+        goodCount++;
+      } else {
+        rating = 'inaccuracy';
+        inaccuracyCount++;
+      }
+    }
+
+    const phase =
+      view.turnPhase === 'qishou' || view.turnPhase === 'react' || view.turnPhase === 'haidi'
+        ? view.turnPhase
+        : 'discard';
+
+    decisions.push({
+      step: decisions.length + 1,
+      turnPhase: phase,
+      wallRemaining: view.wallRemaining,
+      playerActionId,
+      playerActionLabel: formatActionLabel(playerActionId, playerAction, offered),
+      playerTile: 'tile' in playerAction ? playerAction.tile : offered,
+      playerProb,
+      top1,
+      candidates,
+      expectedValue,
+      valueDelta,
+      logitGap,
+      rating,
+    });
+  }
+
+  if (decisions.length === 0) return null;
+  return {
+    modelName: policy.name,
+    totalDecisions: decisions.length,
+    top1Matches,
+    top3Matches,
+    agreementRate: Number((top1Matches / decisions.length).toFixed(4)),
+    top3Rate: Number((top3Matches / decisions.length).toFixed(4)),
+    blunderCount,
+    inaccuracyCount,
+    goodCount,
+    decisions,
+  };
+}
 
 /** 将 Node ONNX 策略包装为服务端 RoomManager 可注入的策略接口。 */
 export function wrapNodePolicy(handle: NodePolicyHandle, name?: string): GameAIPolicy {
+  const lower = handle.modelPath.toLowerCase();
+  const isV2 = handle.info.featureVersion === 2;
   const inferredName =
-    name ?? (handle.modelPath.toLowerCase().includes('ppo') ? 'ppo-onnx' : 'gen1-onnx');
+    name ??
+    (lower.includes('v2-gen3')
+      ? 'v2-gen3-ppo'
+      : lower.includes('v2-gen2')
+        ? 'v2-gen2-ppo'
+        : isV2 && lower.includes('ppo')
+          ? 'v2-ppo-onnx'
+          : isV2
+            ? 'v2-sl-onnx'
+            : lower.includes('ppo')
+              ? 'ppo-onnx'
+              : 'gen1-onnx');
   return {
     name: inferredName,
     modelPath: handle.modelPath,
@@ -47,25 +353,27 @@ export function wrapNodePolicy(handle: NodePolicyHandle, name?: string): GameAIP
     table: handle.table,
     async predict(views: PlayerView[]) {
       const results = await handle.predict(views);
-      return results.map((r) => ({ id: r.id, action: r.action, value: r.value }));
+      return results.map((r) => ({ id: r.id, action: r.action, value: r.value, logits: r.logits }));
     },
     release: () => handle.release(),
   };
 }
 
-/** 按环境变量与本地权重文件自动加载默认 ONNX AI；显式设为 rule 或无权重时返回 null 回退规则 AI。 */
+/** 按环境变量与本地权重文件自动加载默认 ONNX AI；优先 V2 Gen 3 -> V2 Gen 2 -> V1 Gen 1。 */
 export async function loadDefaultGamePolicy(): Promise<GameAIPolicy | null> {
   const mode = (process.env.MAHJONG_AI_MODE ?? 'onnx').trim().toLowerCase();
   if (mode === 'rule' || mode === 'off' || mode === 'disabled') {
     return null;
   }
 
-  const target = (process.env.MAHJONG_AI_MODEL ?? DEFAULT_MODEL_DIR).trim() || DEFAULT_MODEL_DIR;
-  const { modelPath, infoPath } = resolveModelFiles(target);
-  if (!existsSync(modelPath) || !existsSync(infoPath)) {
-    return null;
+  const explicit = (process.env.MAHJONG_AI_MODEL ?? '').trim();
+  const candidates = explicit ? [explicit] : DEFAULT_MODEL_CANDIDATES;
+  for (const target of candidates) {
+    const { modelPath, infoPath } = resolveModelFiles(target);
+    if (existsSync(modelPath) && existsSync(infoPath)) {
+      const handle = await loadNodePolicy(target, { threads: 2 });
+      return wrapNodePolicy(handle);
+    }
   }
-
-  const handle = await loadNodePolicy(target, { threads: 2 });
-  return wrapNodePolicy(handle);
+  return null;
 }

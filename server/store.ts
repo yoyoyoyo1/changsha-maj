@@ -425,6 +425,15 @@ export class TeahouseStore {
     this.save();
     return true;
   }
+
+  updatePaipuAIReview(userId: string, recordId: string, review: PaipuRecord['aiReview']): boolean {
+    if (!review) return false;
+    const rec = (this.data.paipuRecords ?? []).find((r) => r.userId === userId && r.id === recordId);
+    if (!rec) return false;
+    rec.aiReview = review;
+    this.save();
+    return true;
+  }
 }
 
 export const teahouseStore = new TeahouseStore();

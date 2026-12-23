@@ -1,0 +1,71 @@
+{
+  "featureVersion": 2,
+  "actionVersion": 1,
+  "channels": 80,
+  "tiles": 27,
+  "actionCount": 171,
+  "actionIds": {
+    "discard": 0,
+    "ting": 27,
+    "an_gang": 54,
+    "bu_gang": 81,
+    "kai_shai": 108,
+    "midway_sixi": 135,
+    "chi_low": 162,
+    "chi_middle": 163,
+    "chi_high": 164,
+    "peng": 165,
+    "gang": 166,
+    "hu": 167,
+    "pass": 168,
+    "qishou_hu": 169,
+    "haidi": 170
+  },
+  "teacher": "ppo-selfplay-v2",
+  "arch": "v2",
+  "smoke": false,
+  "epoch": 72,
+  "evalVsGen0": {
+    "rounds": 256,
+    "meanNet": 1.1758,
+    "ci95": 2.8406,
+    "winRate": 0.2461,
+    "dahuRate": 0.0664,
+    "dealInRate": 0.1211,
+    "drawRate": 0.0508
+  },
+  "evalVsAnchor1v3": {
+    "rounds": 256,
+    "meanNet": -0.125,
+    "ci95": 2.2498,
+    "winRate": 0.2422,
+    "dahuRate": 0.0586,
+    "dealInRate": 0.1172,
+    "drawRate": 0.0312
+  },
+  "evalVsAnchor3v1": {
+    "rounds": 256,
+    "meanNet": -0.0273,
+    "ci95": 0.6082,
+    "winRate": 0.2396,
+    "dahuRate": 0.0352,
+    "dealInRate": 0.1237,
+    "drawRate": 0.0273
+  },
+  "embeddingSize": 128,
+  "inputs": [
+    "features",
+    "legal_action_mask"
+  ],
+  "outputs": [
+    "logits",
+    "value",
+    "embedding"
+  ],
+  "opset": 17,
+  "sha256": "fd1fc2d9cdf96603d2ad1aeda19eaac2648eee49fe6e03df7ea8377e6165224d",
+  "verifiedBatchSizes": [
+    1,
+    16
+  ]
+}

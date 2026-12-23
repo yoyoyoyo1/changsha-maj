@@ -3,7 +3,12 @@ import { api } from '../services/api';
 import { tileLabel } from '../shared/mahjongRules';
 import { CatAvatar } from './CatAvatar';
 import { MahjongBirdTile, MahjongHandSummary, MahjongTile } from './MahjongTile';
-import type { PaipuActionEvent, PaipuRecord, TileBackStyle } from '../shared/types';
+import type {
+  AIDecisionRating,
+  PaipuActionEvent,
+  PaipuRecord,
+  TileBackStyle,
+} from '../shared/types';
 import {
   ScrollText,
   X,
@@ -22,7 +27,37 @@ interface PaipuModalProps {
 const WIND_NAMES = ['东', '南', '西', '北'];
 
 type ListFilter = 'all' | 'win' | 'loss' | 'dahu' | 'draw';
-type DetailTab = 'final' | 'opening' | 'flow';
+type DetailTab = 'final' | 'opening' | 'flow' | 'ai';
+
+const RATING_META: Record<AIDecisionRating, { label: string; cls: string; dot: string }> = {
+  match: {
+    label: 'AI一选',
+    cls: 'border-[#48a87e]/80 bg-[#133b2a] text-[#8ef5c6]',
+    dot: '#4ade80',
+  },
+  good: {
+    label: '合理次选',
+    cls: 'border-[#4b94a8]/75 bg-[#123340] text-[#a7e9fa]',
+    dot: '#38bdf8',
+  },
+  inaccuracy: {
+    label: '疑问手',
+    cls: 'border-[#d6a244]/80 bg-[#3f2b10] text-[#ffe19c]',
+    dot: '#f59e0b',
+  },
+  blunder: {
+    label: '恶手',
+    cls: 'border-[#e06459]/85 bg-[#4d1713] text-[#ffb5ad]',
+    dot: '#f87171',
+  },
+};
+
+const PHASE_LABELS: Record<'qishou' | 'discard' | 'react' | 'haidi', string> = {
+  qishou: '起手',
+  discard: '出牌',
+  react: '响应',
+  haidi: '海底',
+};
 
 function displayFan(name: string): string {
   return name === '全球人' ? '全求人' : name;
@@ -78,6 +113,8 @@ export const PaipuModal: React.FC<PaipuModalProps> = ({ backStyle = 'jade', onCl
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detailTab, setDetailTab] = useState<DetailTab>('final');
   const [onlyKeyActions, setOnlyKeyActions] = useState(false);
+  const [onlyMistakes, setOnlyMistakes] = useState(false);
+  const [focusedReviewStep, setFocusedReviewStep] = useState<number | null>(null);
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
@@ -329,8 +366,15 @@ export const PaipuModal: React.FC<PaipuModalProps> = ({ backStyle = 'jade', onCl
                     <span>
                       {formatTime(rec.playedAt)} · 第{rec.roundNumber}/{rec.totalRounds}局
                     </span>
-                    <span>
-                      {rec.settings.kamoMode ? '卡摸' : '常规'} · 扎{rec.settings.birdCount}鸟
+                    <span className="flex items-center gap-1.5">
+                      {rec.aiReview && (
+                        <span className="rounded bg-[#133a29] px-1 py-[1px] font-num text-[9px] font-bold text-[#8cf0c3]">
+                          AI {Math.round(rec.aiReview.agreementRate * 100)}%
+                        </span>
+                      )}
+                      <span>
+                        {rec.settings.kamoMode ? '卡摸' : '常规'} · 扎{rec.settings.birdCount}鸟
+                      </span>
                     </span>
                   </div>
                 </button>
@@ -427,12 +471,21 @@ export const PaipuModal: React.FC<PaipuModalProps> = ({ backStyle = 'jade', onCl
                         ['final', '终局牌型'],
                         ['opening', '起手暗牌'],
                         ['flow', `行牌流水 (${selected.actions.length})`],
+                        [
+                          'ai',
+                          selected.aiReview
+                            ? `AI 复盘 (${Math.round(selected.aiReview.agreementRate * 100)}%)`
+                            : 'AI 复盘',
+                        ],
                       ] as [DetailTab, string][]
                     ).map(([id, label]) => (
                       <button
                         key={id}
                         type="button"
-                        onClick={() => setDetailTab(id)}
+                        onClick={() => {
+                          setDetailTab(id);
+                          setFocusedReviewStep(null);
+                        }}
                         className={`rounded-md px-3 py-1 text-xs font-bold transition-colors ${
                           detailTab === id
                             ? 'bg-[#cfa044] text-[#1a1007]'
@@ -456,6 +509,21 @@ export const PaipuModal: React.FC<PaipuModalProps> = ({ backStyle = 'jade', onCl
                     >
                       <Filter className="h-3 w-3" />
                       {onlyKeyActions ? '仅看吃碰杠四喜胡' : '全部步骤'}
+                    </button>
+                  )}
+
+                  {detailTab === 'ai' && selected.aiReview && (
+                    <button
+                      type="button"
+                      onClick={() => setOnlyMistakes((v) => !v)}
+                      className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-semibold ${
+                        onlyMistakes
+                          ? 'border-[#e06459] bg-[#451714] text-[#ffb5ad]'
+                          : 'border-[#4a3322] bg-[#1a110b] text-[#baa282]'
+                      }`}
+                    >
+                      <Filter className="h-3 w-3" />
+                      {onlyMistakes ? '仅看恶手与疑问手' : '全部决策'}
                     </button>
                   )}
                 </div>
@@ -763,6 +831,272 @@ export const PaipuModal: React.FC<PaipuModalProps> = ({ backStyle = 'jade', onCl
                           </div>
                         );
                       })
+                    )}
+                  </div>
+                )}
+
+                {/* Tab 4: AI 复盘检讨（一致率、恶手标记与每巡局势期望分曲线） */}
+                {detailTab === 'ai' && (
+                  <div className="space-y-3">
+                    {!selected.aiReview ? (
+                      <div className="rounded-xl border border-[#452f1f] bg-[#19100a] px-4 py-10 text-center text-xs text-[#b59d7e]">
+                        该局暂无 AI 复盘检讨（早期历史牌谱或该局无自由决策）。新打完的对局会自动调用神经网络生成逐巡检讨与期望分走势。
+                      </div>
+                    ) : (
+                      (() => {
+                        const review = selected.aiReview;
+                        const pts = review.decisions;
+                        const maxAbs = Math.max(
+                          4,
+                          ...pts.map((d) => Math.abs(d.expectedValue)),
+                        );
+                        const W = 560;
+                        const H = 132;
+                        const padX = 28;
+                        const padY = 16;
+                        const xOf = (idx: number) =>
+                          pts.length <= 1
+                            ? W / 2
+                            : padX + (idx / (pts.length - 1)) * (W - padX * 2);
+                        const yOf = (val: number) =>
+                          H / 2 - (val / maxAbs) * (H / 2 - padY);
+                        const polyline = pts
+                          .map((d, i) => `${xOf(i).toFixed(1)},${yOf(d.expectedValue).toFixed(1)}`)
+                          .join(' ');
+                        const filteredDecisions = onlyMistakes
+                          ? pts.filter((d) => d.rating === 'blunder' || d.rating === 'inaccuracy')
+                          : pts;
+
+                        return (
+                          <>
+                            {/* 顶部 4 指标概览 */}
+                            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                              <div className="rounded-xl border border-[#3d6b56]/70 bg-[#11261d] px-3 py-2">
+                                <div className="text-[10px] text-[#92cbb1]">AI 一选一致率</div>
+                                <div className="font-num mt-0.5 text-lg font-black text-[#8ef5c6]">
+                                  {(review.agreementRate * 100).toFixed(1)}%
+                                </div>
+                                <div className="text-[10px] text-[#7ca994]">
+                                  {review.top1Matches} / {review.totalDecisions} 手
+                                </div>
+                              </div>
+                              <div className="rounded-xl border border-[#3f5f6b]/70 bg-[#102229] px-3 py-2">
+                                <div className="text-[10px] text-[#94c4d4]">Top-3 吻合率</div>
+                                <div className="font-num mt-0.5 text-lg font-black text-[#a7e9fa]">
+                                  {(review.top3Rate * 100).toFixed(1)}%
+                                </div>
+                                <div className="text-[10px] text-[#78a2b0]">
+                                  合理次选 {review.goodCount} 手
+                                </div>
+                              </div>
+                              <div className="rounded-xl border border-[#6e3832]/70 bg-[#2a1210] px-3 py-2">
+                                <div className="text-[10px] text-[#dfa098]">恶手 / 疑问手</div>
+                                <div className="font-num mt-0.5 text-lg font-black text-[#ff9f96]">
+                                  {review.blunderCount}{' '}
+                                  <span className="text-xs font-bold text-[#f3ca74]">
+                                    / {review.inaccuracyCount}
+                                  </span>
+                                </div>
+                                <div className="text-[10px] text-[#b8867f]">点击下方点位定位</div>
+                              </div>
+                              <div className="rounded-xl border border-[#563f28]/70 bg-[#20150d] px-3 py-2">
+                                <div className="text-[10px] text-[#c7ae8b]">复盘评估引擎</div>
+                                <div className="mt-0.5 truncate text-xs font-black text-[#f5d584]">
+                                  {review.modelName}
+                                </div>
+                                <div className="text-[10px] text-[#9f886b]">
+                                  171 动作 + 预期净分
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* 每巡局势期望分走势图 */}
+                            <div className="rounded-xl border border-[#4a3322] bg-[#150d08] p-3">
+                              <div className="mb-1.5 flex items-center justify-between text-[11px]">
+                                <span className="font-bold text-[#f2dfb9]">
+                                  每巡局势预期净分走势（点击节点定位该手）
+                                </span>
+                                <span className="font-num text-[10px] text-[#a78f70]">
+                                  纵轴 ±{maxAbs.toFixed(0)} 分
+                                </span>
+                              </div>
+                              <svg
+                                viewBox={`0 0 ${W} ${H}`}
+                                className="h-[132px] w-full select-none"
+                                role="img"
+                                aria-label="每巡预期净分曲线"
+                              >
+                                <line
+                                  x1={padX}
+                                  y1={H / 2}
+                                  x2={W - padX}
+                                  y2={H / 2}
+                                  stroke="#5e4631"
+                                  strokeDasharray="4 4"
+                                  strokeWidth="1"
+                                />
+                                <text x="4" y={padY + 4} fill="#82cf9e" fontSize="9">
+                                  +{maxAbs.toFixed(0)}
+                                </text>
+                                <text x="6" y={H / 2 + 3} fill="#9c8468" fontSize="9">
+                                  0
+                                </text>
+                                <text x="4" y={H - padY + 3} fill="#e88278" fontSize="9">
+                                  -{maxAbs.toFixed(0)}
+                                </text>
+                                {pts.length > 1 && (
+                                  <polyline
+                                    fill="none"
+                                    stroke="#e3bd69"
+                                    strokeWidth="2"
+                                    strokeLinejoin="round"
+                                    strokeLinecap="round"
+                                    points={polyline}
+                                  />
+                                )}
+                                {pts.map((d, i) => {
+                                  const cx = xOf(i);
+                                  const cy = yOf(d.expectedValue);
+                                  const active = focusedReviewStep === d.step;
+                                  return (
+                                    <circle
+                                      key={d.step}
+                                      cx={cx}
+                                      cy={cy}
+                                      r={active ? 5.5 : d.rating === 'blunder' ? 4.5 : 3.5}
+                                      fill={RATING_META[d.rating].dot}
+                                      stroke={active ? '#ffffff' : '#140c08'}
+                                      strokeWidth={active ? 1.8 : 1}
+                                      className="cursor-pointer"
+                                      onClick={() =>
+                                        setFocusedReviewStep((cur) =>
+                                          cur === d.step ? null : d.step,
+                                        )
+                                      }
+                                    >
+                                      <title>
+                                        {`第${d.step}手 ${d.playerActionLabel} | 预期 ${d.expectedValue >= 0 ? '+' : ''}${d.expectedValue.toFixed(1)}分 (${RATING_META[d.rating].label})`}
+                                      </title>
+                                    </circle>
+                                  );
+                                })}
+                              </svg>
+                            </div>
+
+                            {/* 逐巡对比列表 */}
+                            <div className="space-y-1.5">
+                              {filteredDecisions.length === 0 ? (
+                                <div className="rounded-lg border border-[#3d2b1d] bg-[#18100a] py-6 text-center text-xs text-[#9c8468]">
+                                  本局零恶手、零疑问手，发挥非常稳健！
+                                </div>
+                              ) : (
+                                filteredDecisions.map((d) => {
+                                  const rm = RATING_META[d.rating];
+                                  const isFocused = focusedReviewStep === d.step;
+                                  return (
+                                    <div
+                                      key={d.step}
+                                      onClick={() =>
+                                        setFocusedReviewStep((cur) =>
+                                          cur === d.step ? null : d.step,
+                                        )
+                                      }
+                                      className={`cursor-pointer rounded-lg border px-3 py-2 text-xs transition-colors ${
+                                        isFocused
+                                          ? 'border-[#f0cf7b] bg-[#2a1b10]'
+                                          : d.rating === 'blunder'
+                                            ? 'border-[#7c3029]/80 bg-[#24100e]'
+                                            : 'border-[#3a271a] bg-[#18100a] hover:border-[#694c31]'
+                                      }`}
+                                    >
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <div className="flex flex-wrap items-center gap-1.5">
+                                          <span className="font-num text-[10px] text-[#9b8468]">
+                                            第{d.step}手
+                                          </span>
+                                          <span className="rounded bg-[#2b1b11] px-1.5 py-0.5 text-[10px] text-[#cbb390]">
+                                            {PHASE_LABELS[d.turnPhase]} · 余{d.wallRemaining}
+                                          </span>
+                                          <span
+                                            className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${rm.cls}`}
+                                          >
+                                            {rm.label}
+                                          </span>
+                                        </div>
+
+                                        <div className="flex items-center gap-2 font-num text-[11px]">
+                                          <span
+                                            className={
+                                              d.expectedValue >= 0
+                                                ? 'text-[#7fdba5]'
+                                                : 'text-[#ef8a80]'
+                                            }
+                                          >
+                                            预期 {d.expectedValue >= 0 ? '+' : ''}
+                                            {d.expectedValue.toFixed(1)}
+                                          </span>
+                                          {d.valueDelta !== 0 && (
+                                            <span
+                                              className={`text-[10px] ${
+                                                d.valueDelta > 0
+                                                  ? 'text-[#6bc992]'
+                                                  : 'text-[#e8796f]'
+                                              }`}
+                                            >
+                                              ({d.valueDelta > 0 ? '+' : ''}
+                                              {d.valueDelta.toFixed(1)})
+                                            </span>
+                                          )}
+                                        </div>
+                                      </div>
+
+                                      <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                                        <div className="flex flex-wrap items-center gap-2">
+                                          <span className="text-[#c8b294]">
+                                            你选：
+                                            <strong className="text-[#fff0d4]">
+                                              {d.playerActionLabel}
+                                            </strong>{' '}
+                                            <span className="font-num text-[10px] text-[#9c8468]">
+                                              ({Math.round(d.playerProb * 100)}%)
+                                            </span>
+                                          </span>
+                                          {d.rating !== 'match' && (
+                                            <span className="text-[#96d8b9]">
+                                              AI 一选：
+                                              <strong className="text-[#8ef5c6]">
+                                                {d.top1.label}
+                                              </strong>{' '}
+                                              <span className="font-num text-[10px]">
+                                                ({Math.round(d.top1.prob * 100)}%)
+                                              </span>
+                                            </span>
+                                          )}
+                                        </div>
+
+                                        <div className="flex flex-wrap items-center gap-1">
+                                          {d.candidates.map((c, ci) => (
+                                            <span
+                                              key={c.id}
+                                              className={`rounded px-1.5 py-0.5 font-num text-[10px] ${
+                                                ci === 0
+                                                  ? 'bg-[#173e2c] text-[#9bf5cb]'
+                                                  : 'bg-[#231810] text-[#b49d7e]'
+                                              }`}
+                                            >
+                                              {c.label} {Math.round(c.prob * 100)}%
+                                            </span>
+                                          ))}
+                                        </div>
+                                      </div>
+                                    </div>
+                                  );
+                                })
+                              )}
+                            </div>
+                          </>
+                        );
+                      })()
                     )}
                   </div>
                 )}

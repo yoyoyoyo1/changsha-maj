@@ -1,13 +1,18 @@
 import React, { useState } from 'react';
 import { BREED_MAP } from '../shared/catBreeds';
-import { VALID_TOTAL_ROUNDS } from '../shared/matchConfig';
+import {
+  AI_PROFILE_CATALOG,
+  getAIProfileShortLabel,
+  VALID_TOTAL_ROUNDS,
+} from '../shared/matchConfig';
 import { CatAvatar } from './CatAvatar';
-import type { RoomSettings, RoomStateSnapshot } from '../shared/types';
+import type { AIProfileOption, RoomSettings, RoomStateSnapshot } from '../shared/types';
 import { Copy, Check, Eye, Play, Users, LogOut, Sparkles } from './icons';
 
 interface RoomLobbyModalProps {
   room: RoomStateSnapshot;
   myUserId: string;
+  aiProfiles?: AIProfileOption[];
   onSelectSeat: (seat: number | 'spectator') => void;
   onUpdateSettings: (patch: Partial<RoomSettings>) => void;
   onStartMatch: () => void;
@@ -19,6 +24,7 @@ const WIND_LABELS = ['东位', '南位', '西位', '北位'];
 export const RoomLobbyModal: React.FC<RoomLobbyModalProps> = ({
   room,
   myUserId,
+  aiProfiles,
   onSelectSeat,
   onUpdateSettings,
   onStartMatch,
@@ -26,6 +32,15 @@ export const RoomLobbyModal: React.FC<RoomLobbyModalProps> = ({
 }) => {
   const [copiedMode, setCopiedMode] = useState<'code' | 'link' | null>(null);
   const isHost = room.hostUserId === myUserId;
+  const availableAIProfiles = (
+    aiProfiles ??
+    AI_PROFILE_CATALOG.map((item) => ({
+      ...item,
+      available: item.id !== 'v2-gen3',
+      isDefault: item.id === 'v2-gen2',
+    }))
+  ).filter((p) => p.available);
+  const currentAIProfile = room.settings.aiProfile ?? 'auto';
 
   const inviteUrl = `${window.location.origin}${window.location.pathname}?room=${room.roomCode}`;
 
@@ -160,6 +175,48 @@ export const RoomLobbyModal: React.FC<RoomLobbyModalProps> = ({
               {room.settings.spectatorCanPeek ? '仅看所坐方位' : '防透视隐藏'}
             </button>
           </div>
+
+          <div className="border-t border-[#2e1e13] pt-2.5 sm:col-span-2 lg:col-span-4">
+            <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1 text-xs">
+              <span className="font-semibold text-[#e6c37a]">AI 补位类别</span>
+              <span className="text-[11px] text-[#9b8366]">
+                {(
+                  availableAIProfiles.find((p) => p.id === currentAIProfile) ??
+                  availableAIProfiles.find((p) => p.isDefault) ??
+                  availableAIProfiles[0]
+                )?.description ?? ''}
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+              {availableAIProfiles.map((profile) => {
+                const active =
+                  currentAIProfile === profile.id ||
+                  (currentAIProfile === 'auto' && Boolean(profile.isDefault));
+                return (
+                  <button
+                    key={profile.id}
+                    type="button"
+                    disabled={!isHost}
+                    onClick={() => onUpdateSettings({ aiProfile: profile.id })}
+                    className={`flex items-center justify-between gap-1.5 rounded px-2.5 py-1.5 text-xs font-bold transition-colors ${
+                      active
+                        ? 'bg-[#c99b44] text-[#1a1008]'
+                        : 'bg-[#26180f] text-[#bca585] hover:bg-[#382417]'
+                    } disabled:cursor-not-allowed disabled:opacity-75`}
+                  >
+                    <span className="truncate">{profile.label}</span>
+                    <span
+                      className={`shrink-0 rounded px-1 py-0.5 text-[10px] leading-none ${
+                        active ? 'bg-[#1a1008]/20 text-[#1a1008]' : 'bg-[#3a2518] text-[#dfc070]'
+                      }`}
+                    >
+                      {profile.badge}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </div>
 
         {/* 四方牌位卡片（关联对应猫咪头像） */}
@@ -183,7 +240,13 @@ export const RoomLobbyModal: React.FC<RoomLobbyModalProps> = ({
                     <span className="font-display font-bold text-[#dfc070]">
                       {WIND_LABELS[p.seatIndex]}
                     </span>
-                    <span>{p.isAI ? 'AI 补位' : isMine ? '我' : '茶客'}</span>
+                    <span>
+                      {p.isAI
+                        ? `AI · ${getAIProfileShortLabel(room.settings.aiProfile)}`
+                        : isMine
+                          ? '我'
+                          : '茶客'}
+                    </span>
                   </div>
                   <div className="flex items-center gap-2.5">
                     <CatAvatar cat={p.catConfig} size={38} highlight={isMine} />

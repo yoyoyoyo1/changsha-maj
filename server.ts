@@ -6,7 +6,7 @@ import path from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { TeahouseStore, teahouseStore } from './server/store.ts';
 import { RoomManager, roomManager as defaultRoomManager } from './server/roomManager.ts';
-import { loadDefaultGamePolicy, type GameAIPolicy } from './server/aiPolicy.ts';
+import { listAIProfileOptions, loadDefaultGamePolicy, type GameAIPolicy } from './server/aiPolicy.ts';
 import type { SelfAction, ReactionAction, FightMoveId, RoomSettings, TauntId, TileCode, UserProfile } from './src/shared/types.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -259,6 +259,10 @@ export async function createAppServer(options: AppServerOptions = {}) {
     res.json({ ok: true, service: 'yuelu-teahouse-mahjong', ai: rm.getAIStatus() });
   });
 
+  app.get('/api/ai/profiles', (_req, res) => {
+    res.json({ profiles: listAIProfileOptions() });
+  });
+
   app.get('/api/auth/preset-codes', (_req, res) => {
     res.json({ codes: store.getPresetCodes() });
   });
@@ -409,6 +413,25 @@ export async function createAppServer(options: AppServerOptions = {}) {
       return;
     }
     res.json({ summary });
+  });
+
+  app.get('/api/rooms/:code/ai-advice', requireAuth, async (req: express.Request & { user?: UserProfile }, res) => {
+    const code = String(req.params.code ?? '').trim();
+    if (!code) {
+      res.status(400).json({ error: '缺少房间号' });
+      return;
+    }
+    try {
+      const advice = await rm.getAIAdviceForUser(code, req.user!.id);
+      if (!advice) {
+        res.status(404).json({ error: '当前不可请求 AI 一选（非本人行动回合或未加载模型）' });
+        return;
+      }
+      res.json({ advice });
+    } catch (err) {
+      console.error('[API] ai-advice failed:', err);
+      res.status(500).json({ error: 'AI 一选推理失败' });
+    }
   });
 
   // ==================== HTTP + WEBSOCKET SERVER ====================

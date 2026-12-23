@@ -3,6 +3,7 @@ import type { WebSocket } from 'ws';
 import { createRandomAICat } from '../src/shared/catBreeds.ts';
 import {
   getSpectatorSeatPose,
+  normalizeAIProfile,
   normalizeTotalRounds,
   normalizeWatchedSeat,
   shouldRevealSeatHand,
@@ -25,9 +26,18 @@ import {
   validateTileConservation,
 } from '../src/shared/mahjongRules.ts';
 import { bestReveal, collectReactions, fullHand, scoreClaims, selfActions, takeTile } from '../src/mahjong-core/engine/roundRules.ts';
-import { buildActionSpace, decodeAction, type ActionSpace } from '../src/mahjong-core/engine/actionSpace.ts';
+import { buildActionSpace, decodeAction, encodeAction, type ActionSpace } from '../src/mahjong-core/engine/actionSpace.ts';
+import type { Action } from '../src/mahjong-core/engine/state.ts';
 import type { PlayerView } from '../src/mahjong-core/features/encoder.ts';
-import type { GameAIPolicy, GameAIStatus } from './aiPolicy.ts';
+import {
+  analyzeRoundDecisions,
+  buildAIAdvice,
+  loadGamePolicyByProfile,
+  policyMatchesProfile,
+  type GameAIPolicy,
+  type GameAIStatus,
+  type RecordedDecisionSample,
+} from './aiPolicy.ts';
 import {
   chooseAIDiscardEx,
   chooseAIReaction,
@@ -38,6 +48,8 @@ import {
 } from '../src/shared/mahjongAI.ts';
 import { openWall, dealOpening, drawGangReplacementTiles, validWallSlots } from '../src/shared/wall.ts';
 import type {
+  AIAdviceResult,
+  AIProfileId,
   ReactionAction,
   SelfAction,
   WinDetail,
@@ -176,6 +188,12 @@ interface InternalRoom {
   matchRoundHistory: MatchRoundSummary[];
   roundOpeningHands: [TileCode[], TileCode[], TileCode[], TileCode[]];
   roundActions: PaipuActionEvent[];
+  roundDecisionLogs: [
+    RecordedDecisionSample[],
+    RecordedDecisionSample[],
+    RecordedDecisionSample[],
+    RecordedDecisionSample[],
+  ];
   lastAnim: LastActionAnim | null;
   animSeq: number;
   settlement: RoundSettlement | null;
@@ -257,15 +275,17 @@ export class RoomManager {
   private rooms = new Map<string, InternalRoom>();
   private watchdogInterval: ReturnType<typeof setInterval>;
   private store: Pick<typeof teahouseStore, 'recordRoundStats' | 'recordFightStat'> &
-    Partial<Pick<typeof teahouseStore, 'savePaipuRecord'>>;
+    Partial<Pick<typeof teahouseStore, 'savePaipuRecord' | 'updatePaipuAIReview'>>;
   private aiPolicy: GameAIPolicy | null = null;
+  private profilePolicies = new Map<AIProfileId, Promise<GameAIPolicy | null>>();
   private aiPredictions = 0;
   private aiFallbacks = 0;
+  private pendingReviews = new Set<Promise<void>>();
 
   /** 轮询仅兜底处理超时动作，正常推进由各房间计时器负责。 */
   constructor(
     store: Pick<typeof teahouseStore, 'recordRoundStats' | 'recordFightStat'> &
-      Partial<Pick<typeof teahouseStore, 'savePaipuRecord'>> = teahouseStore,
+      Partial<Pick<typeof teahouseStore, 'savePaipuRecord' | 'updatePaipuAIReview'>> = teahouseStore,
     aiPolicy: GameAIPolicy | null = null,
   ) {
     this.store = store;
@@ -298,12 +318,48 @@ export class RoomManager {
     };
   }
 
-  /** 释放轮询与所有房间定时器（主要用于服务端关闭与隔离测试清理）。 */
+  /** 释放轮询、所有房间定时器及按需加载的扩展 AI 策略。 */
   destroy(): void {
     clearInterval(this.watchdogInterval);
     for (const room of Array.from(this.rooms.values())) {
       this.cleanupRoomNow(room);
     }
+    for (const pending of this.profilePolicies.values()) {
+      void pending
+        .then((policy) => {
+          if (policy && policy !== this.aiPolicy) return policy.release();
+        })
+        .catch(() => {});
+    }
+    this.profilePolicies.clear();
+  }
+
+  /** 快速判断该房间当前 AI 类别是否应走神经网络推理（rule 明确走本地启发式规则）。 */
+  private shouldUseNeuralPolicyForRoom(room: InternalRoom): boolean {
+    const profile = normalizeAIProfile(room.settings.aiProfile);
+    if (profile === 'rule') return false;
+    if (profile === 'auto') return Boolean(this.aiPolicy);
+    return true;
+  }
+
+  /** 按房间配置的 aiProfile 解析对应实战 AI 策略（按需加载并复用缓存）。 */
+  async resolveRoomAIPolicy(room: InternalRoom): Promise<GameAIPolicy | null> {
+    const profile = normalizeAIProfile(room.settings.aiProfile);
+    if (profile === 'rule') return null;
+    if (profile === 'auto') return this.aiPolicy;
+    if (policyMatchesProfile(this.aiPolicy, profile)) return this.aiPolicy;
+
+    let pending = this.profilePolicies.get(profile);
+    if (!pending) {
+      pending = loadGamePolicyByProfile(profile).catch((err) => {
+        this.profilePolicies.delete(profile);
+        console.error(`[RoomManager] Failed to load AI profile ${profile}:`, err);
+        return null;
+      });
+      this.profilePolicies.set(profile, pending);
+    }
+    const loaded = await pending;
+    return loaded ?? this.aiPolicy;
   }
 
   /** 定时防抖追踪房间内部短定时器，销毁房间时统一清理避免泄漏。 */
@@ -427,6 +483,7 @@ export class RoomManager {
       kamoMode: Boolean(options.settings?.kamoMode),
       spectatorCanPeek: isWatchAIOnly || options.settings?.spectatorCanPeek === true,
       totalRounds: normalizeTotalRounds(options.settings?.totalRounds),
+      aiProfile: normalizeAIProfile(options.settings?.aiProfile),
     };
 
     const usedBreeds: CatBreedId[] = isWatchAIOnly ? [] : [host.catConfig.breed];
@@ -475,6 +532,7 @@ export class RoomManager {
       matchRoundHistory: [],
       roundOpeningHands: [[], [], [], []],
       roundActions: [],
+      roundDecisionLogs: [[], [], [], []],
       lastAnim: null,
       animSeq: 0,
       settlement: null,
@@ -781,6 +839,9 @@ export class RoomManager {
     if (patch.totalRounds !== undefined) {
       room.settings.totalRounds = normalizeTotalRounds(patch.totalRounds);
     }
+    if (patch.aiProfile !== undefined) {
+      room.settings.aiProfile = normalizeAIProfile(patch.aiProfile);
+    }
     this.broadcastState(room);
   }
 
@@ -848,6 +909,7 @@ export class RoomManager {
     room.pendingBuGang = null;
 
     room.qishouRecords = [];
+    room.roundDecisionLogs = [[], [], [], []];
     // 起手胡、中途四喜即时给分。另存局初分数，结算和战绩才能反映完整收支。
     room.roundStartScores = room.seats.map(s => s.score);
 
@@ -1173,17 +1235,20 @@ export class RoomManager {
 
   /** 起手胡阶段调用神经网络策略，异常或无策略时默认申报起手胡。 */
   private async decideAIQishou(room: InternalRoom, turnId: number, seatIdx: number): Promise<void> {
-    if (this.aiPolicy) {
+    if (this.shouldUseNeuralPolicyForRoom(room)) {
       try {
-        const view = this.buildPlayerView(room, seatIdx);
-        if (view.legalActions.length > 0) {
-          const [pred] = await this.aiPolicy.predict([view]);
-          if (room.turnId !== turnId || room.phase !== 'playing' || room.turnPhase !== 'qishou') return;
-          const fresh = this.getSeatActionSpace(room, seatIdx);
-          const action = decodeAction(fresh, pred.id);
-          this.aiPredictions++;
-          this.answerQishou(room, action.type === 'qishou_hu');
-          return;
+        const policy = await this.resolveRoomAIPolicy(room);
+        if (policy && room.turnId === turnId && room.phase === 'playing' && room.turnPhase === 'qishou') {
+          const view = this.buildPlayerView(room, seatIdx);
+          if (view.legalActions.length > 0) {
+            const [pred] = await policy.predict([view]);
+            if (room.turnId !== turnId || room.phase !== 'playing' || room.turnPhase !== 'qishou') return;
+            const fresh = this.getSeatActionSpace(room, seatIdx);
+            const action = decodeAction(fresh, pred.id);
+            this.aiPredictions++;
+            this.answerQishou(room, action.type === 'qishou_hu');
+            return;
+          }
         }
       } catch (err) {
         this.aiFallbacks++;
@@ -1292,7 +1357,7 @@ export class RoomManager {
         const selfOpts = this.computeSelfActions(room, active.seatIndex);
         if (active.isAI && selfOpts?.canHu) {
           delayMs = 950;
-        } else if (active.isAI && this.aiPolicy) {
+        } else if (active.isAI && this.shouldUseNeuralPolicyForRoom(room)) {
           delayMs = computeAIThinkDelayMs(3, room.wall.length, room.isWatchAIOnly, false);
         } else {
           const decision = chooseAIDiscardEx(this.buildAIObservation(room, active.seatIndex));
@@ -1314,7 +1379,7 @@ export class RoomManager {
       const seat = room.seats[seatIdx];
       if (!seat.isAI && !seat.isManaged) return;
 
-      if (seat.isAI && this.aiPolicy) {
+      if (seat.isAI && this.shouldUseNeuralPolicyForRoom(room)) {
         void this.executePolicyDiscardTurn(room, turnId, seatIdx);
         return;
       }
@@ -1325,8 +1390,16 @@ export class RoomManager {
   /** 使用 ONNX 神经网络执行电脑出牌/自摸/四喜/开杠决策，过期的异步结果直接丢弃。 */
   private async executePolicyDiscardTurn(room: InternalRoom, turnId: number, seatIdx: number): Promise<void> {
     try {
-      const policy = this.aiPolicy;
+      const policy = await this.resolveRoomAIPolicy(room);
       if (!policy) {
+        if (
+          room.turnId !== turnId ||
+          room.phase !== 'playing' ||
+          room.turnPhase !== 'discard' ||
+          room.currentTurnSeat !== seatIdx
+        ) {
+          return;
+        }
         this.executeRuleDiscardTurn(room, seatIdx);
         return;
       }
@@ -1436,12 +1509,46 @@ export class RoomManager {
     }
   }
 
+  /** 供前端「AI 一选提示」按当前回合请求神经网 Top-3 推荐及预期净分。 */
+  async getAIAdviceForUser(roomCode: string, userId: string): Promise<AIAdviceResult | null> {
+    if (!this.aiPolicy) return null;
+    const room = this.getRoom(roomCode);
+    if (!room || room.phase !== 'playing') return null;
+    const seat = room.seats.find((s) => s.userId === userId);
+    if (!seat) return null;
+    const view = this.buildPlayerView(room, seat.seatIndex);
+    if (view.legalActions.length === 0) return null;
+    return await buildAIAdvice(this.aiPolicy, view, room.turnId);
+  }
+
+  /** 等待所有异步牌谱 AI 复盘任务完成（便于测试和优雅关闭）。 */
+  async flushPendingReviews(): Promise<void> {
+    if (this.pendingReviews.size === 0) return;
+    await Promise.allSettled(Array.from(this.pendingReviews));
+  }
+
+  /** 在真人玩家提交决策前记录严格同构的公开视角与动作编号，供局末生成 AI 复盘检讨。 */
+  private recordHumanDecision(room: InternalRoom, seatIdx: number, action: Action): void {
+    if (!this.aiPolicy) return;
+    const seat = room.seats[seatIdx];
+    if (!seat || seat.isAI || !seat.userId) return;
+    try {
+      const view = this.buildPlayerView(room, seatIdx);
+      if (view.legalActions.length <= 1) return;
+      const playerActionId = encodeAction(view, action);
+      room.roundDecisionLogs[seatIdx].push({ view, playerActionId });
+    } catch {
+      // 复盘采样异常不影响正常行牌
+    }
+  }
+
   /** 只允许当前玩家在不存在待确认胡牌时请求出牌。 */
   handlePlayerDiscard(roomCode: string, userId: string, tile: TileCode): void {
     const room = this.getRoom(roomCode);
     if (!room || room.phase !== 'playing' || room.turnPhase !== 'discard') return;
     const seat = room.seats[room.currentTurnSeat];
     if (seat.userId !== userId || this.computeSelfActions(room, seat.seatIndex)?.canHu) return;
+    this.recordHumanDecision(room, seat.seatIndex, { seat: seat.seatIndex, type: 'discard', tile });
     this.executeDiscard(room, seat.seatIndex, tile);
   }
 
@@ -1475,26 +1582,50 @@ export class RoomManager {
     if (room.turnPhase === 'qishou') {
       if (room.qishouQueue[0]?.seat !== seat.seatIndex) return;
       if (action === 'qishou_hu' || action === 'pass') {
+        this.recordHumanDecision(room, seat.seatIndex, { seat: seat.seatIndex, type: action });
         this.answerQishou(room, action === 'qishou_hu');
       }
       return;
     }
     if (room.turnPhase === 'haidi') {
-      if (action === 'haidi' || action === 'pass') this.answerSea(room, action === 'haidi');
+      if (action === 'haidi' || action === 'pass') {
+        this.recordHumanDecision(room, seat.seatIndex, { seat: seat.seatIndex, type: action });
+        this.answerSea(room, action === 'haidi');
+      }
       return;
     }
 
     const opts = this.computeSelfActions(room, seat.seatIndex);
     if (!opts) return;
     if (action === 'hu' && opts.canHu) {
+      this.recordHumanDecision(room, seat.seatIndex, { seat: seat.seatIndex, type: 'hu' });
       this.executeSelfHu(room, seat.seatIndex);
     } else if (action === 'pass' && opts.canHu) {
+      this.recordHumanDecision(room, seat.seatIndex, { seat: seat.seatIndex, type: 'pass' });
       this.passSelfHu(room, seat);
     } else if (tile !== undefined && (action === 'kai_shai' || action === 'an_gang' || action === 'bu_gang')) {
       const type = opts.anGangTiles.includes(tile) ? 'an_gang' : 'bu_gang';
       if (action !== type && action !== 'kai_shai') return;
+      this.recordHumanDecision(room, seat.seatIndex, {
+        seat: seat.seatIndex,
+        type: action === 'kai_shai' ? 'kai_shai' : type,
+        tile,
+      });
       this.executeSelfGang(room, seat.seatIndex, tile, type, action === 'kai_shai');
     } else if (action === 'midway_sixi') {
+      const counts = countTiles(fullHand(seat));
+      let fourTile = tile;
+      if (fourTile === undefined) {
+        for (let c = 0; c < 27; c++) {
+          if (counts[c] === 4 && !seat.sixiDeclaredTiles.includes(c)) {
+            fourTile = c;
+            break;
+          }
+        }
+      }
+      if (fourTile !== undefined) {
+        this.recordHumanDecision(room, seat.seatIndex, { seat: seat.seatIndex, type: 'midway_sixi', tile: fourTile });
+      }
       this.executeSiXi(room, seat.seatIndex, tile);
     }
   }
@@ -1692,7 +1823,7 @@ export class RoomManager {
         // 断线托管且能胡牌：不写入 pass，保留至 10 秒超时才处理
         continue;
       }
-      if (seat.isAI && this.aiPolicy) {
+      if (seat.isAI && this.shouldUseNeuralPolicyForRoom(room)) {
         onnxSeats.push(seatIdx);
         continue;
       }
@@ -1723,7 +1854,7 @@ export class RoomManager {
   ): Promise<void> {
     let maxComplexity = Math.max(baseComplexity, 3);
     try {
-      const policy = this.aiPolicy;
+      const policy = await this.resolveRoomAIPolicy(room);
       if (policy) {
         const views = seats.map((s) => this.buildPlayerView(room, s));
         const preds = await policy.predict(views);
@@ -1821,6 +1952,15 @@ export class RoomManager {
         ([a, b]) => (a === chiPair[0] && b === chiPair[1]) || (a === chiPair[1] && b === chiPair[0]),
       );
       if (!valid) return;
+      this.recordHumanDecision(room, seat.seatIndex, { seat: seat.seatIndex, type: 'chi', chiPair });
+    } else if (action === 'kai_shai') {
+      this.recordHumanDecision(room, seat.seatIndex, {
+        seat: seat.seatIndex,
+        type: 'kai_shai',
+        tile: allowed.discardedTile,
+      });
+    } else {
+      this.recordHumanDecision(room, seat.seatIndex, { seat: seat.seatIndex, type: action });
     }
 
     room.submittedReactions.set(seat.seatIndex, { seat: seat.seatIndex, action, chiPair });
@@ -2118,17 +2258,20 @@ export class RoomManager {
 
   /** 海底询问阶段调用神经网络策略决定是否摸海底，异常时回退规则策略。 */
   private async decideAISea(room: InternalRoom, turnId: number, seatIdx: number): Promise<void> {
-    if (this.aiPolicy) {
+    if (this.shouldUseNeuralPolicyForRoom(room)) {
       try {
-        const view = this.buildPlayerView(room, seatIdx);
-        if (view.legalActions.length > 0) {
-          const [pred] = await this.aiPolicy.predict([view]);
-          if (room.turnId !== turnId || room.phase !== 'playing' || room.turnPhase !== 'haidi') return;
-          const fresh = this.getSeatActionSpace(room, seatIdx);
-          const action = decodeAction(fresh, pred.id);
-          this.aiPredictions++;
-          this.answerSea(room, action.type === 'haidi');
-          return;
+        const policy = await this.resolveRoomAIPolicy(room);
+        if (policy && room.turnId === turnId && room.phase === 'playing' && room.turnPhase === 'haidi') {
+          const view = this.buildPlayerView(room, seatIdx);
+          if (view.legalActions.length > 0) {
+            const [pred] = await policy.predict([view]);
+            if (room.turnId !== turnId || room.phase !== 'playing' || room.turnPhase !== 'haidi') return;
+            const fresh = this.getSeatActionSpace(room, seatIdx);
+            const action = decodeAction(fresh, pred.id);
+            this.aiPredictions++;
+            this.answerSea(room, action.type === 'haidi');
+            return;
+          }
         }
       } catch (err) {
         this.aiFallbacks++;
@@ -2684,6 +2827,25 @@ export class RoomManager {
         })),
       };
       this.store.savePaipuRecord(record);
+
+      // 异步批量执行神经网络复盘检讨，不阻塞结算推送，完成后回填到牌谱记录。
+      const policy = this.aiPolicy;
+      const samples = room.roundDecisionLogs[seat.seatIndex].slice();
+      if (policy && this.store.updatePaipuAIReview && samples.length > 0) {
+        const uid = seat.userId;
+        const recId = record.id;
+        const task = analyzeRoundDecisions(policy, samples)
+          .then((review) => {
+            if (review) this.store.updatePaipuAIReview?.(uid, recId, review);
+          })
+          .catch((err) => {
+            console.error('[RoomManager] Paipu AI review failed:', err);
+          })
+          .finally(() => {
+            this.pendingReviews.delete(task);
+          });
+        this.pendingReviews.add(task);
+      }
     }
   }
 

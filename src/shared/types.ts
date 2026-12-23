@@ -92,11 +92,24 @@ export type TauntId =
 
 export type MatchRoundLimit = 1 | 4 | 8 | 16;
 
+export type AIProfileId = 'auto' | 'v2-gen3' | 'v2-gen2' | 'gen1' | 'rule';
+
+export interface AIProfileOption {
+  id: AIProfileId;
+  label: string;
+  shortLabel: string;
+  description: string;
+  badge: string;
+  available: boolean;
+  isDefault?: boolean;
+}
+
 export interface RoomSettings {
   birdCount: 0 | 2 | 4 | 6;
   kamoMode: boolean;
   spectatorCanPeek: boolean;
   totalRounds: MatchRoundLimit;
+  aiProfile?: AIProfileId;
 }
 
 export interface UserStats {
@@ -356,6 +369,69 @@ export interface PaipuActionEvent {
   label?: string;
 }
 
+export interface AIActionCandidate {
+  id: number;
+  actionType:
+    | 'discard'
+    | 'an_gang'
+    | 'bu_gang'
+    | 'kai_shai'
+    | 'midway_sixi'
+    | 'chi'
+    | 'peng'
+    | 'gang'
+    | 'hu'
+    | 'pass'
+    | 'qishou_hu'
+    | 'haidi';
+  label: string;
+  tile?: TileCode;
+  chiPair?: [TileCode, TileCode];
+  isTing?: boolean;
+  prob: number;
+  logit: number;
+}
+
+export interface AIAdviceResult {
+  turnId: number;
+  turnPhase: RoomStateSnapshot['turnPhase'];
+  seatIndex: number;
+  modelName: string;
+  expectedValue: number;
+  candidates: AIActionCandidate[];
+}
+
+export type AIDecisionRating = 'match' | 'good' | 'inaccuracy' | 'blunder';
+
+export interface PaipuAIDecisionReview {
+  step: number;
+  turnPhase: 'qishou' | 'discard' | 'react' | 'haidi';
+  wallRemaining: number;
+  playerActionId: number;
+  playerActionLabel: string;
+  playerTile?: TileCode;
+  playerProb: number;
+  top1: AIActionCandidate;
+  candidates: AIActionCandidate[];
+  expectedValue: number;
+  valueDelta: number;
+  logitGap: number;
+  rating: AIDecisionRating;
+}
+
+export interface PaipuAIReview {
+  modelName: string;
+  totalDecisions: number;
+  top1Matches: number;
+  top3Matches: number;
+  agreementRate: number;
+  top3Rate: number;
+  blunderCount: number;
+  inaccuracyCount: number;
+  goodCount: number;
+  decisions: PaipuAIDecisionReview[];
+}
+
 export interface PaipuRecord {
   id: string;
   userId: string;
@@ -387,6 +463,7 @@ export interface PaipuRecord {
   seaTile?: TileCode | null;
   qishouRecords: QishouHuClaim[];
   actions: PaipuActionEvent[];
+  aiReview?: PaipuAIReview;
 }
 
 export interface ClientPlayerView {

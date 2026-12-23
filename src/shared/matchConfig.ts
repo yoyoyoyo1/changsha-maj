@@ -1,7 +1,64 @@
-import type { MatchRoundLimit } from './types.ts';
+import type { AIProfileId, AIProfileOption, MatchRoundLimit } from './types.ts';
 
 export const VALID_TOTAL_ROUNDS: readonly MatchRoundLimit[] = [1, 4, 8, 16] as const;
 export const DEFAULT_TOTAL_ROUNDS: MatchRoundLimit = 4;
+
+export const VALID_AI_PROFILES: readonly AIProfileId[] = [
+  'auto',
+  'v2-gen3',
+  'v2-gen2',
+  'gen1',
+  'rule',
+] as const;
+export const DEFAULT_AI_PROFILE: AIProfileId = 'auto';
+
+export const AI_PROFILE_CATALOG: readonly Omit<AIProfileOption, 'available' | 'isDefault'>[] = [
+  {
+    id: 'v2-gen3',
+    label: 'V2 Gen 3 · 大师',
+    shortLabel: 'V2 Gen3',
+    description: '80通道 Conv+Transformer · 百万局 PPO 终极版',
+    badge: '终极',
+  },
+  {
+    id: 'v2-gen2',
+    label: 'V2 Gen 2 · 高手',
+    shortLabel: 'V2 Gen2',
+    description: '80通道 Conv+Transformer · 25万局 PPO 自博弈',
+    badge: 'PPO',
+  },
+  {
+    id: 'gen1',
+    label: 'V1 Gen 1 · 进阶',
+    shortLabel: 'Gen1',
+    description: '64通道 ResNet · 监督学习棋手',
+    badge: '神经网',
+  },
+  {
+    id: 'rule',
+    label: '经典规则 · 休闲',
+    shortLabel: '规则AI',
+    description: '茶馆启发式传统算法（Gen 0 陪练）',
+    badge: '休闲',
+  },
+] as const;
+
+export function normalizeAIProfile(raw: unknown): AIProfileId {
+  if (raw === 'auto' || raw === 'v2-gen3' || raw === 'v2-gen2' || raw === 'gen1' || raw === 'rule') {
+    return raw;
+  }
+  return DEFAULT_AI_PROFILE;
+}
+
+export function getAIProfileShortLabel(profile?: AIProfileId): string {
+  if (!profile || profile === 'auto') return '最强AI';
+  return AI_PROFILE_CATALOG.find((item) => item.id === profile)?.shortLabel ?? '最强AI';
+}
+
+export function getAIProfileLabel(profile?: AIProfileId): string {
+  if (!profile || profile === 'auto') return '最强神经网（自动）';
+  return AI_PROFILE_CATALOG.find((item) => item.id === profile)?.label ?? '最强神经网（自动）';
+}
 
 export function normalizeTotalRounds(raw: unknown): MatchRoundLimit {
   const n = Number(raw);

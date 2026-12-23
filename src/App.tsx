@@ -37,9 +37,16 @@ const PaipuModal = React.lazy(() =>
   import('./components/PaipuModal').then((m) => ({ default: m.PaipuModal })),
 );
 import { BREED_MAP } from './shared/catBreeds';
-import { DEFAULT_TOTAL_ROUNDS, VALID_TOTAL_ROUNDS } from './shared/matchConfig';
+import {
+  AI_PROFILE_CATALOG,
+  DEFAULT_AI_PROFILE,
+  DEFAULT_TOTAL_ROUNDS,
+  VALID_TOTAL_ROUNDS,
+} from './shared/matchConfig';
 import { loadGameSettings, saveGameSettings, type GameSettings } from './shared/gameSettings';
 import type {
+  AIProfileId,
+  AIProfileOption,
   CameraPreset,
   CatConfig,
   FightEvent,
@@ -94,8 +101,34 @@ export default function App() {
   const [quickBirdCount, setQuickBirdCount] = useState<0 | 2 | 4 | 6>(4);
   const [quickKamoMode, setQuickKamoMode] = useState<boolean>(true);
   const [quickTotalRounds, setQuickTotalRounds] = useState<MatchRoundLimit>(DEFAULT_TOTAL_ROUNDS);
+  const [aiProfiles, setAIProfiles] = useState<AIProfileOption[]>(() =>
+    AI_PROFILE_CATALOG.map((item) => ({
+      ...item,
+      available: item.id !== 'v2-gen3',
+      isDefault: item.id === 'v2-gen2',
+    })),
+  );
+  const [quickAIProfile, setQuickAIProfile] = useState<AIProfileId>(DEFAULT_AI_PROFILE);
   const [joinCodeInput, setJoinCodeInput] = useState('');
   const [lobbyError, setLobbyError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    api
+      .getAIProfiles()
+      .then((res) => {
+        if (!alive || !Array.isArray(res.profiles) || res.profiles.length === 0) return;
+        setAIProfiles(res.profiles);
+        const def = res.profiles.find((p) => p.isDefault && p.available) ?? res.profiles.find((p) => p.available);
+        if (def) {
+          setQuickAIProfile((prev) => (prev === 'auto' ? def.id : prev));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   // 对局状态
   const [roomState, setRoomState] = useState<RoomStateSnapshot | null>(null);
@@ -726,6 +759,7 @@ export default function App() {
           birdCount: quickBirdCount,
           kamoMode: quickKamoMode,
           totalRounds: quickTotalRounds,
+          aiProfile: quickAIProfile,
         },
       });
       connectAndJoinRoom(res.roomCode, false);
@@ -746,6 +780,7 @@ export default function App() {
           kamoMode: quickKamoMode,
           spectatorCanPeek: true,
           totalRounds: quickTotalRounds,
+          aiProfile: quickAIProfile,
         },
       });
       connectAndJoinRoom(res.roomCode, true);
@@ -764,6 +799,7 @@ export default function App() {
           kamoMode: quickKamoMode,
           spectatorCanPeek: false,
           totalRounds: quickTotalRounds,
+          aiProfile: quickAIProfile,
         },
       });
       connectAndJoinRoom(res.roomCode, false);
@@ -1169,6 +1205,58 @@ export default function App() {
                       </div>
                     </div>
 
+                    <div className="space-y-1.5 border-t border-[#2f1e13] pt-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] text-[#b49c7c]">AI 类别</span>
+                        <span className="truncate text-[10px] text-[#8f785d]">
+                          {(
+                            aiProfiles.find((p) => p.id === quickAIProfile) ??
+                            aiProfiles.find((p) => p.isDefault && p.available) ??
+                            aiProfiles.find((p) => p.available)
+                          )?.description ?? ''}
+                        </span>
+                      </div>
+                      <div
+                        className={`grid gap-1 ${
+                          aiProfiles.filter((p) => p.available).length >= 4
+                            ? 'grid-cols-2'
+                            : 'grid-cols-3'
+                        }`}
+                      >
+                        {aiProfiles
+                          .filter((p) => p.available)
+                          .map((profile) => {
+                            const active =
+                              quickAIProfile === profile.id ||
+                              (quickAIProfile === 'auto' && Boolean(profile.isDefault));
+                            return (
+                              <button
+                                key={profile.id}
+                                type="button"
+                                onClick={() => setQuickAIProfile(profile.id)}
+                                title={profile.description}
+                                className={`flex flex-col items-center justify-center rounded px-1.5 py-1.5 text-center transition-colors ${
+                                  active
+                                    ? 'border border-[#e6c37a]/80 bg-[#3a2613] text-[#ffe8ad]'
+                                    : 'border border-transparent bg-[#261810] text-[#baa282] hover:bg-[#362216]'
+                                }`}
+                              >
+                                <span className="text-[11px] font-bold leading-tight">
+                                  {profile.shortLabel}
+                                </span>
+                                <span
+                                  className={`mt-0.5 text-[9px] leading-none ${
+                                    active ? 'text-[#7ce6b3]' : 'text-[#8c7559]'
+                                  }`}
+                                >
+                                  {profile.badge}
+                                </span>
+                              </button>
+                            );
+                          })}
+                      </div>
+                    </div>
+
                     <div className="flex items-center justify-between gap-2 pt-0.5">
                       <span className="text-[11px] text-[#b49c7c]">出牌训练</span>
                       <button
@@ -1249,6 +1337,7 @@ export default function App() {
         <RoomLobbyModal
           room={roomState}
           myUserId={user.id}
+          aiProfiles={aiProfiles}
           onSelectSeat={(seat) => sendWs({ type: 'room:seat', seat })}
           onUpdateSettings={(patch) => sendWs({ type: 'room:settings', settings: patch })}
           onStartMatch={() => sendWs({ type: 'room:start' })}

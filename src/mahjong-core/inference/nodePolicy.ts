@@ -43,7 +43,7 @@ export function resolveModelFiles(modelDirOrPath: string): { modelPath: string; 
   if (target.endsWith('.onnx')) {
     return { modelPath: target, infoPath: join(dirname(target), 'model.json') };
   }
-  const candidates = ['Model_PPO.onnx', 'Model_Weak.onnx'];
+  const candidates = ['Model_PPO.onnx', 'Model_V2_SL.onnx', 'Model_Weak.onnx'];
   for (const name of candidates) {
     const file = join(target, name);
     if (existsSync(file)) {

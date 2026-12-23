@@ -1,4 +1,6 @@
 import type {
+  AIAdviceResult,
+  AIProfileOption,
   CatConfig,
   InviteCodeInfo,
   PaipuRecord,
@@ -107,6 +109,9 @@ export const api = {
         isFullSeats: boolean;
       };
     }>(`/api/rooms/${encodeURIComponent(code)}`),
+  getAIProfiles: () => apiFetch<{ profiles: AIProfileOption[] }>('/api/ai/profiles'),
+  getRoomAIAdvice: (code: string) =>
+    apiFetch<{ advice: AIAdviceResult }>(`/api/rooms/${encodeURIComponent(code)}/ai-advice`),
 };
 
 export function createGameWebSocket(): WebSocket {
