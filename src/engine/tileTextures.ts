@@ -1,4 +1,5 @@
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import { color, instancedDynamicBufferAttribute, mix, texture, uv } from 'three/tsl';
 import type { TileBackStyle, TileCode } from '../shared/types';
 import { tileRank, tileSuit } from '../shared/mahjongRules';
 
@@ -678,6 +679,18 @@ export function renderAllTilesPreviewSheet(): HTMLCanvasElement {
   return canvas;
 }
 
+const ATLAS_W = 4096;
+const ATLAS_H = 2048;
+const ATLAS_COLS = 9;
+const ATLAS_CELL_W = 452;
+const ATLAS_CELL_H = 680;
+const ATLAS_TILE_W = 420;
+const ATLAS_TILE_H = 552;
+const ATLAS_PAD_X = (ATLAS_CELL_W - ATLAS_TILE_W) / 2;
+const ATLAS_PAD_Y = (ATLAS_CELL_H - ATLAS_TILE_H) / 2;
+
+export type TileAtlasUvRect = readonly [number, number, number, number];
+
 export class TileResourcePool {
   readonly tileW = 0.136;
   readonly tileH = 0.184;
@@ -691,17 +704,20 @@ export class TileResourcePool {
 
   readonly bodyMaterial: THREE.MeshStandardMaterial;
   readonly backMaterials: Record<TileBackStyle, THREE.MeshStandardMaterial>;
-  private readonly aniso: number;
-  private readonly faceTextures: (THREE.CanvasTexture | null)[] = new Array(27).fill(null);
-  private readonly faceMats: (THREE.MeshStandardMaterial | null)[] = new Array(27).fill(null);
-  private readonly disabledFaceMats: (THREE.MeshStandardMaterial | null)[] = new Array(27).fill(null);
-  private readonly highlightFaceMats: (THREE.MeshStandardMaterial | null)[] = new Array(27).fill(null);
+  readonly atlasTexture: THREE.CanvasTexture;
+  readonly faceMaterial: THREE.MeshStandardMaterial;
+  readonly disabledFaceMaterial: THREE.MeshStandardMaterial;
+  readonly highlightFaceMaterial: THREE.MeshStandardMaterial;
+
+  private aniso: number;
+  private readonly uvRects: TileAtlasUvRect[] = [];
+  private readonly faceGeometries: THREE.PlaneGeometry[] = [];
   private textures: THREE.Texture[] = [];
 
   constructor(maxAnisotropy: number) {
     this.aniso = Math.min(16, Math.max(4, maxAnisotropy));
 
-    // 1. 内收式倒角象牙牌身：确保挤出+倒角后真实外包围盒严格等于 (tileW, tileH, tileD)
+    // 1. 内收式倒角象牙牌身：保持实测外包围盒严格等于 (tileW, tileH, tileD)，精简细分降低约 40% 面数
     const w = this.tileW;
     const h = this.tileH;
     const d = this.tileD;
@@ -728,8 +744,8 @@ export class TileResourcePool {
       bevelEnabled: true,
       bevelThickness: bodyBevelThick,
       bevelSize: bodyBevelSize,
-      bevelSegments: 3,
-      curveSegments: 6,
+      bevelSegments: 2,
+      curveSegments: 4,
     });
     // 挤出+倒角后 z 范围为 [-bodyBevelThick, bodyDepth + bodyBevelThick]，平移使其前表面落于 +d/2
     bodyGeo.translate(0, 0, d / 2 - (bodyDepth + bodyBevelThick));
@@ -759,8 +775,8 @@ export class TileResourcePool {
       bevelEnabled: true,
       bevelThickness: backBevelThick,
       bevelSize: backBevelSize,
-      bevelSegments: 3,
-      curveSegments: 5,
+      bevelSegments: 2,
+      curveSegments: 4,
     });
     backGeo.translate(0, 0, -d / 2 + backBevelThick);
     this.backCapGeometry = backGeo;
@@ -812,81 +828,158 @@ export class TileResourcePool {
       amber: createBackMat('amber'),
       azure: createBackMat('azure'),
     };
+
+    // 4. 一次性将全部 27 张 3D 麻将牌面打包为单张 4096×2048 POT 高清图集（9×3 + 充裕象牙白留白防 Mipmap 渗色）
+    //    显存从 ~189-288MB（27 张独立 1024×1344）直降至 ~42.7MB，且彻底消除局中首次出牌懒加载卡顿！
+    const atlasCanvas = document.createElement('canvas');
+    atlasCanvas.width = ATLAS_W;
+    atlasCanvas.height = ATLAS_H;
+    const actx = atlasCanvas.getContext('2d')!;
+    actx.fillStyle = '#e8dfc9';
+    actx.fillRect(0, 0, ATLAS_W, ATLAS_H);
+    actx.imageSmoothingEnabled = true;
+    actx.imageSmoothingQuality = 'high';
+
+    for (let code = 0; code < 27; code++) {
+      const col = code % ATLAS_COLS;
+      const row = Math.floor(code / ATLAS_COLS);
+      const px = col * ATLAS_CELL_W + ATLAS_PAD_X;
+      const py = row * ATLAS_CELL_H + ATLAS_PAD_Y;
+      const src = renderTileFaceCanvas(code);
+      actx.drawImage(src, px, py, ATLAS_TILE_W, ATLAS_TILE_H);
+
+      // 8px 边缘像素外扩，防止高斜角采样高阶 Mipmap 时相邻槽位渗色
+      const pad = 8;
+      actx.drawImage(src, 0, 0, src.width, 2, px, py - pad, ATLAS_TILE_W, pad);
+      actx.drawImage(src, 0, src.height - 2, src.width, 2, px, py + ATLAS_TILE_H, ATLAS_TILE_W, pad);
+      actx.drawImage(src, 0, 0, 2, src.height, px - pad, py, pad, ATLAS_TILE_H);
+      actx.drawImage(src, src.width - 2, 0, 2, src.height, px + ATLAS_TILE_W, py, pad, ATLAS_TILE_H);
+
+      const uOffset = (px + 0.5) / ATLAS_W;
+      const uScale = (ATLAS_TILE_W - 1) / ATLAS_W;
+      const vOffset = 1 - (py + ATLAS_TILE_H - 0.5) / ATLAS_H;
+      const vScale = (ATLAS_TILE_H - 1) / ATLAS_H;
+      const rect: TileAtlasUvRect = [uOffset, vOffset, uScale, vScale];
+      this.uvRects.push(rect);
+
+      // 为手牌与飞牌预建轻量 4 顶点 UV 映射平面，27 种牌共享 3 个材质
+      const geo = new THREE.PlaneGeometry(w * 0.90, h * 0.90);
+      const uvAttr = geo.attributes.uv;
+      for (let i = 0; i < uvAttr.count; i++) {
+        const u = uvAttr.getX(i);
+        const v = uvAttr.getY(i);
+        uvAttr.setXY(i, uOffset + u * uScale, vOffset + v * vScale);
+      }
+      uvAttr.needsUpdate = true;
+      this.faceGeometries.push(geo);
+    }
+
+    this.atlasTexture = new THREE.CanvasTexture(atlasCanvas);
+    this.atlasTexture.colorSpace = THREE.SRGBColorSpace;
+    this.atlasTexture.anisotropy = this.aniso;
+    this.atlasTexture.generateMipmaps = true;
+    this.atlasTexture.minFilter = THREE.LinearMipmapLinearFilter;
+    this.atlasTexture.magFilter = THREE.LinearFilter;
+    this.textures.push(this.atlasTexture);
+
+    this.faceMaterial = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: this.atlasTexture,
+      emissive: new THREE.Color(0xffffff),
+      emissiveMap: this.atlasTexture,
+      emissiveIntensity: 0.44,
+      roughness: 0.72,
+      metalness: 0.0,
+      envMapIntensity: 0.06,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
+
+    this.disabledFaceMaterial = new THREE.MeshStandardMaterial({
+      color: 0xbdb5a5,
+      map: this.atlasTexture,
+      emissive: new THREE.Color(0xcbc4b4),
+      emissiveMap: this.atlasTexture,
+      emissiveIntensity: 0.18,
+      roughness: 0.84,
+      metalness: 0.0,
+      envMapIntensity: 0.04,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
+
+    this.highlightFaceMaterial = new THREE.MeshStandardMaterial({
+      color: 0xfff3cc,
+      map: this.atlasTexture,
+      emissive: new THREE.Color(0xffda78),
+      emissiveMap: this.atlasTexture,
+      emissiveIntensity: 0.62,
+      roughness: 0.72,
+      metalness: 0.0,
+      envMapIntensity: 0.06,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
   }
 
-  private getFaceTexture(code: TileCode): THREE.CanvasTexture {
-    const safe = Math.max(0, Math.min(26, Math.floor(code)));
-    let tex = this.faceTextures[safe];
-    if (!tex) {
-      tex = new THREE.CanvasTexture(renderTileFaceCanvas(safe));
-      tex.colorSpace = THREE.SRGBColorSpace;
+  setMaxAnisotropy(maxAnisotropy: number): void {
+    this.aniso = Math.min(16, Math.max(1, maxAnisotropy));
+    for (const tex of this.textures) {
       tex.anisotropy = this.aniso;
-      tex.generateMipmaps = true;
-      tex.minFilter = THREE.LinearMipmapLinearFilter;
-      tex.magFilter = THREE.LinearFilter;
-      this.faceTextures[safe] = tex;
-      this.textures.push(tex);
     }
-    return tex;
   }
 
-  getFaceMaterial(code: TileCode): THREE.MeshStandardMaterial {
+  getAtlasUvRect(code: TileCode): TileAtlasUvRect {
     const safe = Math.max(0, Math.min(26, Math.floor(code)));
-    let mat = this.faceMats[safe];
-    if (!mat) {
-      const tex = this.getFaceTexture(safe);
-      mat = new THREE.MeshStandardMaterial({
-        color: 0xffffff,
-        map: tex,
-        emissive: new THREE.Color(0xffffff),
-        emissiveMap: tex,
-        emissiveIntensity: 0.44,
-        roughness: 0.72,
-        metalness: 0.0,
-        envMapIntensity: 0.06,
-        polygonOffset: true,
-        polygonOffsetFactor: -1,
-        polygonOffsetUnits: -1,
-      });
-      this.faceMats[safe] = mat;
-    }
-    return mat;
+    return this.uvRects[safe];
   }
 
-  getDisabledFaceMaterial(code: TileCode): THREE.MeshStandardMaterial {
+  getFaceGeometry(code: TileCode): THREE.PlaneGeometry {
     const safe = Math.max(0, Math.min(26, Math.floor(code)));
-    let mat = this.disabledFaceMats[safe];
-    if (!mat) {
-      const tex = this.getFaceTexture(safe);
-      mat = new THREE.MeshStandardMaterial({
-        color: 0xbdb5a5,
-        map: tex,
-        emissive: new THREE.Color(0xcbc4b4),
-        emissiveMap: tex,
-        emissiveIntensity: 0.18,
-        roughness: 0.84,
-        metalness: 0.0,
-        envMapIntensity: 0.04,
-        polygonOffset: true,
-        polygonOffsetFactor: -1,
-        polygonOffsetUnits: -1,
-      });
-      this.disabledFaceMats[safe] = mat;
-    }
-    return mat;
+    return this.faceGeometries[safe];
   }
 
-  getHighlightFaceMaterial(code: TileCode): THREE.MeshStandardMaterial {
-    const safe = Math.max(0, Math.min(26, Math.floor(code)));
-    let mat = this.highlightFaceMats[safe];
-    if (!mat) {
-      const base = this.getFaceMaterial(safe);
-      mat = base.clone();
-      mat.color.set(0xfff3cc);
-      mat.emissive.set(0xffda78);
-      mat.emissiveIntensity = 0.62;
-      this.highlightFaceMats[safe] = mat;
-    }
+  getFaceMaterial(_code?: TileCode): THREE.MeshStandardMaterial {
+    return this.faceMaterial;
+  }
+
+  getDisabledFaceMaterial(_code?: TileCode): THREE.MeshStandardMaterial {
+    return this.disabledFaceMaterial;
+  }
+
+  getHighlightFaceMaterial(_code?: TileCode): THREE.MeshStandardMaterial {
+    return this.highlightFaceMaterial;
+  }
+
+  /**
+   * 为静态牌河/副露/亮牌 InstancedMesh 构建 TSL 节点材质：
+   * 通过逐实例 UV 矩形与高亮状态，将整桌数十张牌面合并为 1 次 Draw Call！
+   */
+  createInstancedFaceMaterial(
+    uvRectAttr: THREE.InstancedBufferAttribute,
+    highlightAttr: THREE.InstancedBufferAttribute,
+  ): THREE.MeshStandardNodeMaterial {
+    const uvRect = instancedDynamicBufferAttribute<'vec4'>(uvRectAttr, 'vec4');
+    const highlight = instancedDynamicBufferAttribute<'float'>(highlightAttr, 'float');
+    const tileUv = uv().mul(uvRect.zw).add(uvRect.xy);
+    const texSample = texture(this.atlasTexture, tileUv);
+
+    const mat = new THREE.MeshStandardNodeMaterial({
+      roughness: 0.72,
+      metalness: 0.0,
+      envMapIntensity: 0.06,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
+
+    const baseTint = mix(color(0xffffff), color(0xfff3cc), highlight);
+    const emissiveTint = mix(color(0xffffff).mul(0.44), color(0xffda78).mul(0.62), highlight);
+    mat.colorNode = texSample.rgb.mul(baseTint);
+    mat.emissiveNode = texSample.rgb.mul(emissiveTint);
     return mat;
   }
 
@@ -898,9 +991,10 @@ export class TileResourcePool {
     group.add(body, back);
 
     if (code !== null && code >= 0 && code < 27) {
-      const face = new THREE.Mesh(this.facePlateGeometry, this.getFaceMaterial(code));
+      const face = new THREE.Mesh(this.getFaceGeometry(code), this.faceMaterial);
       face.position.z = this.tileD / 2 + 0.0005;
       face.name = 'tile_face';
+      face.userData.code = code;
       group.add(face);
     }
     return group;
@@ -910,10 +1004,11 @@ export class TileResourcePool {
     this.bodyGeometry.dispose();
     this.backCapGeometry.dispose();
     this.facePlateGeometry.dispose();
+    this.faceGeometries.forEach((g) => g.dispose());
     this.bodyMaterial.dispose();
-    this.faceMats.forEach((m) => m?.dispose());
-    this.disabledFaceMats.forEach((m) => m?.dispose());
-    this.highlightFaceMats.forEach((m) => m?.dispose());
+    this.faceMaterial.dispose();
+    this.disabledFaceMaterial.dispose();
+    this.highlightFaceMaterial.dispose();
     Object.values(this.backMaterials).forEach((m) => m.dispose());
     this.textures.forEach((t) => t.dispose());
   }

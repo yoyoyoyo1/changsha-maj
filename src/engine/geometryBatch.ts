@@ -1,4 +1,4 @@
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
 export interface BatchPart {
@@ -54,6 +54,7 @@ export function compactStaticChildren(
   container: THREE.Object3D,
   trackGeo: <T extends THREE.BufferGeometry>(g: T) => T,
   excludeObjects?: Set<THREE.Object3D>,
+  freezeMatrix = true,
 ): THREE.Mesh[] {
   container.updateMatrixWorld(true);
   const invContainer = container.matrixWorld.clone().invert();
@@ -65,6 +66,7 @@ export function compactStaticChildren(
   let nextMatId = 1;
 
   const toRemove: THREE.Object3D[] = [];
+  const absorbedGeos = new Set<THREE.BufferGeometry>();
   const collect = (node: THREE.Object3D) => {
     if (excludeObjects?.has(node)) return;
     if ((node as THREE.Mesh).isMesh) {
@@ -89,6 +91,7 @@ export function compactStaticChildren(
         }
         const relMatrix = new THREE.Matrix4().multiplyMatrices(invContainer, mesh.matrixWorld);
         bucket.parts.push({ geo: mesh.geometry, matrix: relMatrix });
+        absorbedGeos.add(mesh.geometry);
         toRemove.push(mesh);
       }
       return;
@@ -113,6 +116,19 @@ export function compactStaticChildren(
     }
   }
 
+  // 立即释放已被完全吸收、不再被剩余网格引用的源几何体，避免冗余 CPU/GPU 内存驻留
+  if (absorbedGeos.size > 0) {
+    const stillUsed = new Set<THREE.BufferGeometry>();
+    container.traverse((node) => {
+      if ((node as THREE.Mesh).isMesh) {
+        stillUsed.add((node as THREE.Mesh).geometry);
+      }
+    });
+    for (const g of absorbedGeos) {
+      if (!stillUsed.has(g)) g.dispose();
+    }
+  }
+
   const created: THREE.Mesh[] = [];
   for (const bucket of buckets.values()) {
     const merged = mergeBatchParts(bucket.parts);
@@ -121,6 +137,10 @@ export function compactStaticChildren(
     const mesh = new THREE.Mesh(merged, bucket.mat);
     mesh.castShadow = bucket.castShadow;
     mesh.receiveShadow = bucket.receiveShadow;
+    if (freezeMatrix) {
+      mesh.updateMatrix();
+      mesh.matrixAutoUpdate = false;
+    }
     container.add(mesh);
     created.push(mesh);
   }

@@ -1,4 +1,4 @@
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 import type { CatRig } from './catModel';
 import { teahouseAudio } from './audio';
 import type { FightEvent, TauntId } from '../shared/types';
@@ -24,10 +24,13 @@ export interface ActiveTauntState {
 }
 
 interface SplashParticle {
-  mesh: THREE.Mesh;
+  x: number;
+  y: number;
+  z: number;
   vx: number;
   vy: number;
   vz: number;
+  colorHex: number;
   life: number;
   maxLife: number;
 }
@@ -65,19 +68,19 @@ const RIM_ANCHORS: THREE.Vector3[] = [
   new THREE.Vector3(-1.24, 1.13, 1.24), // 7: SW corner
 ];
 
-function buildRimPath(fromSeat: number, toSeat: number): THREE.Vector3[] {
+function buildRimPath(fromSeat: number, toSeat: number, out: THREE.Vector3[] = []): THREE.Vector3[] {
+  out.length = 0;
   const startIdx = fromSeat * 2;
   const endIdx = toSeat * 2;
   const cwDist = (endIdx - startIdx + 8) % 8;
   const ccwDist = (startIdx - endIdx + 8) % 8;
   const step = cwDist <= ccwDist ? 1 : -1;
   const count = Math.min(cwDist, ccwDist);
-  const pts: THREE.Vector3[] = [];
   for (let i = 0; i <= count; i++) {
     const idx = (startIdx + i * step + 8) % 8;
-    pts.push(RIM_ANCHORS[idx]);
+    out.push(RIM_ANCHORS[idx]);
   }
-  return pts;
+  return out;
 }
 
 function samplePolyline(pts: THREE.Vector3[], t: number, out: THREE.Vector3): THREE.Vector3 {
@@ -119,8 +122,12 @@ export class FightChoreographer {
   private wetTimers = new Map<string, number>();
   private cupTipTimers: [number, number, number, number] = [0, 0, 0, 0];
 
-  // Pooled 3D VFX meshes
+  // Pooled 3D VFX meshes (InstancedMesh for splash/confetti + shared geometry/material for comic bursts)
+  private splashInst: THREE.InstancedMesh;
   private splashPool: SplashParticle[] = [];
+  private burstSpikeGeo: THREE.ConeGeometry;
+  private burstInnerMat: THREE.MeshBasicMaterial;
+  private burstOuterMats = new Map<number, THREE.MeshBasicMaterial>();
   private comicBursts: ComicBurst[] = [];
   private dustCloudGroup: THREE.Group;
   private dustPuffs: THREE.Mesh[] = [];
@@ -132,22 +139,43 @@ export class FightChoreographer {
   private mouseProp: THREE.Group;
   private mouseTailPivot: THREE.Group;
 
+  // Per-frame scratch objects (zero update() heap allocations)
   private _v1 = new THREE.Vector3();
   private _v2 = new THREE.Vector3();
+  private _v3 = new THREE.Vector3();
+  private _v4 = new THREE.Vector3();
+  private _v5 = new THREE.Vector3();
+  private _rimPathBuf: THREE.Vector3[] = [];
+  private _tmpPos = new THREE.Vector3();
+  private _tmpQuat = new THREE.Quaternion();
+  private _tmpScale = new THREE.Vector3();
+  private _tmpMat = new THREE.Matrix4();
+  private _tmpColor = new THREE.Color();
   public cameraTrauma = 0;
 
   constructor(scene: THREE.Scene) {
     this.scene = scene;
 
-    // Pre-allocate tea splash / confetti particle pool
+    // 42 颗泼茶水花/庆祝彩纸合批为 1 个 InstancedMesh（42 -> 0/1 Draw Call）
+    const SPLASH_CAPACITY = 42;
     const dropGeo = new THREE.SphereGeometry(0.038, 6, 6);
-    for (let i = 0; i < 42; i++) {
-      const mat = new THREE.MeshBasicMaterial({ color: 0xc27b26 });
-      const mesh = new THREE.Mesh(dropGeo, mat);
-      mesh.visible = false;
-      this.scene.add(mesh);
-      this.splashPool.push({ mesh, vx: 0, vy: 0, vz: 0, life: 0, maxLife: 0.7 });
+    const dropMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+    this.splashInst = new THREE.InstancedMesh(dropGeo, dropMat, SPLASH_CAPACITY);
+    this.splashInst.frustumCulled = false;
+    this.splashInst.count = 0;
+    this.splashInst.visible = false;
+    this.splashInst.updateMatrix();
+    this.splashInst.matrixAutoUpdate = false;
+    for (let i = 0; i < SPLASH_CAPACITY; i++) {
+      this.splashInst.setColorAt(i, this._tmpColor.setHex(0xc27b26));
+      this.splashPool.push({ x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, colorHex: 0xc27b26, life: 0, maxLife: 0.7 });
     }
+    if (this.splashInst.instanceColor) this.splashInst.instanceColor.needsUpdate = true;
+    this.scene.add(this.splashInst);
+
+    // 共享撞击星芒几何与材质，避免每次打耳光动态创建/销毁管线资源
+    this.burstSpikeGeo = new THREE.ConeGeometry(0.075, 0.34, 4);
+    this.burstInnerMat = new THREE.MeshBasicMaterial({ color: 0xe63946 });
 
     // Build reusable Cartoon White Dust-Cloud Brawl Sphere (卡通烟尘球扭打!)
     this.dustCloudGroup = new THREE.Group();
@@ -313,14 +341,18 @@ export class FightChoreographer {
   spawnComicStarburst(pos: THREE.Vector3, colorHex = 0xffd147): void {
     const g = new THREE.Group();
     g.position.copy(pos);
-    const mat = new THREE.MeshBasicMaterial({ color: colorHex });
-    const innerMat = new THREE.MeshBasicMaterial({ color: 0xe63946 });
-    const spikeGeo = new THREE.ConeGeometry(0.075, 0.34, 4);
+    let mat = this.burstOuterMats.get(colorHex);
+    if (!mat) {
+      mat = new THREE.MeshBasicMaterial({ color: colorHex });
+      this.burstOuterMats.set(colorHex, mat);
+    }
     for (let i = 0; i < 8; i++) {
       const a = (i / 8) * Math.PI * 2;
-      const spike = new THREE.Mesh(spikeGeo, i % 2 === 0 ? mat : innerMat);
+      const spike = new THREE.Mesh(this.burstSpikeGeo, i % 2 === 0 ? mat : this.burstInnerMat);
       spike.position.set(Math.cos(a) * 0.12, Math.sin(a) * 0.12, 0);
       spike.rotation.z = a - Math.PI / 2;
+      spike.updateMatrix();
+      spike.matrixAutoUpdate = false;
       g.add(spike);
     }
     this.scene.add(g);
@@ -332,15 +364,15 @@ export class FightChoreographer {
     let spawned = 0;
     for (const p of this.splashPool) {
       if (p.life > 0) continue;
-      (p.mesh.material as THREE.MeshBasicMaterial).color.setHex(0xc47e28);
-      p.mesh.position.copy(origin);
-      p.mesh.position.y += 0.12;
+      p.colorHex = 0xc47e28;
+      p.x = origin.x;
+      p.y = origin.y + 0.12;
+      p.z = origin.z;
       p.vx = dir.x * (2.6 + Math.random() * 1.4) + (Math.random() - 0.5) * 0.7;
       p.vy = 1.6 + Math.random() * 1.1;
       p.vz = dir.z * (2.6 + Math.random() * 1.4) + (Math.random() - 0.5) * 0.7;
       p.life = 0.001;
       p.maxLife = 0.65;
-      p.mesh.visible = true;
       spawned++;
       if (spawned >= 18) break;
     }
@@ -351,8 +383,10 @@ export class FightChoreographer {
     let spawned = 0;
     for (const p of this.splashPool) {
       if (p.life > 0) continue;
-      (p.mesh.material as THREE.MeshBasicMaterial).color.setHex(colors[spawned % colors.length]);
-      p.mesh.position.set(origin.x, origin.y + 1.35, origin.z);
+      p.colorHex = colors[spawned % colors.length];
+      p.x = origin.x;
+      p.y = origin.y + 1.35;
+      p.z = origin.z;
       const a = Math.random() * Math.PI * 2;
       const spd = 1.2 + Math.random() * 1.8;
       p.vx = Math.cos(a) * spd;
@@ -360,7 +394,6 @@ export class FightChoreographer {
       p.vz = Math.sin(a) * spd;
       p.life = 0.001;
       p.maxLife = 1.1;
-      p.mesh.visible = true;
       spawned++;
       if (spawned >= 20) break;
     }
@@ -623,7 +656,7 @@ export class FightChoreographer {
         f.attackerLocalSeat !== null &&
         f.targetLocalSeat !== null
       ) {
-        const rimPath = buildRimPath(f.attackerLocalSeat, f.targetLocalSeat);
+        const rimPath = buildRimPath(f.attackerLocalSeat, f.targetLocalSeat, this._rimPathBuf);
         const crawlDur = 1.15;
         const strikeDur = 0.58;
         const returnDur = 0.95;
@@ -701,8 +734,7 @@ export class FightChoreographer {
           }
         } else if (f.elapsed < totalDur) {
           const p = (f.elapsed - 0.25 - crawlDur - strikeDur) / returnDur;
-          const revPath = [...rimPath].reverse();
-          samplePolyline(revPath, Math.min(1, p * 1.15), this._v1);
+          samplePolyline(rimPath, Math.max(0, 1 - Math.min(1, p * 1.15)), this._v1);
           if (p > 0.82) {
             const seatP = (p - 0.82) / 0.18;
             this._v2.set(...SEAT_POSITIONS[f.attackerLocalSeat]);
@@ -758,19 +790,19 @@ export class FightChoreographer {
             f.impactFired = true;
             if (outcome === 'blocked') {
               teahouseAudio.playBlockParry();
-              this.spawnComicStarburst(new THREE.Vector3(tgtHome.x, tgtHome.y + 1.05, tgtHome.z), 0x63d2ff);
+              this.spawnComicStarburst(this._v3.set(tgtHome.x, tgtHome.y + 1.05, tgtHome.z), 0x63d2ff);
             } else {
               teahouseAudio.playStartleJump();
               this.cameraTrauma = 0.36;
               this.dizzyTimers.set(`seat:${f.targetLocalSeat}`, 2.0);
-              this.spawnComicStarburst(new THREE.Vector3(tgtHome.x, tgtHome.y + 1.12, tgtHome.z), 0xff8a3d);
+              this.spawnComicStarburst(this._v3.set(tgtHome.x, tgtHome.y + 1.12, tgtHome.z), 0xff8a3d);
             }
           }
 
           if (outcome === 'blocked') {
             tgtRig.leftArm.rotation.set(-1.45, 0.45, -0.5);
             tgtRig.rightArm.rotation.set(-1.45, -0.45, 0.5);
-            const bounceOut = new THREE.Vector3(tgtHome.x, 0, tgtHome.z).normalize();
+            const bounceOut = this._v3.set(tgtHome.x, 0, tgtHome.z).normalize();
             this.mouseProp.position.set(
               tgtHome.x + bounceOut.x * (0.3 + p * 1.1),
               Math.max(0.12, tgtHome.y + 0.85 * (1 - p) + Math.sin(p * Math.PI) * 0.4),
@@ -789,8 +821,8 @@ export class FightChoreographer {
             tgtRig.angerMark.visible = true;
 
             // Mouse bounces to outer floor beside target and zigzags away!
-            const outDir = new THREE.Vector3(tgtHome.x, 0, tgtHome.z).normalize();
-            const sideDir = new THREE.Vector3(-outDir.z, 0, outDir.x);
+            const outDir = this._v3.set(tgtHome.x, 0, tgtHome.z).normalize();
+            const sideDir = this._v4.set(-outDir.z, 0, outDir.x);
             const scurryDist = 0.25 + p * 1.35;
             const zig = Math.sin(p * Math.PI * 5) * 0.28;
             this.mouseProp.position.set(
@@ -809,7 +841,7 @@ export class FightChoreographer {
 
       // ==================== SPECTATOR RUN-OUT-AND-ATTACK (下凳绕桌打猫 / 丢大老鼠！) ====================
       if (f.attackerLocalSeat === null && f.attackerSpecId && f.targetLocalSeat !== null) {
-        const home = spectatorHomes?.get(f.attackerSpecId) ?? new THREE.Vector3(0.92, 0.56, 2.56);
+        const home = spectatorHomes?.get(f.attackerSpecId) ?? this._v5.set(0.92, 0.56, 2.56);
         const startAngle = Math.atan2(home.x, home.z);
         const targetPos = SEAT_POSITIONS[f.targetLocalSeat];
         const endAngle = Math.atan2(targetPos[0], targetPos[2]);
@@ -825,7 +857,7 @@ export class FightChoreographer {
           const panicDur = 0.85;
           const returnDur = 0.42;
           const total = hopDur + windupDur + flightDur + panicDur + returnDur;
-          const throwSpot = new THREE.Vector3(home.x * 0.94, 0.04, home.z * 0.94);
+          const throwSpot = this._v1.set(home.x * 0.94, 0.04, home.z * 0.94);
 
           if (f.elapsed < hopDur) {
             const p = f.elapsed / hopDur;
@@ -875,7 +907,7 @@ export class FightChoreographer {
               teahouseAudio.playStartleJump();
               this.cameraTrauma = 0.34;
               this.dizzyTimers.set(`seat:${f.targetLocalSeat}`, 2.0);
-              this.spawnComicStarburst(new THREE.Vector3(targetPos[0], targetPos[1] + 1.1, targetPos[2]), 0xff8a3d);
+              this.spawnComicStarburst(this._v3.set(targetPos[0], targetPos[1] + 1.1, targetPos[2]), 0xff8a3d);
             }
             tgtRig.bodyPivot.position.y = Math.sin(Math.min(1, p * 1.35) * Math.PI) * 0.88;
             tgtRig.torsoGroup.rotation.x = 0.35;
@@ -887,8 +919,8 @@ export class FightChoreographer {
             tgtRig.angerMark.visible = true;
 
             this.mouseProp.visible = true;
-            const outDir = new THREE.Vector3(targetPos[0], 0, targetPos[2]).normalize();
-            const sideDir = new THREE.Vector3(-outDir.z, 0, outDir.x);
+            const outDir = this._v3.set(targetPos[0], 0, targetPos[2]).normalize();
+            const sideDir = this._v4.set(-outDir.z, 0, outDir.x);
             const scurryDist = 0.22 + p * 1.3;
             const zig = Math.sin(p * Math.PI * 5) * 0.26;
             this.mouseProp.position.set(
@@ -1034,21 +1066,32 @@ export class FightChoreographer {
       this.dustCloudGroup.visible = false;
     }
 
-    // ==================== UPDATE SPLASH / CONFETTI PARTICLES ====================
+    // ==================== UPDATE SPLASH / CONFETTI PARTICLES (INSTANCED) ====================
+    let activeSplashes = 0;
     for (const p of this.splashPool) {
       if (p.life <= 0) continue;
       p.life += dt;
       if (p.life >= p.maxLife) {
         p.life = 0;
-        p.mesh.visible = false;
         continue;
       }
       p.vy -= 6.8 * dt;
-      p.mesh.position.x += p.vx * dt;
-      p.mesh.position.y += p.vy * dt;
-      p.mesh.position.z += p.vz * dt;
-      const scale = 1 - p.life / p.maxLife;
-      p.mesh.scale.setScalar(Math.max(0.15, scale));
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.z += p.vz * dt;
+      const scale = Math.max(0.15, 1 - p.life / p.maxLife);
+      this._tmpPos.set(p.x, p.y, p.z);
+      this._tmpScale.setScalar(scale);
+      this._tmpMat.compose(this._tmpPos, this._tmpQuat, this._tmpScale);
+      this.splashInst.setMatrixAt(activeSplashes, this._tmpMat);
+      this.splashInst.setColorAt(activeSplashes, this._tmpColor.setHex(p.colorHex));
+      activeSplashes++;
+    }
+    this.splashInst.count = activeSplashes;
+    this.splashInst.visible = activeSplashes > 0;
+    if (activeSplashes > 0) {
+      this.splashInst.instanceMatrix.needsUpdate = true;
+      if (this.splashInst.instanceColor) this.splashInst.instanceColor.needsUpdate = true;
     }
 
     // ==================== UPDATE COMIC STARBURSTS ====================
@@ -1057,13 +1100,6 @@ export class FightChoreographer {
       b.life += dt;
       if (b.life >= b.maxLife) {
         this.scene.remove(b.group);
-        b.group.traverse((obj) => {
-          if ((obj as THREE.Mesh).isMesh) {
-            const m = obj as THREE.Mesh;
-            m.geometry.dispose();
-            (m.material as THREE.Material).dispose();
-          }
-        });
         this.comicBursts.splice(i, 1);
         continue;
       }
@@ -1093,28 +1129,22 @@ export class FightChoreographer {
     }
   }
 
-  /** 释放粒子池、爆炸特效、卡通烟尘球与老鼠道具的全部 WebGL 资源。 */
+  /** 释放粒子池、爆炸特效、卡通烟尘球与老鼠道具的全部 GPU 资源。 */
   dispose(): void {
-    if (this.splashPool.length > 0) {
-      this.splashPool[0].mesh.geometry.dispose();
-      for (const p of this.splashPool) {
-        this.scene.remove(p.mesh);
-        (p.mesh.material as THREE.Material).dispose();
-      }
-      this.splashPool.length = 0;
-    }
+    this.scene.remove(this.splashInst);
+    this.splashInst.geometry.dispose();
+    (this.splashInst.material as THREE.Material).dispose();
+    this.splashInst.dispose();
+    this.splashPool.length = 0;
 
     for (const b of this.comicBursts) {
       this.scene.remove(b.group);
-      b.group.traverse((obj) => {
-        if ((obj as THREE.Mesh).isMesh) {
-          const m = obj as THREE.Mesh;
-          m.geometry.dispose();
-          (m.material as THREE.Material).dispose();
-        }
-      });
     }
     this.comicBursts.length = 0;
+    this.burstSpikeGeo.dispose();
+    this.burstInnerMat.dispose();
+    for (const m of this.burstOuterMats.values()) m.dispose();
+    this.burstOuterMats.clear();
 
     this.scene.remove(this.dustCloudGroup);
     const disposedGeos = new Set<THREE.BufferGeometry>();

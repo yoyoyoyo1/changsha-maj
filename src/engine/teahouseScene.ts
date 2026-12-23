@@ -1,4 +1,5 @@
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import { cos, fract, instancedBufferAttribute, sin, texture, uniform, vec3 } from 'three/tsl';
 import { getSpectatorSeatPose } from '../shared/matchConfig';
 import { compactStaticChildren } from './geometryBatch';
 
@@ -23,6 +24,8 @@ export interface TeahouseRefs {
   updateDiceRoll: (dt: number) => void;
   updateAtmosphere: (elapsed: number, animated: boolean) => void;
   setShadowsEnabled: (enabled: boolean) => void;
+  setMaxAnisotropy: (maxAnisotropy: number) => void;
+  markBundleNeedsUpdate: () => void;
   dispose: () => void;
 }
 
@@ -566,11 +569,27 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
       envMapIntensity: 0.16,
     }),
   );
+  // WebGPU Render Bundle 容器：仅容纳静态且纯不透明的茶馆建筑/桌凳/装饰物，预录制渲染指令大幅降低 CPU 提交开销
+  const staticBundle = new THREE.BundleGroup();
+  staticBundle.name = 'teahouse_static_bundle';
+  root.add(staticBundle);
+
+  // 静态茶馆结构容器：墙面、护墙板、格窗、屏风、博古架、桌面框体与木凳最终按共享材质静态合批并移入 BundleGroup
+  const staticStage = new THREE.Group();
+  staticStage.name = 'teahouse_static_stage';
+
+  // 透明接触阴影独立置于 BundleGroup 之外，避免深度排序透明物体进入 Render Bundle
+  const staticShadowDecals = new THREE.Group();
+  staticShadowDecals.name = 'teahouse_floor_shadows';
+  root.add(staticShadowDecals);
+
   const floorMesh = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(18, 18)), floorMat);
   floorMesh.rotation.x = -Math.PI / 2;
   floorMesh.receiveShadow = true;
   floorMesh.name = 'teahouse_floor';
-  root.add(floorMesh);
+  floorMesh.updateMatrix();
+  floorMesh.matrixAutoUpdate = false;
+  staticBundle.add(floorMesh);
 
   // 温润茶褐灰墙面 + 实木护墙板（彻底告别纯黑空洞背景）
   const wallMat = trackMat(
@@ -621,10 +640,7 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
     }),
   );
 
-  // 静态茶馆结构容器：墙面、护墙板、格窗、屏风、博古架、桌面框体与木凳最终按共享材质静态合批，大幅减少 Draw Calls
-  const staticStage = new THREE.Group();
-  staticStage.name = 'teahouse_static_stage';
-  root.add(staticStage);
+  // 静态结构暂存容器（后续合批后将纯不透明网格并入 staticBundle）
 
   const wallH = 5.6;
   // 温馨包厢尺度（5.0m 半径），让北墙暖光竹影格窗与书画立轴自然映入经典与全景视角背景！
@@ -747,7 +763,9 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
     timberMat,
   ]);
   plaque.position.set(0, 4.18, -roomHalf + 0.12);
-  root.add(plaque);
+  plaque.updateMatrix();
+  plaque.matrixAutoUpdate = false;
+  staticBundle.add(plaque);
 
   // 水墨山水折扇屏风
   const screenTex = createScreenInkTexture();
@@ -811,13 +829,13 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
   }
   staticStage.add(shelfGroup);
 
-  // 暖红丝绸挂灯笼
+  // 暖红丝绸挂灯笼（自身高自发光保留视觉暖意，移除 4 盏覆盖全房间的动态 PointLight，改由顶灯+半光统一照明）
   const lanterns: THREE.Group[] = [];
   const lanternBodyMat = trackMat(
     new THREE.MeshStandardMaterial({
       color: 0xd64526,
       emissive: 0xe87324,
-      emissiveIntensity: 0.82,
+      emissiveIntensity: 0.88,
       roughness: 0.72,
     }),
   );
@@ -846,10 +864,6 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
     const tassel = new THREE.Mesh(trackGeo(new THREE.ConeGeometry(0.048, 0.26, 8)), lanternBodyMat);
     tassel.position.y = -1.72;
     lg.add(topCap, botCap, tassel);
-
-    const pLight = new THREE.PointLight(0xffb162, 1.35, 14, 1.7);
-    pLight.position.y = -1.25;
-    lg.add(pLight);
 
     compactStaticChildren(lg, trackGeo);
     root.add(lg);
@@ -908,7 +922,7 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
   const tableShadow = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(3.4, 3.4)), tableShadowMat);
   tableShadow.rotation.x = -Math.PI / 2;
   tableShadow.position.y = 0.008;
-  staticStage.add(tableShadow);
+  staticShadowDecals.add(tableShadow);
 
   const plinth = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.76, 0.94, 0.14, 16)), mahoganyDarkMat);
   plinth.position.y = 0.07;
@@ -1047,7 +1061,9 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
     brassMat,
   ]);
   dialPlate.position.y = tableTopY + 0.01;
-  tableGroup.add(dialPlate);
+  dialPlate.updateMatrix();
+  dialPlate.matrixAutoUpdate = false;
+  root.add(dialPlate);
 
   // 两枚精绘象牙红黑点数骰子
   const dieFaceOrder = [1, 6, 2, 5, 3, 4];
@@ -1076,7 +1092,7 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
   d2.position.set(0.13, tableTopY + 0.046, -0.125);
   d2.rotation.y = -0.18;
   d2.castShadow = true;
-  tableGroup.add(d1, d2);
+  root.add(d1, d2);
 
   // ==================== 四方红木圆凳与观战小方凳（含接地阴影） ====================
   const stoolSeats: [number, number][] = [
@@ -1097,8 +1113,8 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
 
     const sh = new THREE.Mesh(stoolShadowGeo, tableShadowMat);
     sh.rotation.x = -Math.PI / 2;
-    sh.position.y = 0.008;
-    stool.add(sh);
+    sh.position.set(sx, 0.008, sz);
+    staticShadowDecals.add(sh);
 
     const top = new THREE.Mesh(stoolTopGeo, mahoganyDarkMat);
     top.position.y = 0.62;
@@ -1203,7 +1219,8 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
 
   const steamTex = createSteamTexture();
   textures.push(steamTex);
-  const steamWisps: { sprite: THREE.Sprite; baseX: number; baseY: number; baseZ: number; phase: number }[] = [];
+  const steamData = new Float32Array(cupPositions.length * 2 * 4);
+  let steamIdx = 0;
 
   const teacups: THREE.Group[] = [];
   for (let i = 0; i < cupPositions.length; i++) {
@@ -1240,54 +1257,88 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
     root.add(cupGroup);
     teacups.push(cupGroup);
 
-    // 每杯茶添加 2 缕柔和上升热气
+    // 记录每杯 2 缕热气的基底坐标与错峰相位，交由 TSL SpriteNodeMaterial 在 GPU 端一次合批绘制
     for (let s = 0; s < 2; s++) {
-      const sMat = trackMat(
-        new THREE.SpriteMaterial({
-          map: steamTex,
-          transparent: true,
-          opacity: 0.24,
-          depthWrite: false,
-        }),
-      );
-      const sp = new THREE.Sprite(sMat);
-      sp.scale.set(0.14, 0.14, 1);
-      sp.position.set(cx, cy + 0.15, cz);
-      root.add(sp);
-      steamWisps.push({ sprite: sp, baseX: cx, baseY: cy + 0.13, baseZ: cz, phase: i * 1.6 + s * 3.1 });
+      const base = steamIdx * 4;
+      steamData[base] = cx;
+      steamData[base + 1] = cy + 0.13;
+      steamData[base + 2] = cz;
+      steamData[base + 3] = i * 1.6 + s * 3.1;
+      steamIdx++;
     }
   }
 
-  // 合批静态茶馆道具：保持外观与投影不变的同时消除上百次重复 Draw Call
-  compactStaticChildren(staticStage, trackGeo);
+  // 8 缕茶气合并为 1 个 Instanced Sprite（1 Draw Call，TSL 全 GPU 动画，0 每帧 CPU 位移计算）
+  const steamTimeUniform = uniform(0);
+  const steamBasePhaseAttr = new THREE.InstancedBufferAttribute(steamData, 4);
+  const steamInfo = instancedBufferAttribute<'vec4'>(steamBasePhaseAttr, 'vec4');
+  const steamCycle = fract(steamTimeUniform.mul(0.28).add(steamInfo.w));
+  const steamSample = texture(steamTex);
 
-  // ==================== 层次丰富的老茶馆三点暖光系统 ====================
-  const hemi = new THREE.HemisphereLight(0xf6d9ad, 0x2b1b11, 0.56);
+  const steamMat = trackMat(
+    new THREE.SpriteNodeMaterial({
+      transparent: true,
+      depthWrite: false,
+    }),
+  );
+  steamMat.positionNode = vec3(
+    steamInfo.x.add(sin(steamTimeUniform.mul(1.4).add(steamInfo.w)).mul(0.022)),
+    steamInfo.y.add(steamCycle.mul(0.28)),
+    steamInfo.z.add(cos(steamTimeUniform.mul(1.1).add(steamInfo.w)).mul(0.018)),
+  );
+  steamMat.scaleNode = steamCycle.mul(0.11).add(0.09);
+  steamMat.colorNode = steamSample.rgb;
+  steamMat.opacityNode = steamSample.a.mul(sin(steamCycle.mul(Math.PI)).mul(0.26));
+
+  const steamSprite = new THREE.Sprite(steamMat);
+  steamSprite.count = steamIdx;
+  steamSprite.frustumCulled = false;
+  steamSprite.updateMatrix();
+  steamSprite.matrixAutoUpdate = false;
+  root.add(steamSprite);
+
+  // 合批静态茶馆不透明道具并移入 WebGPU BundleGroup，冻结全部静态变换矩阵
+  const batchedStaticMeshes = compactStaticChildren(staticStage, trackGeo, undefined, true);
+  for (const mesh of batchedStaticMeshes) {
+    staticBundle.add(mesh);
+  }
+  staticBundle.updateMatrix();
+  staticBundle.matrixAutoUpdate = false;
+  staticBundle.needsUpdate = true;
+
+  // 合并 5 处地面透明接触阴影为单个网格（置于 BundleGroup 外保持正确透明排序）
+  compactStaticChildren(staticShadowDecals, trackGeo, undefined, true);
+  staticShadowDecals.updateMatrix();
+  staticShadowDecals.matrixAutoUpdate = false;
+
+  // ==================== 精简高效的老茶馆暖光系统（由 8 盏实时光源减至 4 盏静态光源，降半 PBR 片元光照开销） ====================
+  const hemi = new THREE.HemisphereLight(0xf6d9ad, 0x332014, 0.68);
   root.add(hemi);
 
-  const keyLight = new THREE.DirectionalLight(0xffe7c2, 0.92);
+  const keyLight = new THREE.DirectionalLight(0xffe7c2, 1.0);
   keyLight.position.set(3.8, 6.8, 4.4);
   keyLight.castShadow = true;
   keyLight.shadow.mapSize.set(1024, 1024);
-  keyLight.shadow.camera.near = 1;
-  keyLight.shadow.camera.far = 22;
-  keyLight.shadow.camera.left = -5.5;
-  keyLight.shadow.camera.right = 5.5;
-  keyLight.shadow.camera.top = 5.5;
-  keyLight.shadow.camera.bottom = -5.5;
+  // 紧贴牌桌与四猫核心区域（±3.1m），阴影有效像素密度提升 ~3.1x 同时缩减深度裁剪开销
+  keyLight.shadow.camera.near = 2.2;
+  keyLight.shadow.camera.far = 14.5;
+  keyLight.shadow.camera.left = -3.1;
+  keyLight.shadow.camera.right = 3.1;
+  keyLight.shadow.camera.top = 3.1;
+  keyLight.shadow.camera.bottom = -3.1;
   keyLight.shadow.bias = -0.0005;
   keyLight.shadow.normalBias = 0.02;
   root.add(keyLight);
 
-  // 北窗暖金轮廓补光：让暹罗猫与黑礼服猫轮廓从深木背景中清晰分离！
-  const rimLight = new THREE.DirectionalLight(0xf5c87f, 0.44);
+  // 北窗暖金轮廓补光：让暹罗猫与黑礼服猫轮廓从深木背景中清晰分离
+  const rimLight = new THREE.DirectionalLight(0xf5c87f, 0.46);
   rimLight.position.set(-2.5, 4.2, -5.8);
   root.add(rimLight);
 
-  // 轻柔前景手牌正面补光：保持手牌象牙白明亮自然，不破坏立体感
-  const frontFill = new THREE.DirectionalLight(0xfef4e4, 0.28);
-  frontFill.position.set(0.6, 2.8, 5.2);
-  root.add(frontFill);
+  // 顶部静态暖色茶馆主吊灯点光（取代原先 4 盏随灯笼每帧移动的全屋 PointLight）
+  const overheadWarmLight = new THREE.PointLight(0xffb566, 2.8, 13.5, 1.45);
+  overheadWarmLight.position.set(0, 4.65, 0);
+  root.add(overheadWarmLight);
 
   const dieFaceRotations: Record<number, [number, number, number]> = {
     1: [0, 0, Math.PI / 2],
@@ -1381,22 +1432,26 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
       );
     },
     updateAtmosphere(elapsed, animated) {
-      for (const w of steamWisps) {
-        w.sprite.visible = animated;
-        if (!animated) continue;
-        const cycle = (elapsed * 0.28 + w.phase) % 1;
-        w.sprite.position.set(
-          w.baseX + Math.sin(elapsed * 1.4 + w.phase) * 0.022,
-          w.baseY + cycle * 0.28,
-          w.baseZ + Math.cos(elapsed * 1.1 + w.phase) * 0.018,
-        );
-        const s = 0.09 + cycle * 0.11;
-        w.sprite.scale.set(s, s, 1);
-        (w.sprite.material as THREE.SpriteMaterial).opacity = Math.sin(cycle * Math.PI) * 0.26;
+      steamSprite.visible = animated;
+      if (animated) {
+        steamTimeUniform.value = elapsed;
       }
     },
     setShadowsEnabled(enabled) {
       keyLight.castShadow = enabled;
+      staticBundle.needsUpdate = true;
+    },
+    setMaxAnisotropy(maxAniso) {
+      const capped = Math.min(8, Math.max(1, maxAniso));
+      woodTex.anisotropy = capped;
+      bambooWinTex.anisotropy = capped;
+      mahoganyLongTex.anisotropy = capped;
+      mahoganySideTex.anisotropy = capped;
+      feltTex.anisotropy = capped;
+      centerDialTexture.anisotropy = capped;
+    },
+    markBundleNeedsUpdate() {
+      staticBundle.needsUpdate = true;
     },
     dispose() {
       geometries.forEach((g) => g.dispose());

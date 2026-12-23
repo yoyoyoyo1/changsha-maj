@@ -303,6 +303,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               checked={settings.animationsEnabled}
               onToggle={() => onChange({ animationsEnabled: !settings.animationsEnabled })}
             />
+            <ToggleRow
+              label="性能监控浮层"
+              desc="在屏幕角落显示 WebGPU/WebGL 2 后端、FPS、Draw Calls 与显存统计"
+              checked={settings.showPerfOverlay}
+              onToggle={() => onChange({ showPerfOverlay: !settings.showPerfOverlay })}
+            />
           </section>
         </div>
 

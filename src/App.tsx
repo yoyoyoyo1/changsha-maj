@@ -15,6 +15,7 @@ import { AuthGatePanel } from './components/AuthGatePanel';
 import { CatAvatar } from './components/CatAvatar';
 import { RoomLobbyModal } from './components/RoomLobbyModal';
 import { GameHud } from './components/GameHud';
+import { PerfOverlay } from './components/PerfOverlay';
 
 const CatWorkshopModal = React.lazy(() =>
   import('./components/CatWorkshopModal').then((m) => ({ default: m.CatWorkshopModal })),
@@ -801,12 +802,30 @@ export default function App() {
     setUser(null);
   };
 
+  const getSceneStats = useCallback(() => sceneRef.current?.getRenderStats() ?? null, []);
+  const [perfQueryForced, setPerfQueryForced] = useState(
+    () => typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('perf') === '1',
+  );
+  const showPerfMonitor = settings.showPerfOverlay || perfQueryForced;
+
   const isInTitle = !roomState;
 
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-[#140d09] text-[#f6efe2]">
       {/* 全屏 3D 岳麓茶馆实时场景 */}
       <div ref={canvasMountRef} data-testid="teahouse-canvas" className="fixed inset-0 z-0 h-full w-full" />
+
+      {/* 极简开关式 WebGPU/WebGL 2 性能监控浮层（生产环境默认关闭，可在设置开启或点击关闭） */}
+      {showPerfMonitor && (
+        <PerfOverlay
+          getStats={getSceneStats}
+          positionClass={isInTitle ? 'bottom-3 left-3' : 'top-[52px] left-3'}
+          onClose={() => {
+            setPerfQueryForced(false);
+            updateSettings({ showPerfOverlay: false });
+          }}
+        />
+      )}
 
       {/* ==================== 岳麓茶馆大厅（标题靠左上留白给 3D 茶馆与四猫） ==================== */}
       {isInTitle && (

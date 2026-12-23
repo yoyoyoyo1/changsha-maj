@@ -18,9 +18,11 @@ export interface GameSettings {
   animationsEnabled: boolean;
   cameraPreset: CameraPreset;
   tileBackStyle: TileBackStyle;
+  showPerfOverlay: boolean;
 }
 
 const STORAGE_KEY = 'yuelu_teahouse_settings_v1';
+const IS_DEV_ENV = Boolean((import.meta as { env?: { DEV?: boolean } }).env?.DEV);
 
 /** 根据当前设备性能智能选择首开画质，高性能设备维持高清，老旧设备适当降特效保 60 帧。 */
 export function detectRecommendedQuality(): GraphicsQuality {
@@ -46,6 +48,7 @@ export const DEFAULT_GAME_SETTINGS: GameSettings = {
   animationsEnabled: true,
   cameraPreset: 'classic',
   tileBackStyle: 'jade',
+  showPerfOverlay: IS_DEV_ENV,
 };
 
 const VALID_QUALITY = new Set<GraphicsQuality>(['low', 'medium', 'high']);
@@ -116,6 +119,10 @@ export function loadGameSettings(): GameSettings {
       tileBackStyle: VALID_BACK.has(parsed.tileBackStyle as TileBackStyle)
         ? (parsed.tileBackStyle as TileBackStyle)
         : DEFAULT_GAME_SETTINGS.tileBackStyle,
+      showPerfOverlay:
+        typeof parsed.showPerfOverlay === 'boolean'
+          ? parsed.showPerfOverlay
+          : DEFAULT_GAME_SETTINGS.showPerfOverlay,
     };
   } catch {
     return { ...DEFAULT_GAME_SETTINGS };

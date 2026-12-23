@@ -1,7 +1,12 @@
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 import { getBreedSpec } from '../shared/catBreeds';
 import { compactStaticChildren } from './geometryBatch';
-import type { CatConfig } from '../shared/types';
+import type { CatConfig, CatPaintStroke } from '../shared/types';
+
+export interface CatPaintSurface {
+  canvas: HTMLCanvasElement;
+  texture: THREE.CanvasTexture;
+}
 
 export interface CatRig {
   root: THREE.Group;
@@ -23,7 +28,9 @@ export interface CatRig {
   angerMark: THREE.Group;
   heartMark: THREE.Group;
   hitProxy: THREE.Mesh;
+  baseEarZ: number;
   paintTargets: { mesh: THREE.Mesh; part: 'head' | 'body' | 'tail' }[];
+  paintCanvases: Record<'head' | 'body' | 'tail', CatPaintSurface>;
   disposables: {
     geometries: THREE.BufferGeometry[];
     materials: THREE.Material[];
@@ -32,19 +39,18 @@ export interface CatRig {
   config: CatConfig;
 }
 
-/**
- * 512×512 高清毛发纹理：
- * 头部 UV 正面居中于 (256, 256)（因 headMesh.rotation.y = -PI/2）。
- */
-function renderCoatTexture(
+function drawSinglePaintStroke(ctx: CanvasRenderingContext2D, stroke: CatPaintStroke): void {
+  ctx.fillStyle = stroke.color;
+  ctx.beginPath();
+  ctx.arc(stroke.x * 512, (1 - stroke.y) * 512, stroke.radius * 512, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function paintCoatCanvas(
+  ctx: CanvasRenderingContext2D,
   config: CatConfig,
   part: 'head' | 'body' | 'tail',
-): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = 512;
-  canvas.height = 512;
-  const ctx = canvas.getContext('2d')!;
-
+): void {
   const baseColor = part === 'tail' ? config.colors.tail : config.colors.body;
   ctx.fillStyle = baseColor;
   ctx.fillRect(0, 0, 512, 512);
@@ -182,16 +188,50 @@ function renderCoatTexture(
 
   for (const stroke of config.paintStrokes) {
     if (stroke.part !== part) continue;
-    ctx.fillStyle = stroke.color;
-    ctx.beginPath();
-    ctx.arc(stroke.x * 512, (1 - stroke.y) * 512, stroke.radius * 512, 0, Math.PI * 2);
-    ctx.fill();
+    drawSinglePaintStroke(ctx, stroke);
   }
+}
 
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.needsUpdate = true;
-  return tex;
+/**
+ * 512×512 高清毛发纹理：
+ * 头部 UV 正面居中于 (256, 256)（因 headMesh.rotation.y = -PI/2）。
+ */
+function renderCoatTexture(
+  config: CatConfig,
+  part: 'head' | 'body' | 'tail',
+): CatPaintSurface {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 512;
+  const ctx = canvas.getContext('2d')!;
+  paintCoatCanvas(ctx, config, part);
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.needsUpdate = true;
+  return { canvas, texture };
+}
+
+/** 在工坊画笔拖动时增量绘制单笔到已有 CanvasTexture，避免销毁重建整只 3D 猫咪模型。 */
+export function applyCatPaintStroke(rig: CatRig, stroke: CatPaintStroke): void {
+  const surface = rig.paintCanvases[stroke.part];
+  if (!surface) return;
+  const ctx = surface.canvas.getContext('2d');
+  if (!ctx) return;
+  drawSinglePaintStroke(ctx, stroke);
+  surface.texture.needsUpdate = true;
+}
+
+/** 在撤销/清空画笔时原地重绘毛发贴图，无需重建任何几何体与材质。 */
+export function redrawCatCoatTextures(rig: CatRig, config: CatConfig): void {
+  for (const part of ['head', 'body', 'tail'] as const) {
+    const surface = rig.paintCanvases[part];
+    const ctx = surface.canvas.getContext('2d');
+    if (!ctx) continue;
+    paintCoatCanvas(ctx, config, part);
+    surface.texture.needsUpdate = true;
+  }
+  rig.config = config;
 }
 
 /**
@@ -329,9 +369,12 @@ export function buildCatRig(config: CatConfig): CatRig {
 
   const furRoughness = m.hairless ? 0.64 : 0.88;
 
-  const headTex = renderCoatTexture(config, 'head');
-  const bodyTex = renderCoatTexture(config, 'body');
-  const tailTex = renderCoatTexture(config, 'tail');
+  const headSurface = renderCoatTexture(config, 'head');
+  const bodySurface = renderCoatTexture(config, 'body');
+  const tailSurface = renderCoatTexture(config, 'tail');
+  const headTex = headSurface.texture;
+  const bodyTex = bodySurface.texture;
+  const tailTex = tailSurface.texture;
   const suitTex = renderTangSuitTexture(config);
   textures.push(headTex, bodyTex, tailTex, suitTex);
 
@@ -738,7 +781,6 @@ export function buildCatRig(config: CatConfig): CatRig {
     );
     outer.position.y = m.earHeight * 0.4;
     outer.scale.set(1, 1, 0.58);
-    outer.castShadow = true;
     earPivot.add(outer);
 
     const inner = new THREE.Mesh(
@@ -930,7 +972,6 @@ export function buildCatRig(config: CatConfig): CatRig {
     trackGeo(new THREE.TubeGeometry(tailCurve, 22, m.tailThickness * 0.72, 10, false)),
     tailMat,
   );
-  tailTube.castShadow = true;
   tailPivot.add(tailTube);
   paintTargets.push({ mesh: tailTube, part: 'tail' });
 
@@ -1003,7 +1044,13 @@ export function buildCatRig(config: CatConfig): CatRig {
     angerMark,
     heartMark,
     hitProxy,
+    baseEarZ: 0.24 + m.earFlare,
     paintTargets,
+    paintCanvases: {
+      head: headSurface,
+      body: bodySurface,
+      tail: tailSurface,
+    },
     disposables: { geometries, materials, textures },
     config,
   };
@@ -1054,9 +1101,8 @@ export function updateCatIdleAnimation(
   rig.leftEyelid.rotation.x = lidAngle;
   rig.rightEyelid.rotation.x = lidAngle;
 
-  // 左右耳错峰独立微颤，修复右耳先前读取左耳零值区间导致不颤动的问题
-  const spec = getBreedSpec(rig.config.breed);
-  const baseEarZ = 0.24 + spec.morphology.earFlare;
+  // 左右耳错峰独立微颤（使用构建期缓存的 baseEarZ，消除每帧 getBreedSpec 查表开销）
+  const baseEarZ = rig.baseEarZ;
   const earCycle = (t * 0.8 + phaseOffset * 1.7) % 6.2;
   const leftTwitch = earCycle < 0.22 ? Math.sin((earCycle / 0.22) * Math.PI * 2) * 0.11 : 0;
   const rightTwitch =

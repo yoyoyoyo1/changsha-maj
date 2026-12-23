@@ -1,33 +1,31 @@
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { buildCatRig, disposeCatRig, updateCatIdleAnimation, type CatRig } from './catModel';
+import {
+  applyCatPaintStroke,
+  buildCatRig,
+  disposeCatRig,
+  redrawCatCoatTextures,
+  updateCatIdleAnimation,
+  type CatRig,
+} from './catModel';
+import { inspectRendererBackend, type ActiveRenderBackend } from './rendererBackend';
 import type { CatConfig, CatPaintStroke } from '../shared/types';
-
-function detectSoftwareGl(): boolean {
-  try {
-    const gl = document.createElement('canvas').getContext('webgl2');
-    if (!gl) return true;
-    const ext = gl.getExtension('WEBGL_debug_renderer_info');
-    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
-    const gpu = String(gl.getParameter(param));
-    gl.getExtension('WEBGL_lose_context')?.loseContext();
-    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
-  } catch {
-    return true;
-  }
-}
 
 export class CatWorkshopScene {
   private container: HTMLElement;
-  private isSoftwareGl: boolean;
-  private renderer: THREE.WebGLRenderer;
+  private isSoftwareRenderer = false;
+  private activeBackend: ActiveRenderBackend = 'initializing';
+  private rendererReady = false;
+  private renderer: THREE.WebGPURenderer;
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
   private controls: OrbitControls;
   private catRig: CatRig | null = null;
+  private catBaseFingerprint = '';
+  private appliedStrokeCount = 0;
   private pedestal: THREE.Group;
-  private environmentTarget: THREE.WebGLRenderTarget;
+  private environmentTarget: THREE.CubeRenderTarget | null = null;
 
   private toolMode: 'orbit' | 'paint' = 'orbit';
   private brushColor = '#d86528';
@@ -37,10 +35,10 @@ export class CatWorkshopScene {
 
   private raycaster = new THREE.Raycaster();
   private ndc = new THREE.Vector2();
-  private frameId = 0;
   private disposed = false;
   private elapsed = 0;
   private lastTime = performance.now();
+  private lastRenderTime = 0;
   private resizeObserver: ResizeObserver;
 
   constructor(
@@ -50,16 +48,16 @@ export class CatWorkshopScene {
   ) {
     this.container = container;
     this.onPaintStroke = onPaintStroke;
-    this.isSoftwareGl = detectSoftwareGl();
 
-    this.renderer = new THREE.WebGLRenderer({
-      antialias: !this.isSoftwareGl,
+    this.renderer = new THREE.WebGPURenderer({
+      antialias: true,
+      alpha: false,
       powerPreference: 'high-performance',
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 0.92;
-    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 
     const w = container.clientWidth || 640;
     const h = container.clientHeight || 540;
@@ -72,20 +70,12 @@ export class CatWorkshopScene {
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x21150e);
 
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    const envScene = new RoomEnvironment();
-    this.environmentTarget = pmrem.fromScene(envScene, 0.06);
-    this.scene.environment = this.environmentTarget.texture;
-    this.scene.environmentIntensity = 0.25;
-    envScene.dispose();
-    pmrem.dispose();
-
     this.camera = new THREE.PerspectiveCamera(36, w / h, 0.1, 30);
     this.camera.position.set(0, 1.35, 2.55);
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.target.set(0, 0.78, 0);
-    this.controls.enableDamping = !this.isSoftwareGl;
+    this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.07;
     this.controls.minDistance = 1.45;
     this.controls.maxDistance = 4.2;
@@ -106,10 +96,16 @@ export class CatWorkshopScene {
     const brassMat = new THREE.MeshStandardMaterial({ color: 0xd8ae56, roughness: 0.3, metalness: 0.85 });
     const disc = new THREE.Mesh(new THREE.CylinderGeometry(0.72, 0.82, 0.14, 32), woodMat);
     disc.position.y = -0.07;
+    disc.updateMatrix();
+    disc.matrixAutoUpdate = false;
     const trim = new THREE.Mesh(new THREE.TorusGeometry(0.73, 0.018, 10, 36), brassMat);
     trim.rotation.x = Math.PI / 2;
     trim.position.y = -0.005;
+    trim.updateMatrix();
+    trim.matrixAutoUpdate = false;
     this.pedestal.add(disc, trim);
+    this.pedestal.updateMatrix();
+    this.pedestal.matrixAutoUpdate = false;
     this.scene.add(this.pedestal);
 
     this.setCatConfig(initialConfig);
@@ -121,10 +117,72 @@ export class CatWorkshopScene {
     this.resizeObserver = new ResizeObserver(() => this.handleResize());
     this.resizeObserver.observe(container);
 
-    this.startLoop();
+    void this.initRendererAsync();
+  }
+
+  getActiveBackend(): ActiveRenderBackend {
+    return this.activeBackend;
+  }
+
+  private async initRendererAsync(): Promise<void> {
+    try {
+      await this.renderer.init();
+      if (this.disposed) return;
+
+      const backendInfo = inspectRendererBackend(this.renderer);
+      this.activeBackend = backendInfo.backend;
+      this.isSoftwareRenderer = backendInfo.isSoftware;
+      this.controls.enableDamping = !this.isSoftwareRenderer;
+      if (this.isSoftwareRenderer) {
+        this.renderer.setPixelRatio(1);
+      }
+
+      const pmrem = new THREE.PMREMGenerator(this.renderer);
+      const envScene = new RoomEnvironment();
+      this.environmentTarget = pmrem.fromScene(envScene, 0.06);
+      this.scene.environment = this.environmentTarget.texture;
+      this.scene.environmentIntensity = 0.25;
+      envScene.dispose();
+      pmrem.dispose();
+
+      await this.renderer.compileAsync(this.scene, this.camera);
+      if (this.disposed) return;
+
+      this.rendererReady = true;
+      this.lastTime = performance.now();
+      await this.renderer.setAnimationLoop(this.onAnimationFrame);
+    } catch (err) {
+      if (!this.disposed) {
+        console.error('[CatWorkshopScene] Renderer initialization failed:', err);
+      }
+    }
+  }
+
+  private getBaseFingerprint(c: CatConfig): string {
+    return `${c.breed}|${c.pattern}|${c.blush}|${c.isWhiteMold}|${JSON.stringify(c.colors)}`;
   }
 
   setCatConfig(config: CatConfig): void {
+    const baseFp = this.getBaseFingerprint(config);
+    if (this.catRig && this.catBaseFingerprint === baseFp) {
+      const nextCount = config.paintStrokes.length;
+      if (nextCount === this.appliedStrokeCount + 1 && nextCount > 0) {
+        // 画笔拖动增量更新：直接绘制新落笔并仅上传对应 512 贴图，0 几何/材质重建
+        applyCatPaintStroke(this.catRig, config.paintStrokes[nextCount - 1]);
+        this.catRig.config = config;
+        this.appliedStrokeCount = nextCount;
+        return;
+      }
+      if (nextCount !== this.appliedStrokeCount) {
+        // 撤销或清空笔迹：原地重绘贴图，无需重建整只猫咪几何与材质
+        redrawCatCoatTextures(this.catRig, config);
+        this.appliedStrokeCount = nextCount;
+        return;
+      }
+      this.catRig.config = config;
+      return;
+    }
+
     if (this.catRig) {
       this.scene.remove(this.catRig.root);
       disposeCatRig(this.catRig);
@@ -132,7 +190,8 @@ export class CatWorkshopScene {
     this.catRig = buildCatRig(config);
     this.catRig.root.position.set(0, 0, 0);
     this.scene.add(this.catRig.root);
-    this.renderer.render(this.scene, this.camera);
+    this.catBaseFingerprint = baseFp;
+    this.appliedStrokeCount = config.paintStrokes.length;
   }
 
   setToolMode(mode: 'orbit' | 'paint'): void {
@@ -202,55 +261,30 @@ export class CatWorkshopScene {
     this.renderer.setSize(w, h);
   }
 
-  private afterDraw(cb: () => void): void {
-    const gl = this.renderer.getContext() as WebGL2RenderingContext;
-    if (!gl || typeof gl.fenceSync !== 'function') {
-      this.frameId = window.setTimeout(cb, 90);
-      return;
+  private onAnimationFrame = () => {
+    if (this.disposed || !this.rendererReady || document.hidden) return;
+    const now = performance.now();
+    if (this.isSoftwareRenderer && now - this.lastRenderTime < 55) return;
+    this.lastRenderTime = now;
+
+    const dt = Math.min(0.05, Math.max(0.001, (now - this.lastTime) / 1000));
+    this.lastTime = now;
+    this.elapsed += dt;
+
+    if (this.catRig) {
+      updateCatIdleAnimation(this.catRig, this.elapsed, 0, false);
     }
-    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-    gl.flush();
-    const poll = () => {
-      if (this.disposed) {
-        if (sync) gl.deleteSync(sync);
-        return;
-      }
-      const st = sync ? gl.getSyncParameter(sync, gl.SYNC_STATUS) : gl.SIGNALED;
-      if (st === gl.UNSIGNALED) {
-        this.frameId = window.setTimeout(poll, 8);
-      } else {
-        if (sync) gl.deleteSync(sync);
-        this.frameId = window.setTimeout(cb, 24);
-      }
-    };
-    this.frameId = window.setTimeout(poll, 8);
-  }
-
-  private startLoop(): void {
-    const tick = () => {
-      if (this.disposed) return;
-      const now = performance.now();
-      const dt = Math.min(0.05, Math.max(0.001, (now - this.lastTime) / 1000));
-      this.lastTime = now;
-      this.elapsed += dt;
-
-      if (this.catRig) {
-        updateCatIdleAnimation(this.catRig, this.elapsed, 0, false);
-      }
-      this.controls.update();
-      this.renderer.render(this.scene, this.camera);
-
-      if (this.isSoftwareGl) this.afterDraw(tick);
-      else this.frameId = requestAnimationFrame(tick);
-    };
-    if (this.isSoftwareGl) this.frameId = window.setTimeout(tick, 16);
-    else this.frameId = requestAnimationFrame(tick);
-  }
+    this.controls.update();
+    this.renderer.render(this.scene, this.camera);
+  };
 
   dispose(): void {
     this.disposed = true;
-    cancelAnimationFrame(this.frameId);
-    clearTimeout(this.frameId);
+    const wasReady = this.rendererReady;
+    this.rendererReady = false;
+    if (wasReady) {
+      void this.renderer.setAnimationLoop(null);
+    }
     this.resizeObserver.disconnect();
     this.renderer.domElement.removeEventListener('pointerdown', this.onPointerDown);
     window.removeEventListener('pointermove', this.onPointerMove);
@@ -264,8 +298,8 @@ export class CatWorkshopScene {
         for (const m of [mesh.material].flat()) m.dispose();
       }
     });
-    this.environmentTarget.dispose();
-    this.renderer.dispose();
+    this.environmentTarget?.dispose();
+    void this.renderer.dispose();
     if (this.renderer.domElement.parentNode === this.container) {
       this.container.removeChild(this.renderer.domElement);
     }
