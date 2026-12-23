@@ -7,7 +7,6 @@ import {
   tileLabel,
   type DiscardTingOption,
 } from '../shared/mahjongRules';
-import { analyzeTrainingTurn, formatShantenLabel } from '../shared/trainingAdvisor';
 import { getAIProfileShortLabel } from '../shared/matchConfig';
 import { teahouseAudio } from '../engine/audio';
 import { CatAvatar } from './CatAvatar';
@@ -564,15 +563,18 @@ export const GameHud: React.FC<GameHudProps> = ({
   const [nnAdvice, setNnAdvice] = useState<AIAdviceResult | null>(null);
   const [nnAdviceLoading, setNnAdviceLoading] = useState(false);
   const [nnAdviceError, setNnAdviceError] = useState<string | null>(null);
+  const [nnAdviceDismissedTurn, setNnAdviceDismissedTurn] = useState<number | null>(null);
 
   useEffect(() => {
     setNnAdvice(null);
     setNnAdviceError(null);
     setNnAdviceLoading(false);
+    setNnAdviceDismissedTurn(null);
   }, [room.turnId, room.turnPhase, room.phase, room.roomCode]);
 
   const handleRequestNNAdvice = useCallback(async () => {
     const reqTurnId = room.turnId;
+    setNnAdviceDismissedTurn(null);
     setNnAdviceLoading(true);
     setNnAdviceError(null);
     try {
@@ -703,11 +705,6 @@ export const GameHud: React.FC<GameHudProps> = ({
   );
   const bestDiscardRemaining = discardTingOptions[0]?.totalRemaining ?? 0;
 
-  const trainingAdvice = useMemo(() => {
-    if (!trainingMode || !isMyDiscardTurn || room.viewerRole !== 'player') return null;
-    return analyzeTrainingTurn(room, room.viewerSeat);
-  }, [trainingMode, isMyDiscardTurn, room]);
-
   const focusedTileCode = useMemo<TileCode | null>(() => {
     if (!myPlayer?.hand) return null;
     const focusKey = selectedHandKey ?? hoveredHandKey;
@@ -722,11 +719,6 @@ export const GameHud: React.FC<GameHudProps> = ({
     return discardTingMap.get(focusedTileCode) ?? null;
   }, [hasTingMarkers, focusedTileCode, discardTingMap]);
 
-  const focusedTrainingEval = useMemo(() => {
-    if (!trainingAdvice || focusedTileCode === null) return null;
-    return trainingAdvice.byTile.get(focusedTileCode) ?? null;
-  }, [trainingAdvice, focusedTileCode]);
-
   const activeNNAdvice =
     nnAdvice && nnAdvice.turnId === room.turnId && room.phase === 'playing' ? nnAdvice : null;
   const nnTop1 = activeNNAdvice?.candidates[0] ?? null;
@@ -740,8 +732,32 @@ export const GameHud: React.FC<GameHudProps> = ({
         (room.turnPhase === 'haidi' && room.currentTurnSeat === room.viewerSeat)),
   );
 
+  // 训练模式开启时自动请求神经网络 AI 一选（不再展示老规则启发式一选）
+  useEffect(() => {
+    if (
+      !trainingMode ||
+      !canRequestNNAdvice ||
+      activeNNAdvice ||
+      nnAdviceLoading ||
+      nnAdviceError ||
+      nnAdviceDismissedTurn === room.turnId
+    ) {
+      return;
+    }
+    void handleRequestNNAdvice();
+  }, [
+    trainingMode,
+    canRequestNNAdvice,
+    activeNNAdvice,
+    nnAdviceLoading,
+    nnAdviceError,
+    nnAdviceDismissedTurn,
+    room.turnId,
+    handleRequestNNAdvice,
+  ]);
+
   const hasHandTopMarkers =
-    hasTingMarkers || Boolean(trainingAdvice) || Boolean(nnTop1?.actionType === 'discard');
+    hasTingMarkers || Boolean(nnTop1?.actionType === 'discard');
 
   useEffect(() => {
     onTingMarkersChange?.(hasHandTopMarkers);
@@ -945,7 +961,7 @@ export const GameHud: React.FC<GameHudProps> = ({
             <button
               type="button"
               onClick={onToggleTrainingMode}
-              title="AI 训练模式：出牌时显示 AI 一选与所选牌和牌概率"
+              title="AI 训练模式：轮到行动时自动显示神经网络 AI 一选"
               aria-label={trainingMode ? '关闭 AI 训练模式' : '开启 AI 训练模式'}
               className={`th-pill inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-bold transition-colors whitespace-nowrap max-sm:px-1.5 [@media(max-height:520px)]:px-1.5 [@media(max-height:520px)]:py-0.5 [@media(max-height:520px)]:text-[10px] ${
                 trainingMode
@@ -1109,7 +1125,6 @@ export const GameHud: React.FC<GameHudProps> = ({
       {/* ==================== 手牌上方可听打张角标、AI 一选角标与亮牌角标 ==================== */}
       {handTileAnchors.length > 0 &&
         (hasTingMarkers ||
-          Boolean(trainingAdvice) ||
           Boolean(nnTop1?.actionType === 'discard') ||
           handTileAnchors.some((a) => a.qishouRevealed)) && (
           <div className="pointer-events-none fixed inset-0 z-[22] overflow-hidden">
@@ -1121,14 +1136,8 @@ export const GameHud: React.FC<GameHudProps> = ({
               const isNNTop1Tile =
                 Boolean(nnTop1 && nnTop1.actionType === 'discard' && nnTop1.tile === anchor.code) &&
                 anchor.playable !== false;
-              const isAiBest =
-                isNNTop1Tile ||
-                (!activeNNAdvice &&
-                  Boolean(trainingAdvice) &&
-                  anchor.playable !== false &&
-                  anchor.code === trainingAdvice!.best.tile);
               const isRevealedTile = Boolean(anchor.qishouRevealed);
-              if (!opt && !isAiBest && !isRevealedTile) return null;
+              if (!opt && !isNNTop1Tile && !isRevealedTile) return null;
               const isActive = anchor.key === selectedHandKey || anchor.key === hoveredHandKey;
               const isBest =
                 Boolean(opt) &&
@@ -1144,9 +1153,9 @@ export const GameHud: React.FC<GameHudProps> = ({
                   className="absolute left-0 top-0 flex flex-col items-center"
                 >
                   <div className="flex items-center gap-0.5">
-                    {isAiBest && (
+                    {isNNTop1Tile && (
                       <span className="inline-flex items-center rounded-full border border-[#8cf0c3]/95 bg-gradient-to-b from-[#1f7a58] to-[#114a34] px-1.5 py-[2px] text-[10px] leading-none font-extrabold tracking-tight text-[#ecfff6] shadow-[0_2px_8px_rgba(45,190,130,0.55)] [@media(max-height:520px)]:px-1 [@media(max-height:520px)]:text-[9px]">
-                        {isNNTop1Tile ? 'AI一选' : 'AI'}
+                        AI一选
                       </span>
                     )}
                     {isRevealedTile && (
@@ -1171,7 +1180,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                   <span
                     aria-hidden="true"
                     className={`h-0 w-0 border-x-[4px] border-t-[4px] border-x-transparent ${
-                      isAiBest
+                      isNNTop1Tile
                         ? 'border-t-[#8cf0c3]'
                         : opt
                           ? isActive
@@ -1426,90 +1435,6 @@ export const GameHud: React.FC<GameHudProps> = ({
               : ''
           }`}
         >
-          {/* AI 训练模式：每次出牌弹出 AI 一选 + 悬停/点选牌的实时和牌概率对比 */}
-          {trainingAdvice && (
-            <div className="th-panel th-animate-callout pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-2.5 rounded-xl border-[#62c298]/75 bg-[#121f19]/92 px-3 py-1.5 shadow-[0_8px_24px_rgba(0,0,0,0.52)] max-sm:gap-2 max-sm:px-2.5 max-sm:py-1">
-              <button
-                type="button"
-                onClick={() => selectDiscardOptionTile(trainingAdvice.best.tile)}
-                title="点击选中 AI 推荐打张"
-                className="flex items-center gap-2 rounded-lg border border-[#62c298]/55 bg-[#173628]/90 px-2 py-1 text-left transition-colors hover:border-[#8ef2c6] hover:bg-[#1e4634]"
-              >
-                <MahjongTile
-                  code={trainingAdvice.best.tile}
-                  size="xs"
-                  backStyle={tileBackStyle}
-                  highlighted
-                />
-                <div className="leading-tight">
-                  <div className="flex items-center gap-1 text-[11px] font-bold text-[#9cf4cc]">
-                    <span>AI 一选</span>
-                    <span className="text-[#fff4dc]">{tileLabel(trainingAdvice.best.tile)}</span>
-                  </div>
-                  <div className="font-num text-[11px] font-extrabold text-[#f7df8f]">
-                    胜率 {(trainingAdvice.best.winProb * 100).toFixed(1)}%
-                    <span className="ml-1.5 font-sans text-[10px] font-medium text-[#b5decb]">
-                      {formatShantenLabel(trainingAdvice.best.shanten)} · 进{trainingAdvice.best.ukeireCount}张
-                    </span>
-                  </div>
-                </div>
-              </button>
-
-              <div className="h-7 w-px bg-[#416353]/65 max-sm:hidden" />
-
-              {focusedTrainingEval ? (
-                <div className="flex items-center gap-2 rounded-lg border border-[#c9a45c]/45 bg-[#20160f]/90 px-2 py-1 text-left">
-                  <MahjongTile
-                    code={focusedTrainingEval.tile}
-                    size="xs"
-                    backStyle={tileBackStyle}
-                  />
-                  <div className="leading-tight">
-                    <div className="flex items-center gap-1.5 text-[11px] font-bold">
-                      <span className="text-[#dfc598]">你选</span>
-                      <span className="text-[#fff4dc]">{tileLabel(focusedTrainingEval.tile)}</span>
-                      <span
-                        className={`rounded px-1 py-[0.5px] text-[9px] font-extrabold ${
-                          focusedTrainingEval.tile === trainingAdvice.best.tile
-                            ? 'bg-[#1f6b4b] text-[#caffea]'
-                            : focusedTrainingEval.winProbDiff >= -0.02
-                              ? 'bg-[#5c4314] text-[#ffe7a3]'
-                              : 'bg-[#6b201b] text-[#ffc4be]'
-                        }`}
-                      >
-                        {focusedTrainingEval.verdict}
-                      </span>
-                    </div>
-                    <div className="font-num flex items-center gap-1.5 text-[11px] font-extrabold">
-                      <span className="text-[#ffe294]">
-                        胜率 {(focusedTrainingEval.winProb * 100).toFixed(1)}%
-                      </span>
-                      {focusedTrainingEval.tile !== trainingAdvice.best.tile && (
-                        <span
-                          className={
-                            focusedTrainingEval.winProbDiff >= 0
-                              ? 'text-[#86ebb8]'
-                              : 'text-[#ff9b92]'
-                          }
-                        >
-                          ({focusedTrainingEval.winProbDiff >= 0 ? '+' : ''}
-                          {(focusedTrainingEval.winProbDiff * 100).toFixed(1)}%)
-                        </span>
-                      )}
-                      <span className="font-sans text-[10px] font-medium text-[#c5b296]">
-                        {formatShantenLabel(focusedTrainingEval.shanten)} · 进{focusedTrainingEval.ukeireCount}张
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              ) : (
-                <div className="text-[11px] leading-snug text-[#c6d8ce] max-sm:text-[10px]">
-                  悬停或点选任意手牌，即时查看<span className="font-bold text-[#f6d784]">该张和牌概率</span>
-                </div>
-              )}
-            </div>
-          )}
-
           {/* 神经网络 AI 一选浮层（展示 Top-3 推荐概率与本局预期净分） */}
           {(activeNNAdvice || nnAdviceError) && (
             <div className="pointer-events-auto mb-1 w-[min(calc(100vw-24px),360px)] rounded-xl border border-[#5ed8a5]/75 bg-[#0f241b]/94 px-3 py-2 shadow-[0_8px_24px_rgba(0,0,0,0.55)] backdrop-blur-sm">
@@ -1518,7 +1443,10 @@ export const GameHud: React.FC<GameHudProps> = ({
                   <span>{nnAdviceError}</span>
                   <button
                     type="button"
-                    onClick={() => setNnAdviceError(null)}
+                    onClick={() => {
+                      setNnAdviceDismissedTurn(room.turnId);
+                      setNnAdviceError(null);
+                    }}
                     className="text-[#c8b296] hover:text-white"
                   >
                     ✕
@@ -1548,7 +1476,10 @@ export const GameHud: React.FC<GameHudProps> = ({
                       </span>
                       <button
                         type="button"
-                        onClick={() => setNnAdvice(null)}
+                        onClick={() => {
+                          setNnAdviceDismissedTurn(room.turnId);
+                          setNnAdvice(null);
+                        }}
                         className="text-[11px] text-[#8eb6a3] hover:text-white"
                         aria-label="收起 AI 一选"
                       >
