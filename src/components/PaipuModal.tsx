@@ -12,7 +12,7 @@ import {
   Sparkles,
   ChevronLeft,
   Filter,
-} from 'lucide-react';
+} from './icons';
 
 interface PaipuModalProps {
   backStyle?: TileBackStyle;

@@ -11,7 +11,7 @@ import type {
   TileBackStyle,
   WinDetail,
 } from '../shared/types';
-import { Trophy, RotateCw, Home, Crown, Sparkles, BarChart3, Layers } from 'lucide-react';
+import { Trophy, RotateCw, Home, Crown, Sparkles, BarChart3, Layers } from './icons';
 
 interface SettlementModalProps {
   room: RoomStateSnapshot;

@@ -1,5 +1,5 @@
 import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
+import { onAuthStateChanged, type User } from '@firebase/auth';
 import { auth } from './firebase';
 import {
   loadOrCreateCloudProfile,
@@ -67,7 +67,7 @@ import {
   ScrollText,
   Zap,
   X,
-} from 'lucide-react';
+} from './components/icons';
 
 export default function App() {
   const [user, setUser] = useState<UserProfile | null>(null);

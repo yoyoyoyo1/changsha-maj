@@ -3,7 +3,7 @@ import { BREED_MAP } from '../shared/catBreeds';
 import { VALID_TOTAL_ROUNDS } from '../shared/matchConfig';
 import { CatAvatar } from './CatAvatar';
 import type { RoomSettings, RoomStateSnapshot } from '../shared/types';
-import { Copy, Check, Eye, Play, Users, LogOut, Sparkles } from 'lucide-react';
+import { Copy, Check, Eye, Play, Users, LogOut, Sparkles } from './icons';
 
 interface RoomLobbyModalProps {
   room: RoomStateSnapshot;

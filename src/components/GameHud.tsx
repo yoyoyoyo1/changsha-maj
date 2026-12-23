@@ -43,7 +43,7 @@ import {
   Hand,
   Lock,
   X,
-} from 'lucide-react';
+} from './icons';
 
 interface GameHudProps {
   room: RoomStateSnapshot;
@@ -608,7 +608,10 @@ export const GameHud: React.FC<GameHudProps> = ({
   const hasTingLightbulb = isCurrentTingMode || hasTingMarkers;
   const isAllJiangJiangTing =
     isCurrentTingMode && currentTingList.every((t) => t.fanNames.includes('将将胡'));
-  const currentTingTotalRemaining = currentTingList.reduce((sum, t) => sum + t.remaining, 0);
+  const currentTingTotalRemaining = (currentTingList as readonly { remaining: number }[]).reduce(
+    (sum, t) => sum + t.remaining,
+    0,
+  );
   const bestDiscardRemaining = discardTingOptions[0]?.totalRemaining ?? 0;
 
   const activeDiscardOption = useMemo(() => {

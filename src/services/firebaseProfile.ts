@@ -1,4 +1,4 @@
-import { signInWithPopup, signOut, type User } from 'firebase/auth';
+import { signInWithPopup, signOut, type User } from '@firebase/auth';
 import {
   collection,
   doc,
@@ -12,7 +12,7 @@ import {
   setDoc,
   updateDoc,
   where,
-} from 'firebase/firestore';
+} from '@firebase/firestore/lite';
 import { auth, db, googleProvider, handleFirestoreError, OperationType } from '../firebase';
 import { createDefaultCatConfig, normalizeCatConfig } from '../shared/catBreeds';
 import type { CatConfig, UserStats } from '../shared/types';

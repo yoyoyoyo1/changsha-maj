@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ChevronRight, Coins, Gem, Package, Scissors } from 'lucide-react';
+import { ChevronRight, Coins, Gem, Package, Scissors } from '../../components/icons';
 import { MahjongTile } from '../../components/MahjongTile';
 import { countTiles, tileLabel } from '../../shared/mahjongRules';
 import { ITEMS, RULES } from '../config';

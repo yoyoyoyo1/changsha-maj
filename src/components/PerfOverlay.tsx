@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Activity, ChevronDown, ChevronUp, X } from 'lucide-react';
+import { Activity, ChevronDown, ChevronUp, X } from './icons';
 import type { SceneRenderStats } from '../engine/mahjongSceneController';
 
 interface PerfOverlayProps {

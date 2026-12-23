@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import type { User } from 'firebase/auth';
+import type { User } from '@firebase/auth';
 import { api, setAuthToken } from '../services/api';
 import { loadOrCreateCloudProfile, signInWithGooglePopup } from '../services/firebaseProfile';
 import type { InviteCodeInfo, UserProfile } from '../shared/types';
-import { KeyRound, LogIn, UserPlus, Sparkles, Cloud, ChevronDown } from 'lucide-react';
+import { KeyRound, LogIn, UserPlus, Sparkles, Cloud, ChevronDown } from './icons';
 
 interface AuthGatePanelProps {
   pendingRoomCode: string | null;

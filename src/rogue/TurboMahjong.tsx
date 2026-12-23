@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { ArrowLeft, Coins, Layers, RotateCcw, ScrollText, ShieldAlert, Swords, Zap } from 'lucide-react';
+import { ArrowLeft, Coins, Layers, RotateCcw, ScrollText, ShieldAlert, Swords, Zap } from '../components/icons';
 import { MahjongMeld, MahjongTile } from '../components/MahjongTile';
 import { tileLabel } from '../shared/mahjongRules';
 import { RULES, TARGETS } from './config';

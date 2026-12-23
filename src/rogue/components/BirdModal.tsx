@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { Bird, Bomb } from 'lucide-react';
+import { Bird, Bomb } from '../../components/icons';
 import { MahjongTile } from '../../components/MahjongTile';
 import type { Action, BirdState } from '../types';
 

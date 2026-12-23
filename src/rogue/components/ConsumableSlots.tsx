@@ -1,4 +1,4 @@
-import { Droplet, Mail, PenLine, Plus } from 'lucide-react';
+import { Droplet, Mail, PenLine, Plus } from '../../components/icons';
 import { ITEMS, RULES } from '../config';
 import { canUse } from '../consumables';
 import type { Action, RogueTile, RunState } from '../types';

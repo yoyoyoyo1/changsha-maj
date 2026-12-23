@@ -10,7 +10,7 @@ import {
 } from '../shared/catBreeds';
 import { CatWorkshopScene } from '../engine/catWorkshopScene';
 import type { CatConfig, CatPaintStroke, CatPattern } from '../shared/types';
-import { Brush, RotateCcw, Save, Sparkles, Undo2, Trash2, Orbit, X, Palette } from 'lucide-react';
+import { Brush, RotateCcw, Save, Sparkles, Undo2, Trash2, Orbit, X, Palette } from './icons';
 
 interface CatWorkshopModalProps {
   initialConfig: CatConfig;

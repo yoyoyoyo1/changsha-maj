@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../services/api';
 import type { InviteCodeInfo } from '../shared/types';
-import { KeyRound, Plus, Copy, Check, X } from 'lucide-react';
+import { KeyRound, Plus, Copy, Check, X } from './icons';
 
 interface InviteCodeModalProps {
   onClose: () => void;

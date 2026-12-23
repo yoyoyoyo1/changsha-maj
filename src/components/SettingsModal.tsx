@@ -6,7 +6,7 @@ import type {
   VoiceDialect,
 } from '../shared/gameSettings';
 import type { CameraPreset, TileBackStyle } from '../shared/types';
-import { Sliders, Volume2, VolumeX, Eye, Sparkles, Camera, X } from 'lucide-react';
+import { Sliders, Volume2, VolumeX, Eye, Sparkles, Camera, X } from './icons';
 
 interface SettingsModalProps {
   settings: GameSettings;

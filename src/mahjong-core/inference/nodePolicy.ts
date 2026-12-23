@@ -2,7 +2,8 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { PlayerView } from '../features/encoder.ts';
 import { buildSuitTable, SuitTable, TABLE_BYTES } from '../lookup/suitTable.ts';
-import { loadPolicy, type ModelInfo, type Runtime } from './onnx.ts';
+import { loadPolicy, type ModelInfo } from './onnx.ts';
+import { createPureOnnxRuntime } from './pureOnnx.ts';
 
 export type LoadedPolicy = Awaited<ReturnType<typeof loadPolicy>>;
 
@@ -52,7 +53,7 @@ export function resolveModelFiles(modelDirOrPath: string): { modelPath: string; 
   return { modelPath: join(target, 'Model_Weak.onnx'), infoPath: join(target, 'model.json') };
 }
 
-/** 在 Node 宿主中加载已校验的 ONNX 策略模型（基于 onnxruntime-node CPU）。 */
+/** 在 Node 宿主中加载已校验的 ONNX 策略模型（基于内置零依赖纯 TS CPU 推理引擎）。 */
 export async function loadNodePolicy(
   modelDirOrPath: string,
   options: { table?: SuitTable; tablePath?: string; threads?: number } = {},
@@ -65,29 +66,7 @@ export async function loadNodePolicy(
   const info = JSON.parse(readFileSync(infoPath, 'utf8')) as ExtendedModelInfo;
   const table = options.table ?? loadOrBuildSuitTable(options.tablePath);
 
-  const ort = await import('onnxruntime-node');
-  type OrtTensor = InstanceType<typeof ort.Tensor>;
-  const sessionOptions = options.threads
-    ? { intraOpNumThreads: options.threads, interOpNumThreads: 1 }
-    : undefined;
-
-  const runtime: Runtime<OrtTensor> = {
-    Tensor: ort.Tensor as unknown as Runtime<OrtTensor>['Tensor'],
-    InferenceSession: {
-      async create(data: Uint8Array) {
-        const session = await ort.InferenceSession.create(data, sessionOptions);
-        return {
-          async run(feeds: Record<string, OrtTensor>) {
-            return (await session.run(feeds)) as unknown as Record<string, { data: unknown; dims: readonly number[] }>;
-          },
-          async release() {
-            await session.release();
-          },
-        };
-      },
-    },
-  };
-
+  const runtime = createPureOnnxRuntime();
   const policy = await loadPolicy(runtime, bytes, info, table);
   return {
     modelPath,

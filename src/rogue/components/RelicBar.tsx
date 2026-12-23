@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Gem } from 'lucide-react';
+import { Gem } from '../../components/icons';
 import { RULES } from '../config';
 import { RELICS, type RelicId } from '../relics';
 import type { RunState } from '../types';
