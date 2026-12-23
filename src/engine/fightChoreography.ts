@@ -379,7 +379,7 @@ export class FightChoreographer {
     this.cameraTrauma = Math.max(0, this.cameraTrauma - dt * 1.8);
     this.mouseProp.visible = false;
 
-    // Reset default resting transforms for all seated cats before layering fights/taunts
+    // 重置坐姿基础骨骼，保留空闲态猫咪平滑视线与手臂待机（仅忙碌中的打架/嘲讽座位归零以便脚本精确摆姿）
     for (let i = 0; i < 4; i++) {
       const rig = seatRigs[i];
       if (!rig) continue;
@@ -388,16 +388,24 @@ export class FightChoreographer {
       rig.root.rotation.set(0, SEAT_FACING_Y[i], 0);
       rig.bodyPivot.position.set(0, 0, 0);
       rig.bodyPivot.rotation.set(0, 0, 0);
-      rig.headGroup.rotation.x = 0;
-      rig.headGroup.rotation.y = 0;
-      rig.leftArm.rotation.set(0.15, 0, 0.12);
-      rig.rightArm.rotation.set(0.15, 0, -0.12);
+      rig.torsoGroup.rotation.set(0, 0, 0);
+      rig.torsoGroup.scale.set(1, 1, 1);
       rig.leftEar.rotation.x = 0;
       rig.rightEar.rotation.x = 0;
+      rig.tailPivot.rotation.set(0, 0, 0);
+      rig.tailTip.rotation.set(0, 0, 0);
+      rig.leftLeg.rotation.set(-1.15, 0, 0);
+      rig.rightLeg.rotation.set(-1.15, 0, 0);
       rig.angerMark.visible = false;
       rig.heartMark.visible = false;
 
-      // Dizzy & cheek paw-print timers
+      if (this.isSeatBusy(i)) {
+        rig.headGroup.rotation.set(0, 0, 0);
+        rig.leftArm.rotation.set(0.15, 0, 0.12);
+        rig.rightArm.rotation.set(0.15, 0, -0.12);
+      }
+
+      // 眩晕与甩水计时倒数（实际姿态在待机动画之后叠加，避免被待机覆写）
       const key = `seat:${i}`;
       const dizzy = this.dizzyTimers.get(key) ?? 0;
       if (dizzy > 0) {
@@ -405,21 +413,14 @@ export class FightChoreographer {
         rig.dizzyStars.visible = true;
         rig.dizzyStars.rotation.y = elapsed * 5.2;
         rig.cheekPawPrint.visible = true;
-        rig.leftEar.rotation.x = -0.65; // Airplane ears!
-        rig.rightEar.rotation.x = -0.65;
       } else {
         rig.dizzyStars.visible = false;
         rig.cheekPawPrint.visible = false;
       }
 
-      // Wet fur shake timer (after tea_splash!)
       const wet = this.wetTimers.get(key) ?? 0;
       if (wet > 0) {
         this.wetTimers.set(key, Math.max(0, wet - dt));
-        rig.headGroup.rotation.z += Math.sin(elapsed * 38) * 0.25;
-        rig.torsoGroup.rotation.z = Math.sin(elapsed * 34) * 0.14;
-      } else {
-        rig.torsoGroup.rotation.z = 0;
       }
     }
 
@@ -1071,5 +1072,76 @@ export class FightChoreographer {
       b.group.scale.setScalar(s);
       b.group.lookAt(camera.position);
     }
+  }
+
+  /** 在待机呼吸/眨眼更新之后叠加眩晕飞机耳与落水抖毛姿态，防止被待机逻辑覆盖。 */
+  applyPostIdleEffects(seatRigs: (CatRig | null)[], elapsed: number): void {
+    for (let i = 0; i < 4; i++) {
+      const rig = seatRigs[i];
+      if (!rig) continue;
+      const key = `seat:${i}`;
+      if ((this.dizzyTimers.get(key) ?? 0) > 0) {
+        rig.leftEar.rotation.x = -0.65;
+        rig.rightEar.rotation.x = -0.65;
+      }
+      if ((this.wetTimers.get(key) ?? 0) > 0) {
+        rig.headGroup.rotation.z += Math.sin(elapsed * 38) * 0.25;
+        rig.torsoGroup.rotation.z = Math.sin(elapsed * 34) * 0.14;
+      } else if (!this.isSeatBusy(i)) {
+        rig.torsoGroup.rotation.z = 0;
+      }
+    }
+  }
+
+  /** 释放粒子池、爆炸特效、卡通烟尘球与老鼠道具的全部 WebGL 资源。 */
+  dispose(): void {
+    if (this.splashPool.length > 0) {
+      this.splashPool[0].mesh.geometry.dispose();
+      for (const p of this.splashPool) {
+        this.scene.remove(p.mesh);
+        (p.mesh.material as THREE.Material).dispose();
+      }
+      this.splashPool.length = 0;
+    }
+
+    for (const b of this.comicBursts) {
+      this.scene.remove(b.group);
+      b.group.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh) {
+          const m = obj as THREE.Mesh;
+          m.geometry.dispose();
+          (m.material as THREE.Material).dispose();
+        }
+      });
+    }
+    this.comicBursts.length = 0;
+
+    this.scene.remove(this.dustCloudGroup);
+    const disposedGeos = new Set<THREE.BufferGeometry>();
+    const disposedMats = new Set<THREE.Material>();
+    const disposeObject = (rootObj: THREE.Object3D) => {
+      rootObj.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh) {
+          const m = obj as THREE.Mesh;
+          if (!disposedGeos.has(m.geometry)) {
+            m.geometry.dispose();
+            disposedGeos.add(m.geometry);
+          }
+          for (const mat of [m.material].flat()) {
+            if (!disposedMats.has(mat)) {
+              mat.dispose();
+              disposedMats.add(mat);
+            }
+          }
+        } else if ((obj as THREE.Sprite).isSprite) {
+          const sp = obj as THREE.Sprite;
+          sp.material.map?.dispose();
+          sp.material.dispose();
+        }
+      });
+    };
+    disposeObject(this.dustCloudGroup);
+    this.scene.remove(this.mouseProp);
+    disposeObject(this.mouseProp);
   }
 }

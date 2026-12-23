@@ -46,6 +46,7 @@ export class VoiceManager {
   private current?: HTMLAudioElement;
   private speech?: SpeechSynthesisUtterance;
   private queue: { cue: Cue; seat: number }[] = [];
+  private recentActionIds: number[] = [];
   private timeout?: ReturnType<typeof setTimeout>;
 
   /** 切换词库和录音目录。 */
@@ -63,12 +64,28 @@ export class VoiceManager {
     if (this.current) this.current.volume = this.volume;
   }
 
-  /** 收到的是一次性动作事件，重连快照不会重复播报。 */
+  /** 收到的是一次性动作事件，按 action.id 去重并限制排队长度避免积压迟播。 */
   play(action: LastActionAnim) {
     if (this.muted || !this.volume) return;
+    if (Number.isFinite(action.id) && this.recentActionIds.includes(action.id)) return;
     const cues = voiceCues(action);
     if (!cues.length) return;
-    if (this.queue.length >= 6) this.stop();
+    if (Number.isFinite(action.id)) {
+      this.recentActionIds.push(action.id);
+      if (this.recentActionIds.length > 24) this.recentActionIds.shift();
+    }
+    const isPriority =
+      action.type === 'hu' ||
+      action.type === 'chi' ||
+      action.type === 'peng' ||
+      action.type === 'gang';
+    if (isPriority) {
+      // 重要操作清掉积压的旧报牌队列，保留前序关键动作call并限制上限防阻塞
+      this.queue = this.queue.filter((item) => !item.cue.startsWith('tile_'));
+    }
+    while (this.queue.length >= 3) {
+      this.queue.shift();
+    }
     for (const cue of cues) this.queue.push({ cue, seat: action.seat });
     this.next();
   }

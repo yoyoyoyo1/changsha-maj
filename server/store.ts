@@ -18,6 +18,7 @@ interface StoredUser {
   stats: UserStats;
   createdAt: string;
   isAdmin?: boolean;
+  isGuest?: boolean;
 }
 
 interface StoredSession {
@@ -71,17 +72,27 @@ function toPublicProfile(u: StoredUser): UserProfile {
   };
 }
 
-class TeahouseStore {
+export class TeahouseStore {
+  private storePath: string;
+  private dataDir: string;
   private data: StoreData;
 
-  constructor() {
+  constructor(storePath = process.env.TEAHOUSE_STORE_PATH || STORE_PATH) {
+    this.storePath = path.resolve(storePath);
+    this.dataDir = path.dirname(this.storePath);
     this.data = this.load();
+  }
+
+  private pruneExpiredGuestsIn(data: StoreData, now = Date.now()): void {
+    data.sessions = (data.sessions ?? []).filter((s) => s.expiresAt > now);
+    const activeIds = new Set(data.sessions.map((s) => s.userId));
+    data.users = data.users.filter((u) => !u.isGuest || activeIds.has(u.id));
   }
 
   private load(): StoreData {
     try {
-      if (fs.existsSync(STORE_PATH)) {
-        const raw = fs.readFileSync(STORE_PATH, 'utf-8');
+      if (fs.existsSync(this.storePath)) {
+        const raw = fs.readFileSync(this.storePath, 'utf-8');
         const parsed = JSON.parse(raw) as StoreData;
         if (parsed && Array.isArray(parsed.users) && Array.isArray(parsed.inviteCodes)) {
           // Ensure all preset codes exist
@@ -94,7 +105,7 @@ class TeahouseStore {
           for (const user of parsed.users) {
             user.catConfig = normalizeCatConfig(user.catConfig, user.username || '岳麓茶猫');
           }
-          parsed.sessions = (parsed.sessions ?? []).filter((s) => s.expiresAt > Date.now());
+          this.pruneExpiredGuestsIn(parsed);
           return parsed;
         }
       }
@@ -114,10 +125,10 @@ class TeahouseStore {
 
   private save(): void {
     try {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-      const tmp = `${STORE_PATH}.tmp`;
+      fs.mkdirSync(this.dataDir, { recursive: true });
+      const tmp = `${this.storePath}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf-8');
-      fs.renameSync(tmp, STORE_PATH);
+      fs.renameSync(tmp, this.storePath);
     } catch (err) {
       console.error('Failed to persist store:', err);
     }
@@ -230,22 +241,23 @@ class TeahouseStore {
   }
 
   /**
-   * Quick demo session strictly for ?autostart=1 verification or quick guest entry without burning invite codes.
+   * 为免注册快捷体验或 ?autostart=1 签发独立访客身份，禁止多人共用同一访客账号导致互踢。
    */
-  createQuickDemoUser(): { user: UserProfile; token: string } {
-    const existing = this.data.users.find((u) => u.username === '岳麓茶客');
-    if (existing) {
-      const token = this.createSession(existing.id);
-      this.save();
-      return { user: toPublicProfile(existing), token };
+  createQuickDemoUser(existingToken?: string | null): { user: UserProfile; token: string } {
+    if (existingToken) {
+      const existing = this.getUserByToken(existingToken);
+      if (existing) {
+        return { user: existing, token: existingToken };
+      }
     }
+    const suffix = crypto.randomBytes(2).toString('hex').toUpperCase();
     const salt = crypto.randomBytes(16).toString('hex');
     const user: StoredUser = {
-      id: `u_demo_${crypto.randomBytes(4).toString('hex')}`,
-      username: '岳麓茶客',
+      id: `u_guest_${crypto.randomBytes(6).toString('hex')}`,
+      username: `岳麓茶客#${suffix}`,
       passwordSalt: salt,
       passwordHash: hashPassword(crypto.randomBytes(16).toString('hex'), salt),
-      catConfig: createDefaultCatConfig('orange', '岳麓橘座'),
+      catConfig: createDefaultCatConfig('orange', `茶客#${suffix}`),
       stats: {
         gamesPlayed: 0,
         wins: 0,
@@ -255,7 +267,8 @@ class TeahouseStore {
         parriesWon: 0,
       },
       createdAt: new Date().toISOString(),
-      isAdmin: true,
+      isAdmin: false,
+      isGuest: true,
     };
     this.data.users.push(user);
     const token = this.createSession(user.id);
@@ -320,13 +333,13 @@ class TeahouseStore {
   private createSession(userId: string): string {
     const token = crypto.randomBytes(32).toString('hex');
     const now = Date.now();
-    this.data.sessions = this.data.sessions.filter((s) => s.expiresAt > now);
     this.data.sessions.push({
       token,
       userId,
       createdAt: now,
       expiresAt: now + 1000 * 60 * 60 * 24 * 14, // 14 days
     });
+    this.pruneExpiredGuestsIn(this.data, now);
     return token;
   }
 

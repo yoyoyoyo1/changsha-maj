@@ -189,6 +189,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 onToggle={() => onChange({ sameTileHighlight: !settings.sameTileHighlight })}
               />
               <ToggleRow
+                label="听牌辅助提示"
+                desc="默认关闭；开启后依据公开牌估算可胡牌与剩余张数，仅供辅助参考"
+                checked={settings.showTingHelper}
+                onToggle={() => onChange({ showTingHelper: !settings.showTingHelper })}
+              />
+              <ToggleRow
                 label="出牌大图提示"
                 desc="对手或自己出牌时在屏幕上方弹出高清大号麻将提示"
                 checked={settings.showDiscardPreview}

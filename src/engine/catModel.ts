@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { getBreedSpec } from '../shared/catBreeds';
+import { compactStaticChildren } from './geometryBatch';
 import type { CatConfig } from '../shared/types';
 
 export interface CatRig {
@@ -951,6 +952,37 @@ export function buildCatRig(config: CatConfig): CatRig {
   hitProxy.name = 'cat_hit_proxy';
   root.add(hitProxy);
 
+  // 在保持各骨骼节点与涂装目标网格完整独立的前提下，合并同节点内部静止小部件以大幅降低 Draw Calls
+  compactStaticChildren(
+    headGroup,
+    trackGeo,
+    new Set<THREE.Object3D>([
+      headMesh,
+      leftEyelid,
+      rightEyelid,
+      leftEar,
+      rightEar,
+      cheekPawPrint,
+      dizzyStars,
+      angerMark,
+      heartMark,
+    ]),
+  );
+  compactStaticChildren(
+    torsoGroup,
+    trackGeo,
+    new Set<THREE.Object3D>([jacketMesh, torsoFurDome, headGroup, leftArm, rightArm, tailPivot]),
+  );
+  compactStaticChildren(leftArm, trackGeo);
+  compactStaticChildren(rightArm, trackGeo);
+  compactStaticChildren(leftEar, trackGeo);
+  compactStaticChildren(rightEar, trackGeo);
+  compactStaticChildren(leftLeg, trackGeo);
+  compactStaticChildren(rightLeg, trackGeo);
+  compactStaticChildren(dizzyStars, trackGeo);
+  compactStaticChildren(angerMark, trackGeo);
+  compactStaticChildren(heartMark, trackGeo);
+
   return {
     root,
     bodyPivot,
@@ -996,9 +1028,10 @@ export function updateCatIdleAnimation(
 ): void {
   const t = elapsed + phaseOffset;
 
-  // 柔和呼吸起伏
+  // 柔和呼吸起伏（每次重设前倾角，避免动作结束后残余歪斜）
   rig.torsoGroup.scale.y = 1 + Math.sin(t * 1.95) * 0.014;
-  rig.headGroup.rotation.z = Math.sin(t * 0.92) * 0.025;
+  rig.torsoGroup.rotation.x = 0;
+  rig.headGroup.rotation.z = Math.sin(t * 0.92) * 0.022;
 
   // 平滑视线跟随（克制小幅转头，绝不机械摇头）
   const clampedGaze = Math.max(-0.32, Math.min(0.32, gazeYaw));
@@ -1021,18 +1054,22 @@ export function updateCatIdleAnimation(
   rig.leftEyelid.rotation.x = lidAngle;
   rig.rightEyelid.rotation.x = lidAngle;
 
-  // 偶发耳朵轻颤（增加灵动生气）
+  // 左右耳错峰独立微颤，修复右耳先前读取左耳零值区间导致不颤动的问题
   const spec = getBreedSpec(rig.config.breed);
   const baseEarZ = 0.24 + spec.morphology.earFlare;
   const earCycle = (t * 0.8 + phaseOffset * 1.7) % 6.2;
-  const twitch = earCycle < 0.22 ? Math.sin((earCycle / 0.22) * Math.PI * 2) * 0.11 : 0;
+  const leftTwitch = earCycle < 0.22 ? Math.sin((earCycle / 0.22) * Math.PI * 2) * 0.11 : 0;
+  const rightTwitch =
+    earCycle > 3.1 && earCycle < 3.32
+      ? Math.sin(((earCycle - 3.1) / 0.22) * Math.PI * 2) * 0.11
+      : 0;
   const droop = mood === 'sad' ? 0.22 : mood === 'alert' ? -0.08 : 0;
-  rig.leftEar.rotation.z = baseEarZ + droop + twitch;
-  rig.rightEar.rotation.z = -(baseEarZ + droop) + (earCycle > 3.1 && earCycle < 3.32 ? twitch : 0);
+  rig.leftEar.rotation.z = baseEarZ + droop + leftTwitch;
+  rig.rightEar.rotation.z = -(baseEarZ + droop) - rightTwitch;
 
-  // 优雅 S 尾慢摆
+  // 优雅 S 尾慢摆（归位 X/Z 轴防止惊吓后抬头残留）
   const tailSpeed = mood === 'happy' ? 3.8 : mood === 'alert' ? 3.0 : 1.9;
-  rig.tailPivot.rotation.y = Math.sin(t * tailSpeed) * (mood === 'sad' ? 0.12 : 0.26);
+  rig.tailPivot.rotation.set(0, Math.sin(t * tailSpeed) * (mood === 'sad' ? 0.12 : 0.26), 0);
   rig.tailTip.rotation.z = Math.sin(t * tailSpeed - 0.55) * 0.18;
 
   if (seated) {

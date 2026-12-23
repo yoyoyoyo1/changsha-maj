@@ -29,9 +29,7 @@ function fixture(t: TestContext) {
   room.wallSlots = [0,1,2,3,4,5];
   const view = (i: number) => manager.buildSnapshotForUser(room, 'test-' + i);
   t.after(() => {
-    if (room.turnTimer) clearTimeout(room.turnTimer);
-    if (room.aiTimer) clearTimeout(room.aiTimer);
-    clearInterval(manager['watchdogInterval']);
+    manager.destroy();
   });
   return { manager, room, code: room.roomCode, view };
 }
@@ -364,4 +362,71 @@ test('结算牌局快照独立不可变，分离胡牌张且记录副露与海�
   const snapBefore = JSON.stringify(st.playerSnapshots);
   manager.requestStartMatch(code,host.id);
   assert.equal(JSON.stringify(st.playerSnapshots),snapBefore);
+});
+
+test('起手胡与中途四喜即时得分完整计入结算 scoreDeltas 及流局结算', t => {
+  const { manager, room, code } = fixture(t);
+  // 模拟开局 0 号位已申报起手胡 +6（106, 98, 98, 98），本局初始分均为 100
+  room.roundStartScores = [100, 100, 100, 100];
+  room.seats[0].score = 106;
+  room.seats[1].score = 98;
+  room.seats[2].score = 98;
+  room.seats[3].score = 98;
+  room.qishouRecords.push({ seat: 0, types: ['大四喜'], tiles: [0, 0, 0, 0] });
+
+  // 1 号位申报中途四喜 +6（scores: [104, 104, 96, 96]）
+  room.currentTurnSeat = 1;
+  room.seats[1].hand = [6, 6, 6, 9, 10, 11, 18, 19, 20, 4, 4, 2, 3];
+  room.seats[1].drawnTile = 6;
+  manager.handlePlayerSelfAction(code, 'test-1', 'midway_sixi');
+  assert.deepEqual(room.seats.map((s) => s.score), [104, 104, 96, 96]);
+  assert.equal(room.qishouRecords.length, 2);
+
+  // 随后流局，结算仍应完整记录起手/四喜总变化 [4, 4, -4, -4]
+  room.wall = [25];
+  room.wallSlots = [107];
+  manager['finalizeDrawRound'](room);
+  assert.ok(room.settlement);
+  assert.deepEqual(room.settlement.scoreDeltas, [4, 4, -4, -4]);
+  assert.deepEqual(room.settlement.winScoreDeltas, [0, 0, 0, 0]);
+  assert.deepEqual(room.settlement.bonusScoreDeltas, [4, 4, -4, -4]);
+  assert.equal(room.settlement.playerSnapshots![1].bonusDelta, 4);
+  assert.equal(room.settlement.playerSnapshots![1].scoreDelta, 4);
+});
+
+test('托管真人拥有自摸或点炮胡机会时保留完整倒计时，绝不被提前自动过胡', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { manager, room, code, view } = fixture(t);
+  room.seats[1].isManaged = true;
+  room.seats[1].hand = [...ready];
+  room.seats[0].drawnTile = 15;
+  manager.handlePlayerDiscard(code, host.id, 15);
+  assert.equal(room.turnPhase, 'react');
+  assert.equal(view(1).myReaction?.canHu, true);
+
+  // 超过普通 AI 反应时长（2000ms），托管真人仍不得被自动 pass
+  t.mock.timers.tick(2500);
+  assert.equal(room.turnPhase, 'react');
+  assert.equal(room.submittedReactions.has(1), false);
+
+  // 直到超时上限（10450ms）才超时流转
+  t.mock.timers.tick(8200);
+  assert.notEqual(room.turnPhase, 'react');
+  assert.equal(room.settlement, null);
+});
+
+test('AI 公开观测严格隐藏对手暗手与暗杠牌码', t => {
+  const { manager, room } = fixture(t);
+  room.seats[1].hand = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+  room.seats[1].drawnTile = 11;
+  room.seats[1].melds = [
+    { type: 'an_gang', tiles: [0, 0, 0, 0] },
+    { type: 'peng', tiles: [18, 18, 18], fromSeat: 2 },
+  ];
+  const obs = manager['buildAIObservation'](room, 0);
+  const opp1 = obs.opponents.find((o) => o.seatIndex === 1)!;
+  assert.equal('hand' in opp1, false);
+  assert.equal('drawnTile' in opp1, false);
+  assert.deepEqual(opp1.melds[0].tiles, []);
+  assert.deepEqual(opp1.melds[1].tiles, [18, 18, 18]);
 });

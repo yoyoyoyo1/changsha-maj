@@ -393,12 +393,12 @@ export function renderTileFaceCanvas(code: TileCode): HTMLCanvasElement {
     ctx.textBaseline = 'middle';
     ctx.lineJoin = 'round';
 
-    // 上部黑色中文数字（一万特调粗笔保持与其余万字视觉分量均衡）
+    // 上部黑色中文数字（对一/二/三等横画较细的字形适当加粗描边，确保 28×37px 小牌亦笔锋饱满）
     ctx.font = '900 118px "Noto Serif SC", "Songti SC", "SimSun", "STSong", "Microsoft YaHei", serif';
     ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
     ctx.fillText(numChar, 130, 112);
     ctx.strokeStyle = INK_WAN_NUM;
-    ctx.lineWidth = rank === 1 ? 4.6 : rank === 2 ? 3.6 : 2.8;
+    ctx.lineWidth = rank === 1 ? 12 : rank === 2 ? 11 : rank === 3 ? 9.5 : 5;
     ctx.strokeText(numChar, 128, 109);
     ctx.fillStyle = INK_WAN_NUM;
     ctx.fillText(numChar, 128, 109);
@@ -408,7 +408,7 @@ export function renderTileFaceCanvas(code: TileCode): HTMLCanvasElement {
     ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
     ctx.fillText('萬', 130, 244);
     ctx.strokeStyle = '#921612';
-    ctx.lineWidth = 2.4;
+    ctx.lineWidth = 4.2;
     ctx.strokeText('萬', 128, 241);
     ctx.fillStyle = INK_RED;
     ctx.fillText('萬', 128, 241);
@@ -682,74 +682,105 @@ export class TileResourcePool {
   readonly tileW = 0.136;
   readonly tileH = 0.184;
   readonly tileD = 0.092;
+  /** 实测几何组合外包围盒尺寸（确保与排版步长严格吻合、零穿插） */
+  readonly actualBounds: { w: number; h: number; d: number };
 
   readonly bodyGeometry: THREE.BufferGeometry;
   readonly backCapGeometry: THREE.BufferGeometry;
   readonly facePlateGeometry: THREE.PlaneGeometry;
 
   readonly bodyMaterial: THREE.MeshStandardMaterial;
-  readonly faceMaterials: THREE.MeshStandardMaterial[] = [];
-  readonly disabledFaceMaterials: THREE.MeshStandardMaterial[] = [];
   readonly backMaterials: Record<TileBackStyle, THREE.MeshStandardMaterial>;
+  private readonly aniso: number;
+  private readonly faceTextures: (THREE.CanvasTexture | null)[] = new Array(27).fill(null);
+  private readonly faceMats: (THREE.MeshStandardMaterial | null)[] = new Array(27).fill(null);
+  private readonly disabledFaceMats: (THREE.MeshStandardMaterial | null)[] = new Array(27).fill(null);
+  private readonly highlightFaceMats: (THREE.MeshStandardMaterial | null)[] = new Array(27).fill(null);
   private textures: THREE.Texture[] = [];
 
   constructor(maxAnisotropy: number) {
-    const aniso = Math.min(16, Math.max(4, maxAnisotropy));
+    this.aniso = Math.min(16, Math.max(4, maxAnisotropy));
 
-    // 1. 精致倒角象牙牌身（圆润边角 + 柔和厚度，呈现真实麻将重量感）
+    // 1. 内收式倒角象牙牌身：确保挤出+倒角后真实外包围盒严格等于 (tileW, tileH, tileD)
     const w = this.tileW;
     const h = this.tileH;
-    const r = 0.017;
+    const d = this.tileD;
+    const bodyBevelSize = 0.006;
+    const bodyBevelThick = 0.0065;
+    const bwInner = w - bodyBevelSize * 2;
+    const bhInner = h - bodyBevelSize * 2;
+    const r = 0.012;
     const shape = new THREE.Shape();
-    shape.moveTo(-w / 2 + r, -h / 2);
-    shape.lineTo(w / 2 - r, -h / 2);
-    shape.quadraticCurveTo(w / 2, -h / 2, w / 2, -h / 2 + r);
-    shape.lineTo(w / 2, h / 2 - r);
-    shape.quadraticCurveTo(w / 2, h / 2, w / 2 - r, h / 2);
-    shape.lineTo(-w / 2 + r, h / 2);
-    shape.quadraticCurveTo(-w / 2, h / 2, -w / 2, h / 2 - r);
-    shape.lineTo(-w / 2, -h / 2 + r);
-    shape.quadraticCurveTo(-w / 2, -h / 2, -w / 2 + r, -h / 2);
+    shape.moveTo(-bwInner / 2 + r, -bhInner / 2);
+    shape.lineTo(bwInner / 2 - r, -bhInner / 2);
+    shape.quadraticCurveTo(bwInner / 2, -bhInner / 2, bwInner / 2, -bhInner / 2 + r);
+    shape.lineTo(bwInner / 2, bhInner / 2 - r);
+    shape.quadraticCurveTo(bwInner / 2, bhInner / 2, bwInner / 2 - r, bhInner / 2);
+    shape.lineTo(-bwInner / 2 + r, bhInner / 2);
+    shape.quadraticCurveTo(-bwInner / 2, bhInner / 2, -bwInner / 2, bhInner / 2 - r);
+    shape.lineTo(-bwInner / 2, -bhInner / 2 + r);
+    shape.quadraticCurveTo(-bwInner / 2, -bhInner / 2, -bwInner / 2 + r, -bhInner / 2);
 
+    const bodyTotalZ = d * 0.706; // 0.065m 象牙身，前面精准落于 +d/2
+    const bodyDepth = Math.max(0.01, bodyTotalZ - bodyBevelThick * 2);
     const bodyGeo = new THREE.ExtrudeGeometry(shape, {
-      depth: this.tileD * 0.66,
+      depth: bodyDepth,
       bevelEnabled: true,
-      bevelThickness: 0.0085,
-      bevelSize: 0.0075,
+      bevelThickness: bodyBevelThick,
+      bevelSize: bodyBevelSize,
       bevelSegments: 3,
       curveSegments: 6,
     });
-    bodyGeo.translate(0, 0, -this.tileD * 0.21);
+    // 挤出+倒角后 z 范围为 [-bodyBevelThick, bodyDepth + bodyBevelThick]，平移使其前表面落于 +d/2
+    bodyGeo.translate(0, 0, d / 2 - (bodyDepth + bodyBevelThick));
     this.bodyGeometry = bodyGeo;
 
-    // 2. 独立倒角彩色背板（略微收边形成清晰张间缝隙，解决牌墙粘连感）
+    // 2. 内收式倒角彩色背板（微内缩 1mm 保留两色接缝，外背表面精准落于 -d/2）
+    const backBevelSize = 0.0055;
+    const backBevelThick = 0.0055;
+    const cwInner = w - 0.002 - backBevelSize * 2;
+    const chInner = h - 0.002 - backBevelSize * 2;
+    const br = 0.011;
     const backShape = new THREE.Shape();
-    const bw = w * 0.965;
-    const bh = h * 0.965;
-    const br = 0.016;
-    backShape.moveTo(-bw / 2 + br, -bh / 2);
-    backShape.lineTo(bw / 2 - br, -bh / 2);
-    backShape.quadraticCurveTo(bw / 2, -bh / 2, bw / 2, -bh / 2 + br);
-    backShape.lineTo(bw / 2, bh / 2 - br);
-    backShape.quadraticCurveTo(bw / 2, bh / 2, bw / 2 - br, bh / 2);
-    backShape.lineTo(-bw / 2 + br, bh / 2);
-    backShape.quadraticCurveTo(-bw / 2, bh / 2, -bw / 2, bh / 2 - br);
-    backShape.lineTo(-bw / 2, -bh / 2 + br);
-    backShape.quadraticCurveTo(-bw / 2, -bh / 2, -bw / 2 + br, -bh / 2);
+    backShape.moveTo(-cwInner / 2 + br, -chInner / 2);
+    backShape.lineTo(cwInner / 2 - br, -chInner / 2);
+    backShape.quadraticCurveTo(cwInner / 2, -chInner / 2, cwInner / 2, -chInner / 2 + br);
+    backShape.lineTo(cwInner / 2, chInner / 2 - br);
+    backShape.quadraticCurveTo(cwInner / 2, chInner / 2, cwInner / 2 - br, chInner / 2);
+    backShape.lineTo(-cwInner / 2 + br, chInner / 2);
+    backShape.quadraticCurveTo(-cwInner / 2, chInner / 2, -cwInner / 2, chInner / 2 - br);
+    backShape.lineTo(-cwInner / 2, -chInner / 2 + br);
+    backShape.quadraticCurveTo(-cwInner / 2, -chInner / 2, -cwInner / 2 + br, -chInner / 2);
 
+    const backTotalZ = d * 0.337; // 与前身微咬合 4mm 无隙缝
+    const backDepth = Math.max(0.008, backTotalZ - backBevelThick * 2);
     const backGeo = new THREE.ExtrudeGeometry(backShape, {
-      depth: this.tileD * 0.29,
+      depth: backDepth,
       bevelEnabled: true,
-      bevelThickness: 0.0075,
-      bevelSize: 0.006,
+      bevelThickness: backBevelThick,
+      bevelSize: backBevelSize,
       bevelSegments: 3,
       curveSegments: 5,
     });
-    backGeo.translate(0, 0, -this.tileD * 0.51);
+    backGeo.translate(0, 0, -d / 2 + backBevelThick);
     this.backCapGeometry = backGeo;
 
-    // 3. 铺满牌面 96% 的高清雕刻面片
-    this.facePlateGeometry = new THREE.PlaneGeometry(w * 0.96, h * 0.96);
+    // 3. 严谨落入平面导角内圈的 90% 高清牌面面片，零悬浮零溢出倒角
+    this.facePlateGeometry = new THREE.PlaneGeometry(w * 0.90, h * 0.90);
+
+    // 测量组合实体精确包围盒
+    bodyGeo.computeBoundingBox();
+    backGeo.computeBoundingBox();
+    const fullBox = new THREE.Box3();
+    if (bodyGeo.boundingBox) fullBox.union(bodyGeo.boundingBox);
+    if (backGeo.boundingBox) fullBox.union(backGeo.boundingBox);
+    const boxSize = new THREE.Vector3();
+    fullBox.getSize(boxSize);
+    this.actualBounds = {
+      w: Number(boxSize.x.toFixed(4)),
+      h: Number(boxSize.y.toFixed(4)),
+      d: Number((boxSize.z + 0.0005).toFixed(4)),
+    };
 
     // 温润象牙骨质牌身（保留侧面真实受光立体感，无廉价塑料反光）
     this.bodyMaterial = new THREE.MeshStandardMaterial({
@@ -762,7 +793,7 @@ export class TileResourcePool {
     const createBackMat = (style: TileBackStyle) => {
       const tex = new THREE.CanvasTexture(renderTileBackCanvas(style));
       tex.colorSpace = THREE.SRGBColorSpace;
-      tex.anisotropy = aniso;
+      tex.anisotropy = this.aniso;
       tex.generateMipmaps = true;
       tex.minFilter = THREE.LinearMipmapLinearFilter;
       tex.magFilter = THREE.LinearFilter;
@@ -781,51 +812,82 @@ export class TileResourcePool {
       amber: createBackMat('amber'),
       azure: createBackMat('azure'),
     };
+  }
 
-    for (let code = 0; code < 27; code++) {
-      const tex = new THREE.CanvasTexture(renderTileFaceCanvas(code));
+  private getFaceTexture(code: TileCode): THREE.CanvasTexture {
+    const safe = Math.max(0, Math.min(26, Math.floor(code)));
+    let tex = this.faceTextures[safe];
+    if (!tex) {
+      tex = new THREE.CanvasTexture(renderTileFaceCanvas(safe));
       tex.colorSpace = THREE.SRGBColorSpace;
-      tex.anisotropy = aniso;
+      tex.anisotropy = this.aniso;
       tex.generateMipmaps = true;
       tex.minFilter = THREE.LinearMipmapLinearFilter;
       tex.magFilter = THREE.LinearFilter;
+      this.faceTextures[safe] = tex;
       this.textures.push(tex);
-
-      // 牌面混入克制自发光（emissiveMap），消除茶馆暖光导致的偏黄/发暗失真，
-      // 同时保留真实受光层次，任何角度均洁净清晰。
-      this.faceMaterials.push(
-        new THREE.MeshStandardMaterial({
-          color: 0xffffff,
-          map: tex,
-          emissive: new THREE.Color(0xffffff),
-          emissiveMap: tex,
-          emissiveIntensity: 0.44,
-          roughness: 0.72,
-          metalness: 0.0,
-          envMapIntensity: 0.06,
-          polygonOffset: true,
-          polygonOffsetFactor: -1,
-          polygonOffsetUnits: -1,
-        }),
-      );
-
-      // 锁听禁用态材质：轻度降亮仍保持牌面完全可读
-      this.disabledFaceMaterials.push(
-        new THREE.MeshStandardMaterial({
-          color: 0xbdb5a5,
-          map: tex,
-          emissive: new THREE.Color(0xcbc4b4),
-          emissiveMap: tex,
-          emissiveIntensity: 0.18,
-          roughness: 0.84,
-          metalness: 0.0,
-          envMapIntensity: 0.04,
-          polygonOffset: true,
-          polygonOffsetFactor: -1,
-          polygonOffsetUnits: -1,
-        }),
-      );
     }
+    return tex;
+  }
+
+  getFaceMaterial(code: TileCode): THREE.MeshStandardMaterial {
+    const safe = Math.max(0, Math.min(26, Math.floor(code)));
+    let mat = this.faceMats[safe];
+    if (!mat) {
+      const tex = this.getFaceTexture(safe);
+      mat = new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        map: tex,
+        emissive: new THREE.Color(0xffffff),
+        emissiveMap: tex,
+        emissiveIntensity: 0.44,
+        roughness: 0.72,
+        metalness: 0.0,
+        envMapIntensity: 0.06,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1,
+      });
+      this.faceMats[safe] = mat;
+    }
+    return mat;
+  }
+
+  getDisabledFaceMaterial(code: TileCode): THREE.MeshStandardMaterial {
+    const safe = Math.max(0, Math.min(26, Math.floor(code)));
+    let mat = this.disabledFaceMats[safe];
+    if (!mat) {
+      const tex = this.getFaceTexture(safe);
+      mat = new THREE.MeshStandardMaterial({
+        color: 0xbdb5a5,
+        map: tex,
+        emissive: new THREE.Color(0xcbc4b4),
+        emissiveMap: tex,
+        emissiveIntensity: 0.18,
+        roughness: 0.84,
+        metalness: 0.0,
+        envMapIntensity: 0.04,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1,
+      });
+      this.disabledFaceMats[safe] = mat;
+    }
+    return mat;
+  }
+
+  getHighlightFaceMaterial(code: TileCode): THREE.MeshStandardMaterial {
+    const safe = Math.max(0, Math.min(26, Math.floor(code)));
+    let mat = this.highlightFaceMats[safe];
+    if (!mat) {
+      const base = this.getFaceMaterial(safe);
+      mat = base.clone();
+      mat.color.set(0xfff3cc);
+      mat.emissive.set(0xffda78);
+      mat.emissiveIntensity = 0.62;
+      this.highlightFaceMats[safe] = mat;
+    }
+    return mat;
   }
 
   createTileMesh(code: TileCode | null, backStyle: TileBackStyle): THREE.Group {
@@ -836,8 +898,8 @@ export class TileResourcePool {
     group.add(body, back);
 
     if (code !== null && code >= 0 && code < 27) {
-      const face = new THREE.Mesh(this.facePlateGeometry, this.faceMaterials[code]);
-      face.position.z = this.tileD * 0.45 + 0.0096;
+      const face = new THREE.Mesh(this.facePlateGeometry, this.getFaceMaterial(code));
+      face.position.z = this.tileD / 2 + 0.0005;
       face.name = 'tile_face';
       group.add(face);
     }
@@ -849,8 +911,9 @@ export class TileResourcePool {
     this.backCapGeometry.dispose();
     this.facePlateGeometry.dispose();
     this.bodyMaterial.dispose();
-    this.faceMaterials.forEach((m) => m.dispose());
-    this.disabledFaceMaterials.forEach((m) => m.dispose());
+    this.faceMats.forEach((m) => m?.dispose());
+    this.disabledFaceMats.forEach((m) => m?.dispose());
+    this.highlightFaceMats.forEach((m) => m?.dispose());
     Object.values(this.backMaterials).forEach((m) => m.dispose());
     this.textures.forEach((t) => t.dispose());
   }

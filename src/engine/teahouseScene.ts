@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { getSpectatorSeatPose } from '../shared/matchConfig';
+import { compactStaticChildren } from './geometryBatch';
 
 export interface TeahouseRefs {
   root: THREE.Group;
@@ -620,6 +621,11 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
     }),
   );
 
+  // 静态茶馆结构容器：墙面、护墙板、格窗、屏风、博古架、桌面框体与木凳最终按共享材质静态合批，大幅减少 Draw Calls
+  const staticStage = new THREE.Group();
+  staticStage.name = 'teahouse_static_stage';
+  root.add(staticStage);
+
   const wallH = 5.6;
   // 温馨包厢尺度（5.0m 半径），让北墙暖光竹影格窗与书画立轴自然映入经典与全景视角背景！
   const roomHalf = 5.0;
@@ -681,7 +687,7 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
         wg.add(bar);
       }
     }
-    root.add(wg);
+    staticStage.add(wg);
   }
 
   // 长沙特色书画立轴（东西墙对称点缀）
@@ -706,7 +712,7 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
     const botRod = new THREE.Mesh(rodGeo, timberMat);
     botRod.position.y = -0.96;
     g.add(body, topRod, botRod);
-    root.add(g);
+    staticStage.add(g);
   };
   buildWallScroll(scrollLeftTex, [-roomHalf + 0.14, 2.35, 0], Math.PI / 2);
   buildWallScroll(scrollRightTex, [roomHalf - 0.14, 2.35, 0], -Math.PI / 2);
@@ -717,7 +723,7 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
     for (const pz of [-4.72, 4.72]) {
       const pillar = new THREE.Mesh(pillarGeo, timberMat);
       pillar.position.set(px, wallH / 2, pz);
-      root.add(pillar);
+      staticStage.add(pillar);
     }
   }
 
@@ -764,7 +770,7 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
       panel.add(frame, art);
       sg.add(panel);
     }
-    root.add(sg);
+    staticStage.add(sg);
   };
   buildFoldingScreen(-3.6, -3.9, 0.62);
   buildFoldingScreen(3.6, -3.9, -0.62);
@@ -803,7 +809,7 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
     jar.position.set(jx, jy, 0.02);
     shelfGroup.add(jar);
   }
-  root.add(shelfGroup);
+  staticStage.add(shelfGroup);
 
   // 暖红丝绸挂灯笼
   const lanterns: THREE.Group[] = [];
@@ -845,6 +851,7 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
     pLight.position.y = -1.25;
     lg.add(pLight);
 
+    compactStaticChildren(lg, trackGeo);
     root.add(lg);
     lanterns.push(lg);
   }
@@ -852,7 +859,7 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
   // ==================== 精修红木麻将桌（低檐不挡手牌 + 细腻铜包角） ====================
   const tableTopY = 1.05;
   const tableGroup = new THREE.Group();
-  root.add(tableGroup);
+  staticStage.add(tableGroup);
 
   const mahoganyLongTex = createMahoganyGrainTexture(false);
   mahoganyLongTex.anisotropy = Math.min(8, maxAnisotropy);
@@ -901,7 +908,7 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
   const tableShadow = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(3.4, 3.4)), tableShadowMat);
   tableShadow.rotation.x = -Math.PI / 2;
   tableShadow.position.y = 0.008;
-  root.add(tableShadow);
+  staticStage.add(tableShadow);
 
   const plinth = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.76, 0.94, 0.14, 16)), mahoganyDarkMat);
   plinth.position.y = 0.07;
@@ -1105,7 +1112,7 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
       leg.position.set(Math.cos(a) * 0.23, 0.31, Math.sin(a) * 0.23);
       stool.add(leg);
     }
-    root.add(stool);
+    staticStage.add(stool);
   }
 
   // 4 张观战小方凳
@@ -1131,7 +1138,7 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
         spStool.add(leg);
       }
     }
-    root.add(spStool);
+    staticStage.add(spStool);
   }
 
   // ==================== 4 张对称精修边几、青瓷茶杯、紫砂茶壶与袅袅茶气 ====================
@@ -1147,17 +1154,17 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
     stand.position.set(tx, tableTopY - 0.02, tz);
     stand.castShadow = true;
     stand.receiveShadow = true;
-    root.add(stand);
+    staticStage.add(stand);
 
     const standLeg = new THREE.Mesh(
       trackGeo(new THREE.CylinderGeometry(0.045, 0.055, tableTopY - 0.04, 10)),
       mahoganyDarkMat,
     );
     standLeg.position.set(tx, (tableTopY - 0.04) / 2, tz);
-    root.add(standLeg);
+    staticStage.add(standLeg);
   }
 
-  // 左远茶几放精致紫砂茶壶 + 黄铜瓜子小碟
+  // 左远茶几放精致紫砂茶壶
   const teapotGroup = new THREE.Group();
   teapotGroup.position.set(-1.72, tableTopY + 0.005, -1.24);
   const potBody = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.105, 16, 12)), clayMat);
@@ -1172,7 +1179,7 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
   potHandle.position.set(-0.1, 0.095, 0);
   potHandle.rotation.z = Math.PI / 2;
   teapotGroup.add(potBody, potLid, potSpout, potHandle);
-  root.add(teapotGroup);
+  staticStage.add(teapotGroup);
 
   const cupOuterMat = trackMat(
     new THREE.MeshStandardMaterial({ color: 0xf1ece2, roughness: 0.3, metalness: 0.04 }),
@@ -1206,7 +1213,7 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
       cupOuterMat,
     );
     saucer.position.set(cx, cy, cz);
-    root.add(saucer);
+    staticStage.add(saucer);
 
     const cupGroup = new THREE.Group();
     cupGroup.position.set(cx, cy + 0.008, cz);
@@ -1229,6 +1236,7 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
     tea.position.y = 0.092;
 
     cupGroup.add(cupMesh, handle, tea);
+    compactStaticChildren(cupGroup, trackGeo);
     root.add(cupGroup);
     teacups.push(cupGroup);
 
@@ -1249,6 +1257,9 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
       steamWisps.push({ sprite: sp, baseX: cx, baseY: cy + 0.13, baseZ: cz, phase: i * 1.6 + s * 3.1 });
     }
   }
+
+  // 合批静态茶馆道具：保持外观与投影不变的同时消除上百次重复 Draw Call
+  compactStaticChildren(staticStage, trackGeo);
 
   // ==================== 层次丰富的老茶馆三点暖光系统 ====================
   const hemi = new THREE.HemisphereLight(0xf6d9ad, 0x2b1b11, 0.56);

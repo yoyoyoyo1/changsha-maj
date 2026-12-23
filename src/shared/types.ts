@@ -249,11 +249,17 @@ export interface SettlementPlayerSnapshot {
   roleTag: 'self_draw' | 'catch_hu' | 'loser' | 'none';
   fanNames: string[];
   basePoints: number;
+  /** 本局纯胡牌收支（不含起手胡与中途四喜） */
+  winDelta?: number;
+  /** 本局起手胡与中途四喜即时净收支 */
+  bonusDelta?: number;
   /** 流局时的真实听口（绝不伪造胡牌） */
   tingWaits?: TileCode[];
 }
 
 export interface RoundSettlement {
+  /** 本次结算唯一标识，用于客户端/云端防重复入账 */
+  settlementId?: string;
   wins: WinDetail[];
   winnerSeat: number | null; // null = 荒庄 (draw)
   loserSeat: number | null; // null if self-draw
@@ -265,6 +271,10 @@ export interface RoundSettlement {
   birds: Bird[];
   birdHits: number;
   scoreDeltas: [number, number, number, number];
+  /** 单次胡牌合计收支（流局全 0） */
+  winScoreDeltas?: [number, number, number, number];
+  /** 起手胡与中途四喜即时奖励净收支 */
+  bonusScoreDeltas?: [number, number, number, number];
   allHands: TileCode[][];
   allMelds: Meld[][];
   qishouRecords: QishouHuClaim[];

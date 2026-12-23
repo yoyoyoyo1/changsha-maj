@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { auth } from './firebase';
 import {
@@ -13,12 +13,21 @@ import { voiceManager } from './engine/VoiceManager';
 import { teahouseAudio } from './engine/audio';
 import { AuthGatePanel } from './components/AuthGatePanel';
 import { CatAvatar } from './components/CatAvatar';
-import { CatWorkshopModal } from './components/CatWorkshopModal';
-import { InviteCodeModal } from './components/InviteCodeModal';
 import { RoomLobbyModal } from './components/RoomLobbyModal';
 import { GameHud } from './components/GameHud';
-import { SettlementModal } from './components/SettlementModal';
-import { SettingsModal } from './components/SettingsModal';
+
+const CatWorkshopModal = React.lazy(() =>
+  import('./components/CatWorkshopModal').then((m) => ({ default: m.CatWorkshopModal })),
+);
+const InviteCodeModal = React.lazy(() =>
+  import('./components/InviteCodeModal').then((m) => ({ default: m.InviteCodeModal })),
+);
+const SettlementModal = React.lazy(() =>
+  import('./components/SettlementModal').then((m) => ({ default: m.SettlementModal })),
+);
+const SettingsModal = React.lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal })),
+);
 import { BREED_MAP } from './shared/catBreeds';
 import { DEFAULT_TOTAL_ROUNDS, VALID_TOTAL_ROUNDS } from './shared/matchConfig';
 import { loadGameSettings, saveGameSettings, type GameSettings } from './shared/gameSettings';
@@ -83,6 +92,7 @@ export default function App() {
   const [labels, setLabels] = useState<ProjectedLabel[]>([]);
   const [selectedHandKey, setSelectedHandKey] = useState<string | null>(null);
   const [focusMode, setFocusMode] = useState(false);
+  const [serverClockOffsetMs, setServerClockOffsetMs] = useState(0);
 
   // 弹窗状态
   const [showWorkshop, setShowWorkshop] = useState(false);
@@ -102,10 +112,29 @@ export default function App() {
   const userRef = useRef<UserProfile | null>(null);
   const roomRef = useRef<RoomStateSnapshot | null>(null);
   const selectedKeyRef = useRef<string | null>(null);
+  const reqSeqRef = useRef(0);
+  const inFlightRef = useRef<{ turnId: number; expiresAt: number } | null>(null);
 
   userRef.current = user;
   roomRef.current = roomState;
   selectedKeyRef.current = selectedHandKey;
+
+  useEffect(() => {
+    sceneRef.current?.setSelectedHandKey(selectedHandKey);
+  }, [selectedHandKey]);
+
+  const mySeatHandCount =
+    roomState?.phase === 'playing' && roomState.viewerRole === 'player'
+      ? roomState.players[roomState.viewerSeat]?.handCount ?? 0
+      : 0;
+  const mySeatCanHu = Boolean(roomState?.mySelfActions?.canHu);
+  const mySeatMustDiscardDrawn = Boolean(
+    roomState?.viewerRole === 'player' && roomState.players[roomState.viewerSeat]?.mustDiscardDrawnTile,
+  );
+
+  useEffect(() => {
+    setSelectedHandKey(null);
+  }, [roomState?.phase, mySeatHandCount, mySeatCanHu, mySeatMustDiscardDrawn]);
 
   useEffect(() => {
     if (!roomState || roomState.phase === 'lobby') {
@@ -121,10 +150,33 @@ export default function App() {
 
   const sendWs = useCallback((payload: Record<string, unknown>) => {
     const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      const isGame = String(payload.type).startsWith('game:');
-      ws.send(JSON.stringify(isGame ? { ...payload, turnId: roomRef.current?.turnId } : payload));
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const type = String(payload.type ?? '');
+    const curTurnId = roomRef.current?.turnId ?? 0;
+    const isGame = type.startsWith('game:');
+    const needsRequestId =
+      isGame ||
+      type === 'room:start' ||
+      type === 'room:seat' ||
+      type === 'room:settings' ||
+      type.startsWith('fight:');
+
+    if (type === 'game:discard' || type === 'game:self_action' || type === 'game:react') {
+      const now = Date.now();
+      if (inFlightRef.current && inFlightRef.current.turnId === curTurnId && inFlightRef.current.expiresAt > now) {
+        return;
+      }
+      inFlightRef.current = { turnId: curTurnId, expiresAt: now + 2500 };
     }
+
+    const out: Record<string, unknown> = { ...payload };
+    if (isGame || type === 'room:start') {
+      out.turnId = roomRef.current?.turnId;
+    }
+    if (needsRequestId) {
+      out.requestId = `r_${Date.now().toString(36)}_${++reqSeqRef.current}`;
+    }
+    ws.send(JSON.stringify(out));
   }, []);
 
   // 同步设置到音频、语音与 3D 场景控制器
@@ -266,12 +318,20 @@ export default function App() {
 
       const ws = createGameWebSocket();
       wsRef.current = ws;
+      inFlightRef.current = null;
 
       ws.onopen = () => {
         if (wsRef.current !== ws) return;
         const token = getAuthToken();
         if (token) ws.send(JSON.stringify({ type: 'auth', token }));
-        ws.send(JSON.stringify({ type: 'room:join', roomCode, asSpectator }));
+        ws.send(
+          JSON.stringify({
+            type: 'room:join',
+            roomCode,
+            asSpectator,
+            watchedSeat: roomRef.current?.viewerSeat ?? 0,
+          }),
+        );
 
         if (wsPingRef.current) clearInterval(wsPingRef.current);
         wsPingRef.current = window.setInterval(() => {
@@ -279,13 +339,18 @@ export default function App() {
         }, 15_000);
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
+        if (wsRef.current !== ws) return;
         if (wsPingRef.current) {
           clearInterval(wsPingRef.current);
           wsPingRef.current = null;
         }
-        if (wsRef.current !== ws) return;
         wsRef.current = null;
+        if (ev.code === 4001) {
+          activeSessionRef.current = null;
+          setLobbyError('账号已在其他窗口接管，当前连接已断开');
+          return;
+        }
         const sess = activeSessionRef.current;
         if (sess) {
           wsReconnectRef.current = window.setTimeout(() => {
@@ -310,10 +375,21 @@ export default function App() {
           voiceManager.play(action);
           if (action.type === 'gang' && action.dice) sceneRef.current?.rollGangDice(action.dice);
         } else if (type === 'room:state') {
+          if (typeof msg.serverTime === 'number') {
+            setServerClockOffsetMs(msg.serverTime - Date.now());
+          }
           const nextState = msg.state as RoomStateSnapshot;
+          if (
+            roomRef.current?.turnId !== nextState.turnId ||
+            roomRef.current?.phase !== nextState.phase
+          ) {
+            inFlightRef.current = null;
+          }
           if (roomRef.current?.turnId !== nextState.turnId) setSelectedHandKey(null);
           setRoomState(nextState);
-          sceneRef.current?.syncRoomState(nextState, userRef.current?.id ?? null);
+          sceneRef.current?.syncRoomState(nextState, userRef.current?.id ?? null, {
+            silent: Boolean(msg.silent),
+          });
           if (nextState.viewerRole === 'spectator') {
             setSettings((prev) =>
               prev.cameraPreset.startsWith('spectator_') || prev.cameraPreset === 'topdown'
@@ -357,12 +433,26 @@ export default function App() {
               : null,
           );
         } else if (type === 'error') {
+          inFlightRef.current = null;
           setLobbyError(String(msg.message ?? '房间连接错误'));
         }
       };
     },
     [],
   );
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && activeSessionRef.current) {
+        const ws = wsRef.current;
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'room:sync' }));
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -376,9 +466,12 @@ export default function App() {
 
       if (fbUser && !autostart) {
         try {
-          const cloudProfile = await loadOrCreateCloudProfile(fbUser);
+          const [cloudProfile, idToken] = await Promise.all([
+            loadOrCreateCloudProfile(fbUser),
+            fbUser.getIdToken(),
+          ]);
           if (cancelled) return;
-          const synced = await api.syncFirebaseSession(cloudProfile);
+          const synced = await api.syncFirebaseSession({ ...cloudProfile, idToken });
           if (cancelled) return;
           setAuthToken(synced.token);
           setUser(synced.user);
@@ -438,9 +531,11 @@ export default function App() {
     if (roomState.viewerRole !== 'player') return;
 
     const settlement = roomState.settlement;
-    const roundKey = `${roomState.roomCode}_r${roomState.roundNumber}_t${roomState.turnId}`;
-    if (savedRoundKeysRef.current.has(roundKey)) return;
-    savedRoundKeysRef.current.add(roundKey);
+    const settlementId =
+      settlement.settlementId ??
+      `${roomState.roomCode}_r${roomState.roundNumber}_t${roomState.turnId}`;
+    if (savedRoundKeysRef.current.has(settlementId)) return;
+    savedRoundKeysRef.current.add(settlementId);
 
     const mySeat = roomState.viewerSeat;
     const win = settlement.wins.find((w) => w.winnerSeat === mySeat);
@@ -470,9 +565,8 @@ export default function App() {
       totalScore: curStats.totalScore + scoreDelta,
     };
 
-    const matchId = `${roomState.roomCode}_r${roomState.roundNumber}_${Date.now()}`;
     recordCloudRoundResult(firebaseUser.uid, nextStats, {
-      matchId,
+      matchId: settlementId,
       roomCode: roomState.roomCode,
       roundNumber: roomState.roundNumber,
       won,
@@ -480,8 +574,8 @@ export default function App() {
       scoreDelta,
       fanSummary,
     })
-      .then(() => {
-        setUser((prev) => (prev ? { ...prev, stats: nextStats } : prev));
+      .then((recorded) => {
+        if (recorded) setUser((prev) => (prev ? { ...prev, stats: nextStats } : prev));
       })
       .catch((err) => {
         console.error('Cloud round history sync failed:', err);
@@ -499,10 +593,12 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (document.activeElement as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const tag = activeEl?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || activeEl?.isContentEditable) return;
 
       if (e.code === 'Escape') {
+        if (e.repeat) return;
         if (showSettingsModal) setShowSettingsModal(false);
         else if (showWorkshop) setShowWorkshop(false);
         else if (showInviteCodes) setShowInviteCodes(false);
@@ -513,8 +609,14 @@ export default function App() {
         return;
       }
 
+      if (showPauseModal || showSettingsModal || showWorkshop || showInviteCodes || fightTarget || incomingFight) {
+        return;
+      }
+      if ((e.code === 'Enter' || e.code === 'Space') && e.repeat) return;
+
       const rm = roomRef.current;
-      if (!rm && userRef.current && !showWorkshop && !showInviteCodes && !showSettingsModal) {
+      if (!rm && userRef.current) {
+        if (tag === 'BUTTON' || tag === 'A') return;
         if (e.code === 'Enter' || e.code === 'Space') {
           e.preventDefault();
           handleStartSinglePlayer();
@@ -572,7 +674,7 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showWorkshop, showInviteCodes, showSettingsModal, fightTarget, sendWs]);
+  }, [showPauseModal, showWorkshop, showInviteCodes, showSettingsModal, fightTarget, incomingFight, sendWs]);
 
   const handleStartSinglePlayer = async () => {
     setLobbyError(null);
@@ -659,8 +761,16 @@ export default function App() {
       const oldWs = wsRef.current;
       wsRef.current = null;
       oldWs.onclose = null;
+      if (oldWs.readyState === WebSocket.OPEN) {
+        try {
+          oldWs.send(JSON.stringify({ type: 'room:leave' }));
+        } catch {
+          // 忽略关闭前发送异常
+        }
+      }
       oldWs.close();
     }
+    inFlightRef.current = null;
     voiceManager.stop();
     setRoomState(null);
     setShowPauseModal(false);
@@ -1055,6 +1165,8 @@ export default function App() {
           muted={settings.muted}
           dialectBubblesEnabled={settings.dialect === 'changsha'}
           showDiscardPreview={settings.showDiscardPreview}
+          showTingHelper={settings.showTingHelper}
+          serverClockOffsetMs={serverClockOffsetMs}
           incomingFight={incomingFight}
           fightTarget={fightTarget}
           onSetCameraPreset={(p) => updateSettings({ cameraPreset: p })}
@@ -1083,13 +1195,15 @@ export default function App() {
 
       {/* ==================== 真实麻将牌型结算弹窗 ==================== */}
       {roomState && roomState.phase === 'round_end' && user && (
-        <SettlementModal
-          room={roomState}
-          myUserId={user.id}
-          backStyle={settings.tileBackStyle}
-          onNextRound={() => sendWs({ type: 'room:start' })}
-          onReturnLobby={handleLeaveRoom}
-        />
+        <Suspense fallback={null}>
+          <SettlementModal
+            room={roomState}
+            myUserId={user.id}
+            backStyle={settings.tileBackStyle}
+            onNextRound={() => sendWs({ type: 'room:start' })}
+            onReturnLobby={handleLeaveRoom}
+          />
+        </Suspense>
       )}
 
       {/* ==================== 牌局菜单与规则速览 ==================== */}
@@ -1175,25 +1289,33 @@ export default function App() {
 
       {/* ==================== 统一游戏设置弹窗 ==================== */}
       {showSettingsModal && (
-        <SettingsModal
-          settings={settings}
-          isSpectator={roomState?.viewerRole === 'spectator'}
-          onChange={updateSettings}
-          onClose={() => setShowSettingsModal(false)}
-        />
+        <Suspense fallback={null}>
+          <SettingsModal
+            settings={settings}
+            isSpectator={roomState?.viewerRole === 'spectator'}
+            onChange={updateSettings}
+            onClose={() => setShowSettingsModal(false)}
+          />
+        </Suspense>
       )}
 
       {/* ==================== 3D 猫咪白模与涂装工坊 ==================== */}
       {showWorkshop && user && (
-        <CatWorkshopModal
-          initialConfig={user.catConfig}
-          onSave={handleSaveCat}
-          onClose={() => setShowWorkshop(false)}
-        />
+        <Suspense fallback={null}>
+          <CatWorkshopModal
+            initialConfig={user.catConfig}
+            onSave={handleSaveCat}
+            onClose={() => setShowWorkshop(false)}
+          />
+        </Suspense>
       )}
 
       {/* ==================== 注册码管理 ==================== */}
-      {showInviteCodes && user && <InviteCodeModal onClose={() => setShowInviteCodes(false)} />}
+      {showInviteCodes && user && (
+        <Suspense fallback={null}>
+          <InviteCodeModal onClose={() => setShowInviteCodes(false)} />
+        </Suspense>
+      )}
     </div>
   );
 }

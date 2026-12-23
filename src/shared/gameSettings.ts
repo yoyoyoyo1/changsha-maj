@@ -11,6 +11,7 @@ export interface GameSettings {
   muted: boolean;
   dialect: VoiceDialect;
   showDiscardPreview: boolean;
+  showTingHelper: boolean;
   sameTileHighlight: boolean;
   handScale: HandScalePreset;
   quality: GraphicsQuality;
@@ -21,6 +22,16 @@ export interface GameSettings {
 
 const STORAGE_KEY = 'yuelu_teahouse_settings_v1';
 
+/** 根据当前设备性能智能选择首开画质，高性能设备维持高清，老旧设备适当降特效保 60 帧。 */
+export function detectRecommendedQuality(): GraphicsQuality {
+  if (typeof navigator === 'undefined') return 'high';
+  const cores = navigator.hardwareConcurrency ?? 8;
+  const mem = (navigator as { deviceMemory?: number }).deviceMemory ?? 8;
+  if (cores <= 2 || mem <= 2) return 'low';
+  if (cores <= 4 || mem <= 4) return 'medium';
+  return 'high';
+}
+
 export const DEFAULT_GAME_SETTINGS: GameSettings = {
   masterVolume: 0.85,
   sfxVolume: 0.85,
@@ -28,6 +39,7 @@ export const DEFAULT_GAME_SETTINGS: GameSettings = {
   muted: false,
   dialect: 'changsha',
   showDiscardPreview: false,
+  showTingHelper: false,
   sameTileHighlight: true,
   handScale: 'standard',
   quality: 'high',
@@ -61,7 +73,12 @@ export function loadGameSettings(): GameSettings {
   }
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_GAME_SETTINGS };
+    if (!raw) {
+      return {
+        ...DEFAULT_GAME_SETTINGS,
+        quality: detectRecommendedQuality(),
+      };
+    }
     const parsed = JSON.parse(raw) as Partial<GameSettings>;
     return {
       masterVolume: clamp01(parsed.masterVolume, DEFAULT_GAME_SETTINGS.masterVolume),
@@ -75,6 +92,10 @@ export function loadGameSettings(): GameSettings {
         typeof parsed.showDiscardPreview === 'boolean'
           ? parsed.showDiscardPreview
           : DEFAULT_GAME_SETTINGS.showDiscardPreview,
+      showTingHelper:
+        typeof parsed.showTingHelper === 'boolean'
+          ? parsed.showTingHelper
+          : DEFAULT_GAME_SETTINGS.showTingHelper,
       sameTileHighlight:
         typeof parsed.sameTileHighlight === 'boolean'
           ? parsed.sameTileHighlight

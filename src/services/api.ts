@@ -50,10 +50,11 @@ export const api = {
       body: JSON.stringify({}),
     }),
   syncFirebaseSession: (payload: {
-    uid: string;
+    idToken: string;
     displayName: string;
     catConfig: CatConfig;
     stats: UserProfile['stats'];
+    uid?: string;
   }) =>
     apiFetch<{ user: UserProfile; token: string }>('/api/auth/firebase-session', {
       method: 'POST',

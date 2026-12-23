@@ -47,6 +47,8 @@ interface GameHudProps {
   muted: boolean;
   dialectBubblesEnabled: boolean;
   showDiscardPreview: boolean;
+  showTingHelper: boolean;
+  serverClockOffsetMs?: number;
   incomingFight: FightEvent | null;
   fightTarget: { type: 'seat' | 'spectator'; id: string; name: string } | null;
   onSetCameraPreset: (p: CameraPreset) => void;
@@ -81,6 +83,130 @@ const TAUNT_ACTIONS: { id: TauntId; label: string; line: string }[] = [
 
 const WIND_NAMES = ['东', '南', '西', '北'];
 const displayFan = (n: string) => (n === '全球人' ? '全求人' : n);
+
+const CAMERA_LABEL_MAP: Record<CameraPreset, string> = {
+  classic: '经典视角',
+  panoramic: '四猫全景',
+  topdown: '俯视全局',
+  closeup: '手牌特写',
+  spectator_follow: '侧后观战',
+  spectator_overview: '茶馆全景',
+};
+
+function useTurnClock(
+  deadline: number,
+  durationSec: number,
+  active: boolean,
+  clockOffsetMs: number,
+) {
+  const read = () => {
+    const raw = Math.max(0, deadline - (Date.now() + clockOffsetMs));
+    const clampedMs = Math.min(Math.max(1000, durationSec * 1000), raw);
+    const sec = Math.ceil(clampedMs / 1000);
+    const progress = Math.min(1, clampedMs / Math.max(1000, durationSec * 1000));
+    return { sec, progress, urgent: sec <= 5 && sec > 0 };
+  };
+  const [clock, setClock] = useState(read);
+  useEffect(() => {
+    setClock(read());
+    if (!active) return;
+    const id = window.setInterval(() => setClock(read()), 250);
+    return () => clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deadline, durationSec, active, clockOffsetMs]);
+  return clock;
+}
+
+const CountdownSoundDriver: React.FC<{
+  active: boolean;
+  deadline: number;
+  durationSec: number;
+  clockOffsetMs: number;
+}> = ({ active, deadline, durationSec, clockOffsetMs }) => {
+  const { sec } = useTurnClock(deadline, durationSec, active, clockOffsetMs);
+  const lastSecRef = React.useRef(-1);
+  useEffect(() => {
+    if (!active) {
+      lastSecRef.current = -1;
+      return;
+    }
+    if (sec <= 5 && sec > 0 && sec !== lastSecRef.current) {
+      lastSecRef.current = sec;
+      teahouseAudio.playCountdownTick(sec <= 3);
+    } else if (sec > 5 && lastSecRef.current !== -1) {
+      lastSecRef.current = -1;
+    }
+  }, [sec, active]);
+  return null;
+};
+
+const SeatCountdownRing: React.FC<{
+  deadline: number;
+  durationSec: number;
+  clockOffsetMs: number;
+}> = ({ deadline, durationSec, clockOffsetMs }) => {
+  const { sec, progress, urgent } = useTurnClock(deadline, durationSec, true, clockOffsetMs);
+  if (sec <= 0) return null;
+  const ringR = 14;
+  const ringC = 2 * Math.PI * ringR;
+  return (
+    <svg
+      viewBox="0 0 36 36"
+      className="pointer-events-none absolute -inset-[2px] h-[34px] w-[34px] -rotate-90"
+      aria-hidden="true"
+    >
+      <circle cx="18" cy="18" r={ringR + 2} fill="none" stroke="rgba(255,255,255,0.12)" strokeWidth="2.2" />
+      <circle
+        cx="18"
+        cy="18"
+        r={ringR + 2}
+        fill="none"
+        stroke={urgent ? '#e85848' : '#e6c46d'}
+        strokeWidth="2.4"
+        strokeDasharray={ringC * (16 / 14)}
+        strokeDashoffset={ringC * (16 / 14) * (1 - progress)}
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+};
+
+const SeatCountdownBadge: React.FC<{
+  deadline: number;
+  durationSec: number;
+  clockOffsetMs: number;
+}> = ({ deadline, durationSec, clockOffsetMs }) => {
+  const { sec, urgent } = useTurnClock(deadline, durationSec, true, clockOffsetMs);
+  if (sec <= 0) return null;
+  return (
+    <span
+      className={`font-num rounded px-1 py-[0.5px] text-[10px] font-bold ${
+        urgent ? 'animate-pulse bg-[#691c17] text-[#ffbcb6]' : 'bg-[#362214] text-[#f0cf7b]'
+      }`}
+    >
+      {sec}s
+    </span>
+  );
+};
+
+const ReactionCountdownPill: React.FC<{
+  deadline: number;
+  durationSec: number;
+  clockOffsetMs: number;
+}> = ({ deadline, durationSec, clockOffsetMs }) => {
+  const { sec, urgent } = useTurnClock(deadline, durationSec, true, clockOffsetMs);
+  if (sec <= 0) return null;
+  return (
+    <span
+      aria-label={`剩余 ${sec} 秒`}
+      className={`th-pill font-num inline-flex h-[40px] min-w-[44px] items-center justify-center rounded-lg px-2 text-lg font-black max-sm:h-[34px] max-sm:text-sm [@media(max-height:520px)]:h-[34px] [@media(max-height:520px)]:min-w-[36px] [@media(max-height:520px)]:px-1.5 [@media(max-height:520px)]:text-xs ${
+        urgent ? 'animate-pulse border-[#e85848]/70 text-[#ff867a]' : 'border-[#dfc070]/45 text-[#f2cd70]'
+      }`}
+    >
+      {sec}s
+    </span>
+  );
+};
 
 type TokenTone = 'hu' | 'chi' | 'peng' | 'bu' | 'kaishai' | 'sixi' | 'pass';
 
@@ -168,14 +294,14 @@ const ActionToken: React.FC<{
       disabled={disabled}
       title={disabled ? disabledReason : subLabel ? `${label} · ${subLabel}` : label}
       onClick={onClick}
-      className={`th-animate-callout group relative inline-flex items-center justify-center gap-2 rounded-lg border-[1.5px] transition-transform duration-100 active:scale-95 focus-visible:outline-amber-300 ${shellClass} ${
+      className={`th-animate-callout group relative inline-flex items-center justify-center gap-1.5 sm:gap-2 rounded-lg border-[1.5px] transition-transform duration-100 active:scale-95 focus-visible:outline-amber-300 ${shellClass} ${
         disabled ? 'cursor-not-allowed opacity-70' : 'hover:-translate-y-0.5'
       } ${
         isHu
-          ? 'h-[54px] min-w-[104px] px-5 [@media(max-height:520px)]:h-[40px] [@media(max-height:520px)]:min-w-[78px] [@media(max-height:520px)]:px-3'
+          ? 'h-[54px] min-w-[96px] px-4 sm:min-w-[104px] sm:px-5 max-sm:h-[40px] max-sm:min-w-[74px] max-sm:px-3 [@media(max-height:520px)]:h-[34px] [@media(max-height:520px)]:min-w-[54px] [@media(max-height:520px)]:px-2'
           : isPass
-            ? 'h-[48px] min-w-[68px] px-3.5 [@media(max-height:520px)]:h-[38px] [@media(max-height:520px)]:min-w-[54px] [@media(max-height:520px)]:px-2.5'
-            : 'h-[48px] min-w-[82px] px-3.5 [@media(max-height:520px)]:h-[38px] [@media(max-height:520px)]:min-w-[66px] [@media(max-height:520px)]:px-2.5'
+            ? 'h-[48px] min-w-[64px] px-3 sm:min-w-[68px] sm:px-3.5 max-sm:h-[38px] max-sm:min-w-[50px] max-sm:px-2.5 [@media(max-height:520px)]:h-[34px] [@media(max-height:520px)]:min-w-[42px] [@media(max-height:520px)]:px-2'
+            : 'h-[48px] min-w-[74px] px-2.5 sm:min-w-[82px] sm:px-3.5 max-sm:h-[38px] max-sm:min-w-[58px] max-sm:px-2 [@media(max-height:520px)]:h-[34px] [@media(max-height:520px)]:min-w-[48px] [@media(max-height:520px)]:px-1.5'
       }`}
     >
       <span
@@ -186,10 +312,10 @@ const ActionToken: React.FC<{
         <span
           className={`inline-flex items-center gap-1 font-display font-black tracking-wider drop-shadow-[0_2px_3px_rgba(0,0,0,0.7)] ${textClass} ${
             isHu
-              ? 'text-2xl [@media(max-height:520px)]:text-lg'
+              ? 'text-2xl max-sm:text-lg [@media(max-height:520px)]:text-lg'
               : isPass
-                ? 'text-lg [@media(max-height:520px)]:text-sm'
-                : 'text-xl [@media(max-height:520px)]:text-base'
+                ? 'text-lg max-sm:text-sm [@media(max-height:520px)]:text-sm'
+                : 'text-xl max-sm:text-base [@media(max-height:520px)]:text-base'
           }`}
         >
           {disabled && <Lock className="h-3.5 w-3.5 shrink-0 opacity-80" />}
@@ -197,7 +323,7 @@ const ActionToken: React.FC<{
         </span>
         {subLabel && (
           <span
-            className={`mt-0.5 max-w-[116px] truncate text-[10px] font-semibold leading-none whitespace-nowrap [@media(max-height:520px)]:hidden ${subClass}`}
+            className={`mt-0.5 max-w-[116px] truncate text-[10px] font-semibold leading-none whitespace-nowrap max-sm:hidden [@media(max-height:520px)]:hidden ${subClass}`}
           >
             {subLabel}
           </span>
@@ -208,7 +334,7 @@ const ActionToken: React.FC<{
   );
 };
 
-/** 精致茶馆玩家名牌（支持桌面 / 720p / 移动端横屏自动瘦身，绝不遮挡猫咪或铜包角） */
+/** 精致茶馆玩家名牌（支持桌面 / 720p / 390×844 竖屏 / 844×390 横屏自动瘦身，绝不遮挡猫咪或铜包角） */
 const SeatNameplate: React.FC<{
   player: ClientPlayerView;
   isDealer: boolean;
@@ -216,9 +342,9 @@ const SeatNameplate: React.FC<{
   isSelf: boolean;
   isSpectatorViewer: boolean;
   isWatchedSeat: boolean;
-  remainingSec: number;
-  progress: number;
-  isUrgent: boolean;
+  turnDeadline: number;
+  turnDurationSec: number;
+  clockOffsetMs: number;
   compact?: boolean;
   onFight?: () => void;
   onWatchSeat?: () => void;
@@ -229,20 +355,16 @@ const SeatNameplate: React.FC<{
   isSelf,
   isSpectatorViewer,
   isWatchedSeat,
-  remainingSec,
-  progress,
-  isUrgent,
+  turnDeadline,
+  turnDurationSec,
+  clockOffsetMs,
   compact = false,
   onFight,
   onWatchSeat,
 }) => {
-  const ringR = 14;
-  const ringC = 2 * Math.PI * ringR;
-  const showTimer = isActiveTurn && remainingSec > 0;
-
   return (
     <div
-      className={`pointer-events-auto flex items-center gap-1.5 rounded-lg border px-2 py-1 transition-colors duration-200 [@media(max-height:760px)]:px-1.5 [@media(max-height:760px)]:py-0.5 [@media(max-height:520px)]:gap-1 [@media(max-height:520px)]:px-1.5 [@media(max-height:520px)]:py-0.5 ${
+      className={`pointer-events-auto flex items-center gap-1.5 rounded-lg border px-2 py-1 transition-colors duration-200 max-sm:gap-1 max-sm:px-1.5 max-sm:py-0.5 [@media(max-height:760px)]:px-1.5 [@media(max-height:760px)]:py-0.5 [@media(max-height:520px)]:gap-1 [@media(max-height:520px)]:px-1.5 [@media(max-height:520px)]:py-0.5 ${
         isActiveTurn
           ? 'border-[#e6c46d] bg-[#2c1910]/94 shadow-[0_0_0_1px_rgba(230,196,109,0.28),0_5px_16px_rgba(0,0,0,0.52)]'
           : isWatchedSeat
@@ -250,34 +372,14 @@ const SeatNameplate: React.FC<{
             : 'border-[#c9a45c]/30 bg-[#180f0a]/86 shadow-md'
       }`}
     >
-      <div className="relative shrink-0 [@media(max-height:520px)]:scale-90">
+      <div className="relative shrink-0 max-sm:scale-90 [@media(max-height:520px)]:scale-90">
         <CatAvatar cat={player.catConfig} size={compact ? 26 : 30} highlight={isActiveTurn} />
-        {showTimer && (
-          <svg
-            viewBox="0 0 36 36"
-            className="pointer-events-none absolute -inset-[2px] h-[34px] w-[34px] -rotate-90"
-            aria-hidden="true"
-          >
-            <circle
-              cx="18"
-              cy="18"
-              r={ringR + 2}
-              fill="none"
-              stroke="rgba(255,255,255,0.12)"
-              strokeWidth="2.2"
-            />
-            <circle
-              cx="18"
-              cy="18"
-              r={ringR + 2}
-              fill="none"
-              stroke={isUrgent ? '#e85848' : '#e6c46d'}
-              strokeWidth="2.4"
-              strokeDasharray={ringC * (16 / 14)}
-              strokeDashoffset={ringC * (16 / 14) * (1 - progress)}
-              strokeLinecap="round"
-            />
-          </svg>
+        {isActiveTurn && (
+          <SeatCountdownRing
+            deadline={turnDeadline}
+            durationSec={turnDurationSec}
+            clockOffsetMs={clockOffsetMs}
+          />
         )}
       </div>
 
@@ -290,7 +392,7 @@ const SeatNameplate: React.FC<{
           >
             {isDealer ? '庄' : WIND_NAMES[player.seatIndex]}
           </span>
-          <span className="max-w-[78px] truncate text-xs font-bold text-[#f8eedb] [@media(max-height:520px)]:max-w-[56px] [@media(max-height:520px)]:text-[10px]">
+          <span className="max-w-[78px] truncate text-xs font-bold text-[#f8eedb] max-sm:max-w-[46px] max-sm:text-[10px] [@media(max-height:520px)]:max-w-[56px] [@media(max-height:520px)]:text-[10px]">
             {player.catConfig.name}
           </span>
           {player.isKaiShaiLocked && (
@@ -309,18 +411,14 @@ const SeatNameplate: React.FC<{
             </span>
           )}
         </div>
-        <div className="mt-0.5 flex items-center gap-1.5 text-[11px] [@media(max-height:520px)]:text-[10px]">
-          <span className="font-num font-semibold text-[#d9c198]">{player.score} 分</span>
-          {showTimer && (
-            <span
-              className={`font-num rounded px-1 py-[0.5px] text-[10px] font-bold ${
-                isUrgent
-                  ? 'animate-pulse bg-[#691c17] text-[#ffbcb6]'
-                  : 'bg-[#362214] text-[#f0cf7b]'
-              }`}
-            >
-              {remainingSec}s
-            </span>
+        <div className="mt-0.5 flex items-center gap-1.5 text-[11px] max-sm:text-[10px] [@media(max-height:520px)]:text-[10px]">
+          <span className="font-num font-semibold text-[#d9c198]">{player.score}分</span>
+          {isActiveTurn && (
+            <SeatCountdownBadge
+              deadline={turnDeadline}
+              durationSec={turnDurationSec}
+              clockOffsetMs={clockOffsetMs}
+            />
           )}
         </div>
       </div>
@@ -344,10 +442,10 @@ const SeatNameplate: React.FC<{
           onClick={onFight}
           aria-label={`与 ${player.catConfig.name} 互动`}
           title={`与 ${player.catConfig.name} 互动`}
-          className="ml-0.5 inline-flex items-center gap-0.5 rounded border border-[#a83b32]/65 bg-[#6e1f19] px-1.5 py-1 text-[10px] font-semibold text-[#ffe8c7] transition-colors hover:bg-[#8d2921] whitespace-nowrap [@media(max-height:520px)]:px-1"
+          className="ml-0.5 inline-flex items-center gap-0.5 rounded border border-[#a83b32]/65 bg-[#6e1f19] px-1.5 py-1 text-[10px] font-semibold text-[#ffe8c7] transition-colors hover:bg-[#8d2921] whitespace-nowrap max-sm:px-1 [@media(max-height:520px)]:px-1"
         >
           <Swords className="h-3 w-3" />
-          <span className="[@media(max-height:520px)]:hidden">互动</span>
+          <span className="max-sm:hidden [@media(max-height:520px)]:hidden">互动</span>
         </button>
       )}
     </div>
@@ -364,6 +462,8 @@ export const GameHud: React.FC<GameHudProps> = ({
   muted,
   dialectBubblesEnabled,
   showDiscardPreview,
+  showTingHelper,
+  serverClockOffsetMs = 0,
   incomingFight,
   fightTarget,
   onSetCameraPreset,
@@ -382,11 +482,10 @@ export const GameHud: React.FC<GameHudProps> = ({
   onSelectSpectatorSeat,
 }) => {
   const [discard, setDiscard] = useState<RoomStateSnapshot['lastDiscard']>(null);
-  const [nowMs, setNowMs] = useState(Date.now());
+  const [visibleAnimId, setVisibleAnimId] = useState<number | null>(null);
   const [showTauntWheel, setShowTauntWheel] = useState(false);
   const [showCamMenu, setShowCamMenu] = useState(false);
   const [copiedRoom, setCopiedRoom] = useState(false);
-  const [lastTickSec, setLastTickSec] = useState<number>(-1);
 
   useEffect(() => {
     if (!showDiscardPreview || room.phase !== 'playing') setDiscard(null);
@@ -400,24 +499,21 @@ export const GameHud: React.FC<GameHudProps> = ({
   }, [discard]);
 
   useEffect(() => {
-    const id = window.setInterval(() => setNowMs(Date.now()), 250);
-    return () => clearInterval(id);
-  }, []);
-
-  const remainingMs = Math.max(0, room.turnDeadline - nowMs);
-  const remainingSec = Math.ceil(remainingMs / 1000);
-  const progress = Math.min(1, remainingMs / Math.max(1000, room.turnDurationSec * 1000));
-  const isUrgent = remainingSec <= 5 && remainingSec > 0 && room.phase === 'playing';
-
-  useEffect(() => {
-    if (room.phase !== 'playing') return;
-    if (remainingSec <= 5 && remainingSec > 0 && remainingSec !== lastTickSec) {
-      setLastTickSec(remainingSec);
-      teahouseAudio.playCountdownTick(remainingSec <= 3);
-    } else if (remainingSec > 5 && lastTickSec !== -1) {
-      setLastTickSec(-1);
+    if (
+      room.phase !== 'playing' ||
+      !room.lastAnim?.label ||
+      room.lastAnim.type === 'discard'
+    ) {
+      setVisibleAnimId(null);
+      return;
     }
-  }, [remainingSec, room.phase, lastTickSec]);
+    const id = room.lastAnim.id;
+    setVisibleAnimId(id);
+    const timer = window.setTimeout(() => {
+      setVisibleAnimId((cur) => (cur === id ? null : cur));
+    }, 1850);
+    return () => clearTimeout(timer);
+  }, [room.lastAnim?.id, room.lastAnim?.label, room.lastAnim?.type, room.phase]);
 
   const myPlayer = room.viewerRole === 'player' ? room.players[room.viewerSeat] : null;
   const isMyDiscardTurn =
@@ -426,8 +522,9 @@ export const GameHud: React.FC<GameHudProps> = ({
     room.viewerRole === 'player' &&
     room.currentTurnSeat === room.viewerSeat;
 
+  // 听牌辅助默认关闭，仅玩家在设置中开启后才计算（节省 CPU 并保持纯粹手感）
   const tingList = useMemo(() => {
-    if (!myPlayer?.hand || myPlayer.gangRevealTiles?.length) return [];
+    if (!showTingHelper || !myPlayer?.hand || myPlayer.gangRevealTiles?.length) return [];
     const visible: TileCode[] = [];
     for (const p of room.players) {
       visible.push(...p.discards, ...(p.gangRevealTiles ?? []));
@@ -452,7 +549,7 @@ export const GameHud: React.FC<GameHudProps> = ({
       return [];
     }
     return calculateTingInfo(fullHand, myPlayer.melds, visible, room.settings.kamoMode);
-  }, [myPlayer, room.players, room.settings.kamoMode, selectedHandKey]);
+  }, [showTingHelper, myPlayer, room.players, room.settings.kamoMode, selectedHandKey]);
 
   const isAllJiangJiangTing =
     tingList.length > 0 && tingList.every((t) => t.fanNames.includes('将将胡'));
@@ -487,8 +584,7 @@ export const GameHud: React.FC<GameHudProps> = ({
           { id: 'closeup', label: '手牌特写' },
         ];
 
-  const activeCameraLabel =
-    cameraButtons.find((c) => c.id === cameraPreset)?.label ?? '经典视角';
+  const activeCameraLabel = CAMERA_LABEL_MAP[cameraPreset] ?? '经典视角';
 
   const hasKaiShaiReveal = Boolean(
     isMyDiscardTurn && myPlayer?.gangRevealTiles && myPlayer.gangRevealTiles.length > 0,
@@ -508,12 +604,19 @@ export const GameHud: React.FC<GameHudProps> = ({
 
   return (
     <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between">
+      <CountdownSoundDriver
+        active={room.phase === 'playing'}
+        deadline={room.turnDeadline}
+        durationSec={room.turnDurationSec}
+        clockOffsetMs={serverClockOffsetMs}
+      />
+
       {/* 可选出牌大图提示 */}
       {discard && room.phase === 'playing' && (
         <div
           key={discard.id}
           role="status"
-          className="th-panel th-animate-callout pointer-events-none fixed left-1/2 top-16 z-30 flex -translate-x-1/2 items-center gap-3 rounded-xl px-3.5 py-2"
+          className="th-panel th-animate-callout pointer-events-none fixed left-1/2 top-16 z-30 flex -translate-x-1/2 items-center gap-3 rounded-xl px-3.5 py-2 max-sm:top-24"
         >
           <CatAvatar cat={room.players[discard.seat].catConfig} size={32} />
           <div className="text-xs leading-snug">
@@ -532,10 +635,10 @@ export const GameHud: React.FC<GameHudProps> = ({
         </div>
       )}
 
-      {/* ==================== 顶部极简悬浮条（按 16:9 视高比例自适配，兼顾 QHD 与 21:9 超宽屏） ==================== */}
-      <div className="pointer-events-none mx-auto flex w-full max-w-[177.78vh] items-start justify-between gap-2 px-3 pt-2 [@media(max-height:520px)]:px-2 [@media(max-height:520px)]:pt-1">
-        <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
-          <div className="th-pill flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs [@media(max-height:520px)]:px-2 [@media(max-height:520px)]:py-0.5 [@media(max-height:520px)]:text-[10px]">
+      {/* ==================== 顶部极简悬浮条（按 16:9 视高比例自适配，兼顾 QHD / 21:9 / 390×844 竖屏） ==================== */}
+      <div className="pointer-events-none mx-auto flex w-full max-w-[177.78vh] items-start justify-between gap-2 px-3 pt-2 max-sm:gap-1 max-sm:px-2 max-sm:pt-1.5 [@media(max-height:520px)]:px-2 [@media(max-height:520px)]:pt-1">
+        <div className="pointer-events-auto flex min-w-0 flex-wrap items-center gap-1.5 max-sm:gap-1">
+          <div className="th-pill flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs max-sm:gap-1 max-sm:px-2 max-sm:py-0.5 max-sm:text-[10px] [@media(max-height:520px)]:px-2 [@media(max-height:520px)]:py-0.5 [@media(max-height:520px)]:text-[10px]">
             <span className="font-display font-bold text-[#f4e4c4] whitespace-nowrap">
               {Math.max(1, room.roundNumber)}/{room.settings.totalRounds ?? 4}局
             </span>
@@ -562,27 +665,28 @@ export const GameHud: React.FC<GameHudProps> = ({
               type="button"
               onClick={handleCopyInvite}
               title={`房间号 ${room.roomCode}（点击复制邀请链接）`}
-              className="th-pill inline-flex items-center gap-1 rounded-lg px-2 py-1 font-num text-xs text-[#f0d48f] hover:border-[#dfc070] whitespace-nowrap [@media(max-height:520px)]:hidden"
+              className="th-pill inline-flex items-center gap-1 rounded-lg px-2 py-1 font-num text-xs text-[#f0d48f] hover:border-[#dfc070] whitespace-nowrap max-sm:px-1.5 max-sm:py-0.5 max-sm:text-[10px] [@media(max-height:520px)]:hidden"
             >
-              房 {room.roomCode}
+              <span className="max-sm:hidden">房</span> {room.roomCode}
               {copiedRoom ? (
-                <Check className="h-3.5 w-3.5 text-[#72cf97]" />
+                <Check className="h-3.5 w-3.5 text-[#72cf97] max-sm:h-3 max-sm:w-3" />
               ) : (
-                <Copy className="h-3.5 w-3.5 text-[#c9a45c]" />
+                <Copy className="h-3.5 w-3.5 text-[#c9a45c] max-sm:h-3 max-sm:w-3" />
               )}
             </button>
           )}
         </div>
 
-        <div className="pointer-events-auto relative flex items-center gap-1">
+        <div className="pointer-events-auto relative flex shrink-0 items-center gap-1 max-sm:gap-0.5">
           <div className="relative">
             <button
               type="button"
               onClick={() => setShowCamMenu((v) => !v)}
-              className="th-pill inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-[#efe0c4] hover:border-[#dfc070] whitespace-nowrap [@media(max-height:520px)]:px-2 [@media(max-height:520px)]:py-0.5 [@media(max-height:520px)]:text-[10px]"
+              aria-label="切换视角"
+              className="th-pill inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-[#efe0c4] hover:border-[#dfc070] whitespace-nowrap max-sm:px-1.5 max-sm:py-1 [@media(max-height:520px)]:px-2 [@media(max-height:520px)]:py-0.5 [@media(max-height:520px)]:text-[10px]"
             >
               <Camera className="h-3.5 w-3.5 text-[#dfc070]" />
-              <span className="[@media(max-height:520px)]:hidden">{activeCameraLabel}</span>
+              <span className="max-sm:hidden [@media(max-height:520px)]:hidden">{activeCameraLabel}</span>
             </button>
             {showCamMenu && (
               <div className="th-panel th-animate-callout absolute right-0 top-9 z-40 w-28 rounded-lg p-1">
@@ -612,7 +716,7 @@ export const GameHud: React.FC<GameHudProps> = ({
             onClick={onToggleFocusMode}
             title="专注模式：屏蔽打架格挡弹窗"
             aria-label={focusMode ? '关闭专注模式' : '开启专注模式'}
-            className={`th-pill rounded-lg p-1.5 transition-colors [@media(max-height:520px)]:p-1 ${
+            className={`th-pill rounded-lg p-1.5 transition-colors max-sm:p-1 [@media(max-height:520px)]:p-1 ${
               focusMode
                 ? 'border-[#7ec4a8]/65 bg-[#1b3a2d]/90 text-[#b7f3da]'
                 : 'text-[#dfd0b8] hover:border-[#dfc070]'
@@ -626,7 +730,7 @@ export const GameHud: React.FC<GameHudProps> = ({
             onClick={onToggleMute}
             aria-label={muted ? '开启声音' : '静音'}
             title={muted ? '开启声音' : '静音'}
-            className="th-pill rounded-lg p-1.5 text-[#dfd0b8] hover:border-[#dfc070] [@media(max-height:520px)]:p-1"
+            className="th-pill rounded-lg p-1.5 text-[#dfd0b8] hover:border-[#dfc070] max-sm:p-1 [@media(max-height:520px)]:p-1"
           >
             {muted ? <VolumeX className="h-3.5 w-3.5 text-[#eb786e]" /> : <Volume2 className="h-3.5 w-3.5" />}
           </button>
@@ -636,7 +740,7 @@ export const GameHud: React.FC<GameHudProps> = ({
             onClick={onOpenSettings}
             aria-label="游戏设置"
             title="游戏设置"
-            className="th-pill rounded-lg p-1.5 text-[#dfd0b8] hover:border-[#dfc070] [@media(max-height:520px)]:p-1"
+            className="th-pill rounded-lg p-1.5 text-[#dfd0b8] hover:border-[#dfc070] max-sm:p-1 [@media(max-height:520px)]:p-1"
           >
             <Sliders className="h-3.5 w-3.5" />
           </button>
@@ -646,18 +750,18 @@ export const GameHud: React.FC<GameHudProps> = ({
             onClick={onOpenPause}
             aria-label="茶馆菜单"
             title="茶馆菜单与规则"
-            className="th-pill rounded-lg p-1.5 text-[#f2dfb9] hover:border-[#dfc070] [@media(max-height:520px)]:p-1"
+            className="th-pill rounded-lg p-1.5 text-[#f2dfb9] hover:border-[#dfc070] max-sm:p-1 [@media(max-height:520px)]:p-1"
           >
             <Pause className="h-3.5 w-3.5" />
           </button>
         </div>
       </div>
 
-      {/* ==================== 四方位稳健名牌（按 177.78vh 比例锁幅：2560×1440 贴边不压茶杯，21:9 超宽屏贴近猫咪！） ==================== */}
+      {/* ==================== 四方位稳健名牌（按 177.78vh 比例锁幅；手机竖屏上下错开绝不重叠） ==================== */}
       {room.phase === 'playing' && (
         <div className="pointer-events-none fixed inset-y-0 left-1/2 z-20 w-full max-w-[177.78vh] -translate-x-1/2">
-          {/* 对家名牌（正上方贴顶，720p/手机横屏自动紧凑防挡对家猫耳） */}
-          <div className="pointer-events-none absolute left-1/2 top-2 -translate-x-1/2 [@media(max-height:520px)]:top-1">
+          {/* 对家名牌（手机竖屏退至 top-[42px] 让出顶部信息栏与菜单） */}
+          <div className="pointer-events-none absolute left-1/2 top-2 -translate-x-1/2 max-sm:top-[40px] [@media(max-height:520px)]:top-1">
             <SeatNameplate
               player={topSeatPlayer}
               isDealer={room.dealerSeat === topSeatPlayer.seatIndex}
@@ -665,9 +769,9 @@ export const GameHud: React.FC<GameHudProps> = ({
               isSelf={false}
               isSpectatorViewer={room.viewerRole === 'spectator'}
               isWatchedSeat={room.viewerRole === 'spectator' && room.viewerSeat === topSeatPlayer.seatIndex}
-              remainingSec={remainingSec}
-              progress={progress}
-              isUrgent={isUrgent}
+              turnDeadline={room.turnDeadline}
+              turnDurationSec={room.turnDurationSec}
+              clockOffsetMs={serverClockOffsetMs}
               compact
               onFight={() =>
                 onOpenFightTarget({
@@ -680,8 +784,8 @@ export const GameHud: React.FC<GameHudProps> = ({
             />
           </div>
 
-          {/* 上家名牌（左侧中线） */}
-          <div className="pointer-events-none absolute left-3 top-[38%] -translate-y-1/2 [@media(max-height:520px)]:left-1.5 [@media(max-height:520px)]:top-[44%]">
+          {/* 上家名牌（手机竖屏上提至 19% 紧凑徽章，留出中央牌桌与猫咪视野） */}
+          <div className="pointer-events-none absolute left-3 top-[38%] -translate-y-1/2 max-sm:left-1.5 max-sm:top-[19%] [@media(max-height:520px)]:left-1.5 [@media(max-height:520px)]:top-[44%]">
             <SeatNameplate
               player={leftSeatPlayer}
               isDealer={room.dealerSeat === leftSeatPlayer.seatIndex}
@@ -689,9 +793,9 @@ export const GameHud: React.FC<GameHudProps> = ({
               isSelf={false}
               isSpectatorViewer={room.viewerRole === 'spectator'}
               isWatchedSeat={room.viewerRole === 'spectator' && room.viewerSeat === leftSeatPlayer.seatIndex}
-              remainingSec={remainingSec}
-              progress={progress}
-              isUrgent={isUrgent}
+              turnDeadline={room.turnDeadline}
+              turnDurationSec={room.turnDurationSec}
+              clockOffsetMs={serverClockOffsetMs}
               onFight={() =>
                 onOpenFightTarget({
                   type: 'seat',
@@ -703,8 +807,8 @@ export const GameHud: React.FC<GameHudProps> = ({
             />
           </div>
 
-          {/* 下家名牌（右侧中线） */}
-          <div className="pointer-events-none absolute right-3 top-[38%] -translate-y-1/2 [@media(max-height:520px)]:right-1.5 [@media(max-height:520px)]:top-[44%]">
+          {/* 下家名牌 */}
+          <div className="pointer-events-none absolute right-3 top-[38%] -translate-y-1/2 max-sm:right-1.5 max-sm:top-[19%] [@media(max-height:520px)]:right-1.5 [@media(max-height:520px)]:top-[44%]">
             <SeatNameplate
               player={rightSeatPlayer}
               isDealer={room.dealerSeat === rightSeatPlayer.seatIndex}
@@ -712,9 +816,9 @@ export const GameHud: React.FC<GameHudProps> = ({
               isSelf={false}
               isSpectatorViewer={room.viewerRole === 'spectator'}
               isWatchedSeat={room.viewerRole === 'spectator' && room.viewerSeat === rightSeatPlayer.seatIndex}
-              remainingSec={remainingSec}
-              progress={progress}
-              isUrgent={isUrgent}
+              turnDeadline={room.turnDeadline}
+              turnDurationSec={room.turnDurationSec}
+              clockOffsetMs={serverClockOffsetMs}
               onFight={() =>
                 onOpenFightTarget({
                   type: 'seat',
@@ -757,7 +861,7 @@ export const GameHud: React.FC<GameHudProps> = ({
 
       {/* ==================== 中上部提示带：开骰亮 0~4 张牌 / 海底锁听 / 听牌辅助（绝不占用底部操作栏高度！） ==================== */}
       {room.viewerRole === 'player' && room.phase === 'playing' && (
-        <div className="pointer-events-none fixed inset-x-4 top-[56px] z-20 flex flex-col items-center gap-1.5 [@media(max-height:520px)]:top-[40px]">
+        <div className="pointer-events-none fixed inset-x-4 top-[56px] z-20 flex flex-col items-center gap-1.5 max-sm:top-[90px] [@media(max-height:520px)]:top-[40px]">
           {hasKaiShaiReveal && (
             <div className="th-panel th-animate-callout pointer-events-auto flex flex-wrap items-center justify-center gap-3 rounded-xl border-[#e4c26b]/80 px-4 py-2">
               <div className="text-left text-xs leading-tight">
@@ -836,9 +940,9 @@ export const GameHud: React.FC<GameHudProps> = ({
       <div className="pointer-events-none relative flex-1">
         {room.lastAnim?.label &&
           room.lastAnim.type !== 'discard' &&
+          visibleAnimId === room.lastAnim.id &&
           !tingList.length &&
-          !hasKaiShaiReveal &&
-          nowMs - room.lastAnim.timestamp < 1850 && (
+          !hasKaiShaiReveal && (
             <div className="th-animate-callout absolute left-1/2 top-16 -translate-x-1/2 rounded-lg border border-[#e0be6d]/75 bg-[#6d1c16]/94 px-4 py-1.5 font-display text-base font-bold tracking-wider text-[#fff4dc] shadow-xl">
               {room.players[room.lastAnim.seat]?.catConfig.name} · {room.lastAnim.label}
             </div>
@@ -941,10 +1045,10 @@ export const GameHud: React.FC<GameHudProps> = ({
         )}
       </div>
 
-      {/* ==================== 单行统一基线底部操作栏（严格贴底位于 3D 手牌下方，零遮挡！） ==================== */}
+      {/* ==================== 单行统一基线底部操作栏（严格贴底不遮挡 3D 手牌与角落名牌） ==================== */}
       {hasBottomActionRow && (
-        <div className="pointer-events-none fixed inset-x-2 bottom-2.5 z-30 flex justify-center [@media(max-height:520px)]:bottom-1 md:inset-x-[195px]">
-          <div className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-2 sm:gap-2.5 [@media(max-height:520px)]:gap-1.5">
+        <div className="pointer-events-none fixed inset-x-2 bottom-2.5 z-30 flex justify-center max-sm:bottom-11 md:inset-x-[195px] [@media(max-height:520px)]:inset-x-[112px] [@media(max-height:520px)]:bottom-1">
+          <div className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-2 sm:gap-2.5 max-sm:gap-1.5 [@media(max-height:520px)]:gap-1">
             {room.turnPhase === 'haidi' && room.currentTurnSeat === room.viewerSeat && (
               <>
                 <ActionToken
@@ -1097,18 +1201,11 @@ export const GameHud: React.FC<GameHudProps> = ({
                 })}
                 <ActionToken label="过" tone="pass" onClick={() => onReact('pass')} />
 
-                {remainingSec > 0 && (
-                  <span
-                    aria-label={`剩余 ${remainingSec} 秒`}
-                    className={`th-pill font-num inline-flex h-[40px] min-w-[48px] items-center justify-center rounded-lg px-2 text-lg font-black [@media(max-height:520px)]:h-[34px] [@media(max-height:520px)]:text-sm ${
-                      isUrgent
-                        ? 'animate-pulse border-[#e85848]/70 text-[#ff867a]'
-                        : 'border-[#dfc070]/45 text-[#f2cd70]'
-                    }`}
-                  >
-                    {remainingSec}s
-                  </span>
-                )}
+                <ReactionCountdownPill
+                  deadline={room.turnDeadline}
+                  durationSec={room.turnDurationSec}
+                  clockOffsetMs={serverClockOffsetMs}
+                />
               </>
             )}
           </div>
@@ -1126,9 +1223,9 @@ export const GameHud: React.FC<GameHudProps> = ({
               isSelf
               isSpectatorViewer={false}
               isWatchedSeat={false}
-              remainingSec={remainingSec}
-              progress={progress}
-              isUrgent={isUrgent}
+              turnDeadline={room.turnDeadline}
+              turnDurationSec={room.turnDurationSec}
+              clockOffsetMs={serverClockOffsetMs}
               compact
             />
 

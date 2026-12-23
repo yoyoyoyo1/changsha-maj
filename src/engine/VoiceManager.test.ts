@@ -46,34 +46,40 @@ test('报牌全覆盖，普通话和方言随角色、音量、静音切换，�
   manager.setDialect(false);
   manager.configure(false, 0.4);
   for (let tile = 0; tile < 27; tile++) {
-    manager.play({...action, tile, seat: tile % 4});
+    manager.play({ ...action, id: 100 + tile, tile, seat: tile % 4 });
     assert.equal(heard[tile].text, tileLabel(tile));
     assert.equal(heard[tile].volume, 0.4);
     heard[tile].onend!();
   }
+  // 同一 action.id 重复网络事件不得重复入队播报
+  const dupBefore = heard.length;
+  manager.play({ ...action, id: 126, tile: 26, seat: 2 });
+  assert.equal(heard.length, dupBefore);
+
   assert.equal(new Set(heard.map(s => s.pitch)).size, 4);
   assert.equal(new Set(heard.map(s => s.rate)).size, 4);
-  for (const type of ['chi','peng','gang','hu'] as const) manager.play({...action,type});
+  let seq = 200;
+  for (const type of ['chi','peng','gang','hu'] as const) manager.play({...action, id: seq++, type});
   assert.equal(heard.length,28);
   for (const word of ['吃','碰','补张','自摸']) {
     assert.equal(heard.at(-1)?.text,word);
     heard.at(-1)?.onend!();
   }
-  manager.play({...action,type:'gang',dice:[3,4]});
+  manager.play({...action, id: seq++, type:'gang',dice:[3,4]});
   assert.equal(heard.at(-1)?.text,'杠');
   manager.setDialect(true);
   assert.equal(cancels,1);
   voiceFiles.changsha.peng = '/voices/changsha/peng.wav';
-  manager.play({...action,type:'peng'});
+  manager.play({...action, id: seq++, type:'peng'});
   await Promise.resolve();
   assert.deepEqual(files,['/voices/changsha/peng.wav']);
   assert.equal(heard.at(-1)?.text,'碰哒');
   heard.at(-1)?.onend!();
-  manager.play({...action,type:'hu',label:'海底捞月'});
+  manager.play({...action, id: seq++, type:'hu',label:'海底捞月'});
   assert.equal(heard.at(-1)?.text,'海底捞月咯');
   const before = heard.length;
   manager.configure(true);
-  manager.play({...action,tile:15});
+  manager.play({...action, id: seq++, tile:15});
   assert.equal(heard.length,before);
   assert.equal(cancels,2);
 });

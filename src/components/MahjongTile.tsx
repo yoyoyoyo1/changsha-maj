@@ -214,13 +214,14 @@ export const MahjongMeld: React.FC<{
     <div className="inline-flex flex-col items-center gap-0.5">
       <div className="flex items-end gap-[2px]">
         {isAnGang ? (
-          // 暗杠 4 张平排：[盖, 亮, 亮, 盖] — 清晰易数 4 张，不突兀遮挡
-          tiles.slice(0, 4).map((t, idx) => {
-            const faceDown = !revealAnGang || idx === 0 || idx === 3;
+          // 暗杠 4 张平排：[盖, 亮, 亮, 盖]；未揭牌时（tiles=[]）兜底渲染 4 张盖牌
+          Array.from({ length: 4 }, (_, idx) => {
+            const tileCode = tiles[idx] ?? null;
+            const faceDown = tileCode === null || !revealAnGang || idx === 0 || idx === 3;
             return (
               <MahjongTile
                 key={idx}
-                code={faceDown ? null : t}
+                code={faceDown ? null : tileCode}
                 faceDown={faceDown}
                 size={size}
                 backStyle={backStyle}

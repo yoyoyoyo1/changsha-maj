@@ -68,8 +68,11 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
     setLoading(true);
     try {
       const fbUser = await signInWithGooglePopup();
-      const cloudProfile = await loadOrCreateCloudProfile(fbUser);
-      const res = await api.syncFirebaseSession(cloudProfile);
+      const [cloudProfile, idToken] = await Promise.all([
+        loadOrCreateCloudProfile(fbUser),
+        fbUser.getIdToken(),
+      ]);
+      const res = await api.syncFirebaseSession({ ...cloudProfile, idToken });
       setAuthToken(res.token);
       onAuthenticated(res.user, res.token, fbUser);
     } catch (err) {

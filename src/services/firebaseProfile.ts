@@ -7,11 +7,11 @@ import {
   limit,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
   where,
-  writeBatch,
 } from 'firebase/firestore';
 import { auth, db, googleProvider, handleFirestoreError, OperationType } from '../firebase';
 import { createDefaultCatConfig, normalizeCatConfig } from '../shared/catBreeds';
@@ -179,6 +179,34 @@ export async function saveCloudCatConfig(uid: string, catConfig: CatConfig): Pro
   return cleanCat;
 }
 
+const CLOUD_SETTLED_KEY = 'yuelu_cloud_settled_v1';
+
+function hasLocalSettled(matchId: string): boolean {
+  try {
+    const raw = localStorage.getItem(CLOUD_SETTLED_KEY);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) && parsed.includes(matchId);
+  } catch {
+    return false;
+  }
+}
+
+function markLocalSettled(matchId: string): void {
+  try {
+    const raw = localStorage.getItem(CLOUD_SETTLED_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    const list: string[] = Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : [];
+    if (!list.includes(matchId)) {
+      list.push(matchId);
+      if (list.length > 120) list.splice(0, list.length - 120);
+      localStorage.setItem(CLOUD_SETTLED_KEY, JSON.stringify(list));
+    }
+  } catch {
+    // 忽略浏览器隐私模式或存储配额限制
+  }
+}
+
 export async function recordCloudRoundResult(
   uid: string,
   nextStats: UserStats,
@@ -191,8 +219,12 @@ export async function recordCloudRoundResult(
     scoreDelta: number;
     fanSummary: string;
   },
-): Promise<void> {
+): Promise<boolean> {
   const safeMatchId = record.matchId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || `m_${Date.now()}`;
+  if (hasLocalSettled(safeMatchId)) {
+    return false;
+  }
+
   const safeRoomCode = (record.roomCode.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 16) || 'YL0000');
   const safeStats = sanitizeStatsForFirestore(nextStats);
   const safeSummary = (record.fanSummary || '').trim().slice(0, 120);
@@ -200,25 +232,33 @@ export async function recordCloudRoundResult(
   const userPath = `users/${uid}`;
   const matchPath = `users/${uid}/matchHistory/${safeMatchId}`;
 
-  const batch = writeBatch(db);
-  batch.update(doc(db, 'users', uid), {
-    stats: safeStats,
-    updatedAt: serverTimestamp(),
-  });
-  batch.set(doc(db, 'users', uid, 'matchHistory', safeMatchId), {
-    matchId: safeMatchId,
-    ownerId: uid,
-    roomCode: safeRoomCode,
-    roundNumber: clampInt(record.roundNumber, 1, 100, 1),
-    won: Boolean(record.won),
-    daHu: Boolean(record.daHu),
-    scoreDelta: clampInt(record.scoreDelta, -10_000, 10_000, 0),
-    fanSummary: safeSummary,
-    createdAt: serverTimestamp(),
-  });
-
   try {
-    await batch.commit();
+    const recorded = await runTransaction(db, async (tx) => {
+      const userRef = doc(db, 'users', uid);
+      const matchRef = doc(db, 'users', uid, 'matchHistory', safeMatchId);
+      const existing = await tx.get(matchRef);
+      if (existing.exists()) {
+        return false;
+      }
+      tx.update(userRef, {
+        stats: safeStats,
+        updatedAt: serverTimestamp(),
+      });
+      tx.set(matchRef, {
+        matchId: safeMatchId,
+        ownerId: uid,
+        roomCode: safeRoomCode,
+        roundNumber: clampInt(record.roundNumber, 1, 100, 1),
+        won: Boolean(record.won),
+        daHu: Boolean(record.daHu),
+        scoreDelta: clampInt(record.scoreDelta, -10_000, 10_000, 0),
+        fanSummary: safeSummary,
+        createdAt: serverTimestamp(),
+      });
+      return true;
+    });
+    markLocalSettled(safeMatchId);
+    return recorded;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `${userPath} & ${matchPath}`);
   }

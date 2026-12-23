@@ -27,6 +27,7 @@ export class CatWorkshopScene {
   private controls: OrbitControls;
   private catRig: CatRig | null = null;
   private pedestal: THREE.Group;
+  private environmentTarget: THREE.WebGLRenderTarget;
 
   private toolMode: 'orbit' | 'paint' = 'orbit';
   private brushColor = '#d86528';
@@ -72,8 +73,11 @@ export class CatWorkshopScene {
     this.scene.background = new THREE.Color(0x21150e);
 
     const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.06).texture;
+    const envScene = new RoomEnvironment();
+    this.environmentTarget = pmrem.fromScene(envScene, 0.06);
+    this.scene.environment = this.environmentTarget.texture;
     this.scene.environmentIntensity = 0.25;
+    envScene.dispose();
     pmrem.dispose();
 
     this.camera = new THREE.PerspectiveCamera(36, w / h, 0.1, 30);
@@ -253,6 +257,14 @@ export class CatWorkshopScene {
     window.removeEventListener('pointerup', this.onPointerUp);
     this.controls.dispose();
     if (this.catRig) disposeCatRig(this.catRig);
+    this.pedestal.traverse((obj) => {
+      if ((obj as THREE.Mesh).isMesh) {
+        const mesh = obj as THREE.Mesh;
+        mesh.geometry.dispose();
+        for (const m of [mesh.material].flat()) m.dispose();
+      }
+    });
+    this.environmentTarget.dispose();
     this.renderer.dispose();
     if (this.renderer.domElement.parentNode === this.container) {
       this.container.removeChild(this.renderer.domElement);

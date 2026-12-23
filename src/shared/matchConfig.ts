@@ -52,12 +52,12 @@ export interface SpectatorSeatPose {
  */
 export function getSpectatorSeatPose(localSeat: number, slotIndex = 0): SpectatorSeatPose {
   const seat = ((Math.floor(localSeat) % 4) + 4) % 4;
-  // 侧后观战小凳略向后外延（±1.14, z=2.86），彻底避免牌手尾巴穿插观战猫咪
+  // 侧后观战小凳略向后外延，彻底避免三花长白尾扫过方凳边缘
   const localSlots: [number, number][] = [
-    [1.14, 2.86],
-    [-1.14, 2.86],
-    [1.72, 2.98],
-    [-1.72, 2.98],
+    [1.26, 2.94],
+    [-1.26, 2.94],
+    [1.76, 3.04],
+    [-1.76, 3.04],
   ];
   const [lx, lz] = localSlots[slotIndex % localSlots.length];
 

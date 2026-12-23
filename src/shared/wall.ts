@@ -4,8 +4,23 @@ import type { TileCode } from './types.ts';
 export const WALL_SIDES = [0, 3, 2, 1];
 export const STACK_COUNTS = [14, 13, 14, 13];
 
+/** 槽号沿开门方向严格递增，可跨零、可跳过已取的牌，不得回头或重用槽位。 */
+export function validWallSlots(slots: number[], remaining: number): boolean {
+  if (slots.length !== remaining || remaining > 108) return false;
+  let previous = -1;
+  for (const slot of slots) {
+    if (!Number.isInteger(slot) || slot < 0 || slot >= 108) return false;
+    const offset = (slot - slots[0] + 108) % 108;
+    if (offset <= previous) return false;
+    previous = offset;
+  }
+  return true;
+}
+
 /** 按庄家和骰子确定开门边与切口，后续只移除槽号，绝不重新编号。 */
 export function openWall(dealer: number, dice: [number, number]): number[] {
+  if (!Number.isInteger(dealer) || dealer < 0 || dealer > 3 || dice.length !== 2 ||
+      dice.some(d => !Number.isInteger(d) || d < 1 || d > 6)) throw new RangeError('无效的开门庄位或骰子');
   const sum = dice[0] + dice[1];
   const side = (dealer + sum - 1) % 4;
   const before = STACK_COUNTS.slice(0, WALL_SIDES.indexOf(side)).reduce((a, b) => a + b, 0);
@@ -15,6 +30,9 @@ export function openWall(dealer: number, dice: [number, number]): number[] {
 
 /** 庄家起逆时针每人每轮四张，三轮后庄家跳抓，闲家各抓一张。 */
 export function dealOpening(deck: TileCode[], dealer: number) {
+  if (deck.length !== 108 || !Number.isInteger(dealer) || dealer < 0 || dealer > 3) {
+    throw new RangeError('发牌须使用完整牌墙及合法庄位');
+  }
   const hands: TileCode[][] = [[], [], [], []];
   for (let i = 0; i < 12; i++) {
     hands[(dealer + i) % 4].push(...deck.slice(i * 4, i * 4 + 4));
@@ -31,7 +49,7 @@ export function drawGangReplacementTiles(
   slots = wall.map((_, i) => i),
 ) {
   // 最后一张留给海底轮询，极短墙允许开出零到三张。
-  if (wall.length < 2 || slots.length !== wall.length) return null;
+  if (wall.length < 2 || !validWallSlots(slots, wall.length)) return null;
   const stacks: number[][] = [];
   for (let i = 0; i < slots.length; i++) {
     if (!i || (slots[i] >> 1) !== (slots[i - 1] >> 1)) stacks.push([]);
@@ -39,7 +57,7 @@ export function drawGangReplacementTiles(
   }
   let distance = 1;
   if (kaiShai) {
-    if (!dice || dice.some(d => !Number.isInteger(d) || d < 1 || d > 6)) return null;
+    if (!dice || dice.length !== 2 || dice.some(d => !Number.isInteger(d) || d < 1 || d > 6)) return null;
     const sum = dice[0] + dice[1];
     // 连小点数也数不到时，起点为负，本次不取牌。
     distance = sum <= stacks.length ? sum : Math.min(...dice);

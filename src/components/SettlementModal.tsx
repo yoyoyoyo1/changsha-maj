@@ -359,6 +359,11 @@ export const SettlementModal: React.FC<SettlementModalProps> = ({
                     </div>
 
                     <div className="flex items-baseline gap-2.5">
+                      {typeof p.bonusDelta === 'number' && p.bonusDelta !== 0 && (
+                        <span className="rounded border border-[#cfa75b]/40 bg-[#27180f] px-1.5 py-0.5 text-[10px] font-medium text-[#e6c785]">
+                          含起手/四喜 {p.bonusDelta > 0 ? `+${p.bonusDelta}` : p.bonusDelta}
+                        </span>
+                      )}
                       <span
                         className={`font-num text-lg font-black leading-none ${
                           p.scoreDelta > 0

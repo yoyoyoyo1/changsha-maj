@@ -79,7 +79,14 @@ class TeahouseAudioEngine {
     return this.muted;
   }
 
-  private playNoiseBurst(duration: number, filterFreq: number, q: number, gainPeak: number, delay = 0): void {
+  private playNoiseBurst(
+    duration: number,
+    filterFreq: number,
+    q: number,
+    gainPeak: number,
+    delay = 0,
+    pan = 0,
+  ): void {
     const ctx = this.ensureContext();
     if (!ctx) return;
     const sampleRate = ctx.sampleRate;
@@ -102,7 +109,15 @@ class TeahouseAudioEngine {
     gain.gain.setValueAtTime(gainPeak, t);
     gain.gain.exponentialRampToValueAtTime(0.001, t + duration);
 
-    src.connect(filter).connect(gain).connect(this.master!);
+    let tail: AudioNode = gain;
+    if (Math.abs(pan) > 0.02 && typeof ctx.createStereoPanner === 'function') {
+      const panner = ctx.createStereoPanner();
+      panner.pan.value = Math.max(-1, Math.min(1, pan));
+      gain.connect(panner);
+      tail = panner;
+    }
+    src.connect(filter).connect(gain);
+    tail.connect(this.master!);
     src.start(t);
   }
 
@@ -113,6 +128,7 @@ class TeahouseAudioEngine {
     type: OscillatorType,
     gainPeak: number,
     delay = 0,
+    pan = 0,
   ): void {
     const ctx = this.ensureContext();
     if (!ctx) return;
@@ -129,43 +145,53 @@ class TeahouseAudioEngine {
     gain.gain.linearRampToValueAtTime(gainPeak, t + Math.min(0.015, duration * 0.2));
     gain.gain.exponentialRampToValueAtTime(0.0008, t + duration);
 
-    osc.connect(gain).connect(this.master!);
+    let tail: AudioNode = gain;
+    if (Math.abs(pan) > 0.02 && typeof ctx.createStereoPanner === 'function') {
+      const panner = ctx.createStereoPanner();
+      panner.pan.value = Math.max(-1, Math.min(1, pan));
+      gain.connect(panner);
+      tail = panner;
+    }
+    osc.connect(gain);
+    tail.connect(this.master!);
     osc.start(t);
     osc.stop(t + duration + 0.02);
   }
 
-  playTileClack(): void {
+  playTileClack(pan = 0): void {
     const pitchVar = 0.92 + Math.random() * 0.16;
-    this.playNoiseBurst(0.055, 1950 * pitchVar, 3.2, 0.28);
-    this.playTone(980 * pitchVar, 420 * pitchVar, 0.045, 'triangle', 0.16);
+    this.playNoiseBurst(0.058, 1980 * pitchVar, 3.0, 0.3, 0, pan);
+    this.playTone(960 * pitchVar, 390 * pitchVar, 0.048, 'triangle', 0.17, 0, pan);
+    // 轻柔红木桌垫二次木响回弹
+    this.playTone(310 * pitchVar, 180, 0.05, 'sine', 0.08, 0.025, pan);
   }
 
-  playTileSlide(): void {
-    this.playNoiseBurst(0.09, 900, 1.4, 0.12);
-    this.playTone(460, 560, 0.06, 'sine', 0.05);
+  playTileSlide(pan = 0): void {
+    this.playNoiseBurst(0.095, 920, 1.5, 0.13, 0, pan);
+    this.playTone(460, 560, 0.06, 'sine', 0.05, 0, pan);
   }
 
   playDiceShuffle(): void {
     for (let i = 0; i < 6; i++) {
-      this.playNoiseBurst(0.04, 1500 + i * 160, 4.0, 0.16, i * 0.055);
+      this.playNoiseBurst(0.04, 1500 + i * 160, 4.0, 0.16, i * 0.055, (i % 2 === 0 ? -0.18 : 0.18));
       this.playTone(620 + i * 70, 320, 0.035, 'triangle', 0.09, i * 0.055);
     }
   }
 
-  playActionCall(kind: 'chi' | 'peng' | 'gang' | 'hu' | 'qishou'): void {
+  playActionCall(kind: 'chi' | 'peng' | 'gang' | 'hu' | 'qishou', pan = 0): void {
     if (kind === 'hu' || kind === 'qishou') {
       const notes = [523.25, 659.25, 783.99, 1046.5, 1318.5];
       notes.forEach((f, idx) => {
-        this.playTone(f, f * 1.005, 0.36, 'triangle', 0.16, idx * 0.075);
+        this.playTone(f, f * 1.005, 0.36, 'triangle', 0.16, idx * 0.075, pan * 0.4);
       });
       this.playTone(196, 146, 0.75, 'sine', 0.22, 0.05);
     } else if (kind === 'gang') {
-      this.playTileClack();
-      this.playTone(392, 587, 0.24, 'triangle', 0.18, 0.04);
-      this.playTone(587, 784, 0.28, 'sine', 0.14, 0.12);
+      this.playTileClack(pan);
+      this.playTone(392, 587, 0.24, 'triangle', 0.18, 0.04, pan);
+      this.playTone(587, 784, 0.28, 'sine', 0.14, 0.12, pan);
     } else {
-      this.playTileClack();
-      this.playTone(523, 659, 0.18, 'triangle', 0.14, 0.03);
+      this.playTileClack(pan);
+      this.playTone(523, 659, 0.18, 'triangle', 0.14, 0.03, pan);
     }
   }
 

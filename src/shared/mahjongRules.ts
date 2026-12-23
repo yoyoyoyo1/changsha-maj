@@ -3,21 +3,25 @@ import type { Bird, Meld, Suit, TileCode, TingCandidate } from './types.ts';
 export const TOTAL_TILE_TYPES = 27; // 0-8 万, 9-17 条, 18-26 筒
 export const TOTAL_TILES = 108; // 27 * 4
 
+/** 按牌码所在区间取得花色。 */
 export function tileSuit(code: TileCode): Suit {
   if (code < 9) return 'wan';
   if (code < 18) return 'tiao';
   return 'tong';
 }
 
+/** 返回一至九的牌面点数。 */
 export function tileRank(code: TileCode): number {
   return (code % 9) + 1;
 }
 
+/** 判断能否作为平胡将牌。 */
 export function is258(code: TileCode): boolean {
   const r = tileRank(code);
   return r === 2 || r === 5 || r === 8;
 }
 
+/** 判断是否命中赢家本位。 */
 export function is159(code: TileCode): boolean {
   const r = tileRank(code);
   return r === 1 || r === 5 || r === 9;
@@ -25,6 +29,7 @@ export function is159(code: TileCode): boolean {
 
 const CN_NUMS = ['一', '二', '三', '四', '五', '六', '七', '八', '九'];
 
+/** 生成中文牌名。 */
 export function tileLabel(code: TileCode): string {
   const r = tileRank(code);
   const s = tileSuit(code);
@@ -32,6 +37,7 @@ export function tileLabel(code: TileCode): string {
   return `${CN_NUMS[r - 1]}${suitCn}`;
 }
 
+/** 每种四张，原地洗匀新牌。 */
 export function createShuffledDeck(rng: () => number = Math.random): TileCode[] {
   const deck: TileCode[] = [];
   for (let code = 0; code < TOTAL_TILE_TYPES; code++) {
@@ -48,42 +54,61 @@ export function createShuffledDeck(rng: () => number = Math.random): TileCode[] 
   return deck;
 }
 
+/** 复制并按花色、点数理牌。 */
 export function sortTiles(tiles: TileCode[]): TileCode[] {
   return [...tiles].sort((a, b) => a - b);
 }
 
+/** 按牌码计数，跳过暗牌占位符。 */
 export function countTiles(tiles: TileCode[]): number[] {
   const counts = new Array<number>(TOTAL_TILE_TYPES).fill(0);
   for (const t of tiles) {
-    if (t >= 0 && t < TOTAL_TILE_TYPES) counts[t]++;
+    if (Number.isInteger(t) && t >= 0 && t < TOTAL_TILE_TYPES) counts[t]++;
   }
   return counts;
 }
 
-/**
- * Evaluate Changsha Qishou Hu (起手胡) on initial 13/14 tiles.
- */
+/** 同时核验暗手、副露形状及实体牌张数。杠有四张实体牌，只按一组面子拆解。 */
+function validPhysicalHand(hand: TileCode[], melds: Meld[]): boolean {
+  const counts = new Uint8Array(TOTAL_TILE_TYPES);
+  for (const t of hand) {
+    if (!Number.isInteger(t) || t < 0 || t >= TOTAL_TILE_TYPES || ++counts[t] > 4) return false;
+  }
+  for (const { type, tiles } of melds) {
+    for (const t of tiles) {
+      if (!Number.isInteger(t) || t < 0 || t >= TOTAL_TILE_TYPES || ++counts[t] > 4) return false;
+    }
+    if (type === 'chi') {
+      const [a,b,c] = sortTiles(tiles);
+      if (tiles.length !== 3 || tileSuit(a) !== tileSuit(c) || b !== a + 1 || c !== b + 1) return false;
+    } else {
+      if (type !== 'peng' && type !== 'an_gang' && type !== 'ming_gang' && type !== 'bu_gang') return false;
+      if (tiles.length !== (type === 'peng' ? 3 : 4) || tiles.some(t => t !== tiles[0])) return false;
+    }
+  }
+  return true;
+}
+
+/** 庄家十四张、闲家十三张才能申报起手奖励。 */
 export function evaluateQishouHu(hand: TileCode[]): string[] {
+  if ((hand.length !== 13 && hand.length !== 14) || !validPhysicalHand(hand, [])) return [];
   const counts = countTiles(hand);
   const types: string[] = [];
 
-  // 1. 大四喜: 4 of the same tile in opening hand
+  // 大四喜与六六顺分别计奖。
   if (counts.some((c) => c === 4)) {
     types.push('大四喜');
   }
 
-  // 2. 板板胡: no 2, 5, 8 tiles in opening hand
-  if (hand.length > 0 && hand.every((t) => !is258(t))) {
+  if (hand.every((t) => !is258(t))) {
     types.push('板板胡');
   }
 
-  // 3. 缺一色: missing at least one suit (wan, tiao, tong)
   const suits = new Set(hand.map(tileSuit));
   if (suits.size < 3) {
     types.push('缺一色');
   }
 
-  // 4. 六六顺: at least 2 triplets (3+ of a tile) in opening hand
   const tripletCount = counts.filter((c) => c >= 3).length;
   if (tripletCount >= 2) {
     types.push('六六顺');
@@ -97,6 +122,7 @@ export interface StandardDecomposition {
   allTriplets: boolean;
 }
 
+/** 按最小剩余牌回溯拆刻子及同花色顺子，返回前恢复计数。 */
 function canFormMelds(counts: number[], remaining: number, allowSequences: boolean): boolean {
   if (remaining === 0) return true;
   let first = -1;
@@ -106,9 +132,9 @@ function canFormMelds(counts: number[], remaining: number, allowSequences: boole
       break;
     }
   }
-  if (first === -1) return true;
+  if (first === -1) return false;
 
-  // Try triplet
+  // 优先拆刻子。
   if (counts[first] >= 3) {
     counts[first] -= 3;
     if (canFormMelds(counts, remaining - 3, allowSequences)) {
@@ -118,7 +144,7 @@ function canFormMelds(counts: number[], remaining: number, allowSequences: boole
     counts[first] += 3;
   }
 
-  // Try sequence within the same suit
+  // 顺子不能跨花色。
   if (allowSequences) {
     const suitBase = Math.floor(first / 9) * 9;
     const rankIdx = first - suitBase;
@@ -141,11 +167,9 @@ function canFormMelds(counts: number[], remaining: number, allowSequences: boole
   return false;
 }
 
-/**
- * Find all valid standard (4 melds + 1 pair) decompositions of concealed tiles.
- */
+/** 枚举所有可能的对子及剩余牌的拆法。 */
 export function findStandardDecompositions(hand: TileCode[]): StandardDecomposition[] {
-  if (hand.length % 3 !== 2) return [];
+  if (hand.length > 14 || hand.length % 3 !== 2) return [];
   const counts = countTiles(hand);
   const results: StandardDecomposition[] = [];
   const remainingMelds = hand.length - 2;
@@ -184,10 +208,11 @@ export interface HuResult {
   blockedByKaMo: boolean;
 }
 
+/** 将将胡只限制所有实体牌均为二五八，不要求标准面子。 */
 export function hasJiangJiangHu(hand: TileCode[], melds: Meld[]): boolean {
   const totalTileCount = hand.length + melds.length * 3;
   if (totalTileCount !== 14 || hand.length % 3 !== 2) return false;
-  if (hand.length === 0) return false;
+  if (!validPhysicalHand(hand, melds)) return false;
   for (const t of hand) {
     if (!is258(t)) return false;
   }
@@ -199,24 +224,10 @@ export function hasJiangJiangHu(hand: TileCode[], melds: Meld[]): boolean {
   return true;
 }
 
-/**
- * Authentic Changsha Mahjong Hu evaluation with KaMo mode support.
- *
- * Rules:
- * - 平胡 (Xiao-Hu): standard 4 melds + 1 pair, pair MUST be 2/5/8.
- * - 大胡 (Da-Hu): NO 2/5/8 pair requirement! Includes:
- *   将将胡 (all 2/5/8 tiles, no shape needed),
- *   七小对 / 豪华七小对 (7 pairs, 14 concealed tiles),
- *   清一色 (single suit across hand + melds),
- *   碰碰胡 (all triplets/kongs + pair),
- *   海底捞月, 杠上开花, 抢杠胡, 天胡, 地胡, 全球人.
- * - 卡摸模式 (kamoMode):
- *   If !isSelfDraw (抓炮), pure 平胡 (isDaHu === false) is FORBIDDEN!
- *   Any 大胡 or 抢杠胡 can still be caught on discard.
- */
+/** 验证胡牌。平胡须二五八作将，卡摸只限制平胡抓炮，大胡不受这两项限制。 */
 export function evaluateHu(hand: TileCode[], melds: Meld[], ctx: HuContext): HuResult {
   const totalTileCount = hand.length + melds.length * 3;
-  if (totalTileCount !== 14 || hand.length % 3 !== 2) {
+  if (totalTileCount !== 14 || hand.length % 3 !== 2 || !validPhysicalHand(hand, melds)) {
     return { canHu: false, isDaHu: false, fanNames: [], multiplier: 0, blockedByKaMo: false };
   }
 
@@ -228,10 +239,10 @@ export function evaluateHu(hand: TileCode[], melds: Meld[], ctx: HuContext): HuR
   const counts = countTiles(hand);
   const fanNames: string[] = [];
 
-  // 1. Check 将将胡 (every tile in hand and melds is 2, 5, or 8 - no standard shape required in Changsha!)
+  // 将将胡和七小对独立于四面子一将的拆法。
   const isJiangJiangHu = allTiles.length > 0 && allTiles.every(is258);
 
-  // 2. Check 七小对 / 豪华七小对 (no melds, 7 pairs)
+  // 七小对只允许门清，四张相同牌按两对计算。
   let isQiDui = false;
   let fourCount = 0;
   if (melds.length === 0 && hand.length === 14) {
@@ -253,25 +264,23 @@ export function evaluateHu(hand: TileCode[], melds: Meld[], ctx: HuContext): HuR
     }
   }
 
-  // 3. Check standard decompositions
+  // 同一副牌可能有多种将牌，不能只检查第一种。
   const decomps = findStandardDecompositions(hand);
   const hasStandardShape = decomps.length > 0;
   const has258Pair = decomps.some((d) => is258(d.pair));
 
-  // If neither standard shape, nor QiDui, nor JiangJiangHu -> cannot Hu
   if (!hasStandardShape && !isQiDui && !isJiangJiangHu) {
     return { canHu: false, isDaHu: false, fanNames: [], multiplier: 0, blockedByKaMo: false };
   }
 
-  // Check suit uniformity (清一色)
+  // 清一色与碰碰胡都要计入副露。
   const suits = new Set(allTiles.map(tileSuit));
   const isQingYiSe = suits.size === 1;
 
-  // Check 碰碰胡 (all exposed melds are peng/gang + concealed hand decomposes into triplets)
   const exposedNoChi = melds.every((m) => m.type !== 'chi');
   const isPengPengHu = exposedNoChi && decomps.some((d) => d.allTriplets);
 
-  // Check 全球人 (all 4 melds exposed, single tile wait -> 大胡无需2/5/8作将!)
+  // 沿用项目口径，四组副露包含暗杠。
   const isQuanQiuRen = melds.length === 4 && hand.length === 2 && hand[0] === hand[1];
 
   if (isJiangJiangHu) fanNames.push('将将胡');
@@ -290,12 +299,11 @@ export function evaluateHu(hand: TileCode[], melds: Meld[], ctx: HuContext): HuR
 
   const isDaHu = fanNames.length > 0;
 
-  // If not Da-Hu, must have standard shape WITH a 2/5/8 pair!
+  // 平胡须二五八作将。
   if (!isDaHu) {
     if (!hasStandardShape || !has258Pair) {
       return { canHu: false, isDaHu: false, fanNames: [], multiplier: 0, blockedByKaMo: false };
     }
-    // KaMo Mode check: Xiao-Hu cannot catch a discard (抓炮)!
     if (ctx.kamoMode && !ctx.isSelfDraw) {
       return { canHu: false, isDaHu: false, fanNames: ['平胡(卡摸禁抓炮)'], multiplier: 0, blockedByKaMo: true };
     }
@@ -308,7 +316,7 @@ export function evaluateHu(hand: TileCode[], melds: Meld[], ctx: HuContext): HuR
     };
   }
 
-  // Da-Hu scoring: each Da-Hu fan stacks! Base 6 points per Da-Hu fan (豪华七小对 counts as double)
+  // 豪华七小对按两项大胡计算。
   const daHuUnits = fanNames.reduce((acc, f) => acc + (f === '豪华七小对' ? 2 : 1), 0);
   // 海底按四分大胡结算，其余大胡保留原有叠加计分。
   const multiplier = ctx.isHaiDi ? 4 : daHuUnits * 6;
@@ -322,9 +330,7 @@ export function evaluateHu(hand: TileCode[], melds: Meld[], ctx: HuContext): HuR
   };
 }
 
-/**
- * Compute all Ting-Pai (waiting tiles) for a 3n+1 concealed hand.
- */
+/** 枚举听口，公开牌只影响剩余张数，不改变听牌资格。 */
 export function calculateTingInfo(
   hand: TileCode[],
   melds: Meld[],
@@ -340,7 +346,7 @@ export function calculateTingInfo(
   const candidates: TingCandidate[] = [];
 
   for (let code = 0; code < TOTAL_TILE_TYPES; code++) {
-    // A player cannot physically hold a 5th copy of any tile
+    // 自己已占满四张时不存在第五张。
     if (ownCounts[code] >= 4) continue;
     const testHand = [...hand, code];
     const selfRes = evaluateHu(testHand, melds, { isSelfDraw: true, kamoMode });
@@ -366,9 +372,7 @@ export function calculateTingInfo(
   return candidates;
 }
 
-/**
- * Return valid Chi combinations from concealed hand for a discarded tile (from upper seat only).
- */
+/** 枚举上家弃牌可吃的全部组合。 */
 export function getChiOptions(hand: TileCode[], discarded: TileCode): [TileCode, TileCode][] {
   const counts = countTiles(hand);
   const suitBase = Math.floor(discarded / 9) * 9;
@@ -390,18 +394,21 @@ export function getChiOptions(hand: TileCode[], discarded: TileCode): [TileCode,
   return options;
 }
 
+/** 判断暗手是否能碰。 */
 export function canPeng(hand: TileCode[], discarded: TileCode): boolean {
   let c = 0;
   for (const t of hand) if (t === discarded) c++;
   return c >= 2;
 }
 
+/** 判断暗手能否与弃牌组成明杠。 */
 export function canMingGang(hand: TileCode[], discarded: TileCode): boolean {
   let c = 0;
   for (const t of hand) if (t === discarded) c++;
-  return c >= 3;
+  return c === 3;
 }
 
+/** 按完整暗手枚举暗杠与加杠，可识别暂缓到后续回合的杠牌。 */
 export function getSelfGangOptions(
   hand: TileCode[],
   melds: Meld[],
@@ -439,7 +446,8 @@ export function canKaiShai(
   hand: TileCode[], drawn: TileCode | null, melds: Meld[], tile: TileCode,
   type: 'an_gang' | 'ming_gang' | 'bu_gang',
 ): boolean {
-  if (!isTing(hand, melds)) return false;
+  if (type !== 'an_gang' && type !== 'ming_gang' && type !== 'bu_gang') return false;
+  if ((type === 'ming_gang') !== (drawn === null) || !isTing(hand, melds)) return false;
   const after = drawn === null ? [...hand] : [...hand, drawn];
   const needed = type === 'an_gang' ? 4 : type === 'ming_gang' ? 3 : 1;
   for (let i = 0; i < needed; i++) {
@@ -457,9 +465,7 @@ export function canKaiShai(
   return isTing(after, next);
 }
 
-/**
- * 108-tile conservation audit: verifies total tile count === 108 and NO tile code (0..26) exceeds 4 copies!
- */
+/** 核验实体牌总数与二十七种牌各四张的约束。 */
 export function validateTileConservation(allTileGroups: TileCode[][]): {
   valid: boolean;
   total: number;
@@ -470,7 +476,7 @@ export function validateTileConservation(allTileGroups: TileCode[][]): {
   for (const group of allTileGroups) {
     for (const t of group) {
       total += 1;
-      if (t >= 0 && t < TOTAL_TILE_TYPES) {
+      if (Number.isInteger(t) && t >= 0 && t < TOTAL_TILE_TYPES) {
         counts[t] += 1;
       }
     }
@@ -515,85 +521,4 @@ export function scoreBirds(base: number, winner: number, loser: number | null, b
   return deltas;
 }
 
-/**
- * Evaluate hand quality score for AI discard choice.
- * Prefers keeping 2/5/8 pairs, triplets, sequences, and chasing Ting-Pai.
- */
-function scoreHand13(hand: TileCode[], melds: Meld[], visible: TileCode[], kamoMode: boolean): number {
-  const ting = calculateTingInfo(hand, melds, visible, kamoMode);
-  if (ting.length > 0) {
-    const totalRem = ting.reduce((s, t) => s + t.remaining, 0);
-    const hasDaHu = ting.some((t) => t.isDaHu);
-    return 1000 + totalRem * 40 + (hasDaHu ? 250 : 0);
-  }
-
-  const counts = countTiles(hand);
-  let score = 0;
-  let pair258Bonus = 0;
-
-  for (let i = 0; i < TOTAL_TILE_TYPES; i++) {
-    const c = counts[i];
-    if (c === 0) continue;
-    if (c >= 3) score += 60;
-    else if (c === 2) {
-      score += 28;
-      if (is258(i)) pair258Bonus = Math.max(pair258Bonus, 32);
-    }
-
-    // Adjacency synergy within suit
-    const suitBase = Math.floor(i / 9) * 9;
-    const rank = i - suitBase;
-    if (rank <= 7 && counts[i + 1] > 0) score += 16;
-    if (rank <= 6 && counts[i + 2] > 0) score += 8;
-  }
-
-  // Qingyise affinity
-  const suitCounts = [0, 0, 0];
-  for (const t of hand) suitCounts[Math.floor(t / 9)]++;
-  for (const m of melds) suitCounts[Math.floor(m.tiles[0] / 9)] += 3;
-  const maxSuit = Math.max(...suitCounts);
-  if (maxSuit >= 9) score += (maxSuit - 8) * 28;
-
-  // Jiang-Jiang Hu (all 2/5/8) affinity: encourage preserving 2/5/8 tiles when close to all-2/5/8
-  const meldsAll258 = melds.every((m) => m.tiles.every(is258));
-  if (meldsAll258) {
-    let count258 = melds.length * 3;
-    for (const t of hand) {
-      if (is258(t)) count258++;
-    }
-    if (count258 >= 9) {
-      score += (count258 - 8) * 42;
-    }
-  }
-
-  return score + pair258Bonus;
-}
-
-export function chooseAIDiscard(
-  hand14: TileCode[],
-  melds: Meld[],
-  visible: TileCode[],
-  kamoMode: boolean,
-): TileCode {
-  if (hand14.length === 0) return 0;
-  let bestTile = hand14[hand14.length - 1];
-  let bestScore = -Infinity;
-  const tried = new Set<TileCode>();
-
-  for (let i = 0; i < hand14.length; i++) {
-    const candidate = hand14[i];
-    if (tried.has(candidate)) continue;
-    tried.add(candidate);
-
-    const remaining = hand14.slice(0, i).concat(hand14.slice(i + 1));
-    const s = scoreHand13(remaining, melds, visible, kamoMode);
-    // Slight preference to discard edge isolated tiles (1 or 9) on ties
-    const r = tileRank(candidate);
-    const edgeTieBreak = r === 1 || r === 9 ? 1.5 : 0;
-    if (s + edgeTieBreak > bestScore) {
-      bestScore = s + edgeTieBreak;
-      bestTile = candidate;
-    }
-  }
-  return bestTile;
-}
+export { chooseAIDiscard } from './mahjongAI.ts';
