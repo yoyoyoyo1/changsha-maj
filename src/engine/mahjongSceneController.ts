@@ -495,7 +495,9 @@ export class MahjongSceneController {
   }
 
   private configFingerprint(c: CatConfig): string {
-    return `${c.breed}|${c.pattern}|${c.blush}|${c.isWhiteMold}|${JSON.stringify(c.colors)}|${c.paintStrokes.length}`;
+    const last = c.paintStrokes.length > 0 ? c.paintStrokes[c.paintStrokes.length - 1] : null;
+    const strokeSig = last ? `${c.paintStrokes.length}:${last.part}:${last.x}:${last.y}:${last.color}:${last.radius}` : '0';
+    return `${c.breed}|${c.pattern}|${c.blush}|${c.isWhiteMold}|${JSON.stringify(c.colors)}|${strokeSig}`;
   }
 
   private ensureSeatRig(localSeat: number, config: CatConfig): CatRig {

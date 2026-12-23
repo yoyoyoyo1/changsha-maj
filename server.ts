@@ -152,15 +152,14 @@ function extractToken(req: express.Request): string | null {
 }
 
 function setSessionCookie(req: express.Request, res: express.Response, token: string): void {
-  const isHttpsOrProxy =
-    req.secure || req.headers['x-forwarded-proto'] === 'https' || req.hostname === 'localhost' || req.hostname === '127.0.0.1';
+  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
   const attrs = [
     `${COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
     `Max-Age=${60 * 60 * 24 * 14}`,
   ];
-  if (isHttpsOrProxy) {
+  if (isHttps) {
     attrs.push('Secure', 'SameSite=None', 'Partitioned');
   } else {
     attrs.push('SameSite=Lax');
@@ -169,10 +168,9 @@ function setSessionCookie(req: express.Request, res: express.Response, token: st
 }
 
 function clearSessionCookie(req: express.Request, res: express.Response): void {
-  const isHttpsOrProxy =
-    req.secure || req.headers['x-forwarded-proto'] === 'https' || req.hostname === 'localhost' || req.hostname === '127.0.0.1';
+  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
   const attrs = [`${COOKIE_NAME}=`, 'Path=/', 'HttpOnly', 'Max-Age=0'];
-  if (isHttpsOrProxy) {
+  if (isHttps) {
     attrs.push('Secure', 'SameSite=None', 'Partitioned');
   } else {
     attrs.push('SameSite=Lax');

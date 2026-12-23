@@ -477,7 +477,16 @@ export default function App() {
           setAuthToken(synced.token);
           setUser(synced.user);
         } catch (err) {
-          console.error('Failed to restore cloud profile:', err);
+          console.error('Failed to restore cloud profile, falling back to local session:', err);
+          try {
+            const res = await api.getMe();
+            if (!cancelled && res.user && res.token) {
+              setAuthToken(res.token);
+              setUser(res.user);
+            }
+          } catch {
+            // 忽略本地会话兜底失败
+          }
         } finally {
           if (!cancelled) {
             initialResolved = true;
@@ -788,10 +797,25 @@ export default function App() {
   };
 
   const handleSaveCat = async (catConfig: CatConfig) => {
-    let toSave = catConfig;
-    if (firebaseUser) toSave = await saveCloudCatConfig(firebaseUser.uid, catConfig);
-    const res = await api.saveCatConfig(toSave);
+    // 先落库到游戏服务端并即时刷新本地账号状态，避免云端 Firestore 超时/受限导致无法保存
+    const res = await api.saveCatConfig(catConfig);
     setUser(res.user);
+
+    if (firebaseUser) {
+      let timerId: number | undefined;
+      try {
+        await Promise.race([
+          saveCloudCatConfig(firebaseUser.uid, res.user.catConfig),
+          new Promise<never>((_, reject) => {
+            timerId = window.setTimeout(() => reject(new Error('cloud-sync-timeout')), 4000);
+          }),
+        ]);
+      } catch (err) {
+        console.warn('[handleSaveCat] Cloud Firestore sync skipped/failed (server save succeeded):', err);
+      } finally {
+        if (timerId !== undefined) window.clearTimeout(timerId);
+      }
+    }
   };
 
   const handleLogout = async () => {

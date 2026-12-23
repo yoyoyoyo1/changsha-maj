@@ -46,6 +46,7 @@ export const CatWorkshopModal: React.FC<CatWorkshopModalProps> = ({
   const [brushColor, setBrushColor] = useState('#d87a2c');
   const [brushRadius, setBrushRadius] = useState(0.055);
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
   const studioRef = useRef<CatWorkshopScene | null>(null);
@@ -117,12 +118,15 @@ export const CatWorkshopModal: React.FC<CatWorkshopModalProps> = ({
 
   const handleSave = async () => {
     setSaving(true);
+    setSaveError(null);
     try {
       await onSave({
         ...config,
         name: config.name.trim() || activeBreedSpec.name,
       });
       onClose();
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : '保存失败，请检查登录状态或网络连接后重试');
     } finally {
       setSaving(false);
     }
@@ -233,6 +237,14 @@ export const CatWorkshopModal: React.FC<CatWorkshopModalProps> = ({
 
           {/* Right: Compact Single-Screen Configuration Panel */}
           <div className="teahouse-scroll flex w-full flex-col gap-3.5 overflow-y-auto border-t border-[#4a3221] bg-[#1a100a] p-4 lg:w-[420px] lg:border-l lg:border-t-0">
+            {saveError && (
+              <div
+                role="alert"
+                className="rounded-lg border border-[#c94a44]/60 bg-[#3a1615] px-3 py-2 text-xs text-[#ffb8b4]"
+              >
+                {saveError}
+              </div>
+            )}
             {/* 1. Custom Cat Name */}
             <div>
               <label htmlFor="cat-custom-name" className="mb-1.5 block text-xs font-semibold text-[#e6c37a]">

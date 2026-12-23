@@ -24,6 +24,7 @@ export class CatWorkshopScene {
   private catRig: CatRig | null = null;
   private catBaseFingerprint = '';
   private appliedStrokeCount = 0;
+  private appliedLastStroke: CatPaintStroke | null = null;
   private pedestal: THREE.Group;
   private environmentTarget: THREE.CubeRenderTarget | null = null;
 
@@ -166,17 +167,20 @@ export class CatWorkshopScene {
     const baseFp = this.getBaseFingerprint(config);
     if (this.catRig && this.catBaseFingerprint === baseFp) {
       const nextCount = config.paintStrokes.length;
-      if (nextCount === this.appliedStrokeCount + 1 && nextCount > 0) {
+      const nextLast = nextCount > 0 ? config.paintStrokes[nextCount - 1] : null;
+      if (nextCount === this.appliedStrokeCount + 1 && nextLast) {
         // 画笔拖动增量更新：直接绘制新落笔并仅上传对应 512 贴图，0 几何/材质重建
-        applyCatPaintStroke(this.catRig, config.paintStrokes[nextCount - 1]);
+        applyCatPaintStroke(this.catRig, nextLast);
         this.catRig.config = config;
         this.appliedStrokeCount = nextCount;
+        this.appliedLastStroke = nextLast;
         return;
       }
-      if (nextCount !== this.appliedStrokeCount) {
-        // 撤销或清空笔迹：原地重绘贴图，无需重建整只猫咪几何与材质
+      if (nextCount !== this.appliedStrokeCount || nextLast !== this.appliedLastStroke) {
+        // 撤销、清空或超过 210 笔环形裁剪：原地重绘贴图，无需重建整只猫咪几何与材质
         redrawCatCoatTextures(this.catRig, config);
         this.appliedStrokeCount = nextCount;
+        this.appliedLastStroke = nextLast;
         return;
       }
       this.catRig.config = config;
@@ -192,6 +196,8 @@ export class CatWorkshopScene {
     this.scene.add(this.catRig.root);
     this.catBaseFingerprint = baseFp;
     this.appliedStrokeCount = config.paintStrokes.length;
+    this.appliedLastStroke =
+      config.paintStrokes.length > 0 ? config.paintStrokes[config.paintStrokes.length - 1] : null;
   }
 
   setToolMode(mode: 'orbit' | 'paint'): void {
