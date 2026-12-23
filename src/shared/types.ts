@@ -155,8 +155,10 @@ export interface SpectatorEntity {
 
 export interface QishouHuClaim {
   seat: number;
-  types: string[]; // 大四喜, 板板胡, 缺一色, 六六顺
+  types: string[]; // 大四喜, 中途四喜, 板板胡, 缺一色, 六六顺
   tiles: TileCode[];
+  dice?: [number, number];
+  scoreDeltas?: [number, number, number, number];
 }
 
 export interface TingCandidate {
@@ -167,7 +169,7 @@ export interface TingCandidate {
   modeTag: 'self_draw_only' | 'dahu_can_catch' | 'any';
 }
 
-export type SelfAction = 'hu' | 'pass' | 'an_gang' | 'bu_gang' | 'kai_shai' | 'midway_sixi' | 'haidi';
+export type SelfAction = 'hu' | 'pass' | 'an_gang' | 'bu_gang' | 'kai_shai' | 'midway_sixi' | 'qishou_hu' | 'haidi';
 export type ReactionAction = 'hu' | 'gang' | 'kai_shai' | 'peng' | 'chi' | 'pass';
 
 export interface PendingReaction {
@@ -257,6 +259,41 @@ export interface SettlementPlayerSnapshot {
   tingWaits?: TileCode[];
 }
 
+export interface MatchRoundSummary {
+  roundNumber: number;
+  winSource: SettlementWinSource;
+  winnerSeats: number[];
+  loserSeat: number | null;
+  fanNames: string[];
+  scoreDeltas: [number, number, number, number];
+}
+
+export interface MatchPlayerSummary {
+  seatIndex: number;
+  username: string;
+  catConfig: CatConfig;
+  rank: number;
+  startScore: number;
+  finalScore: number;
+  netDelta: number;
+  outcome: 'win' | 'loss' | 'draw';
+  winsCount: number;
+  selfDrawCount: number;
+  daHuCount: number;
+  dianPaoCount: number;
+  sixiCount: number;
+  maxSingleWin: number;
+}
+
+export interface MatchSummary {
+  totalRounds: number;
+  completedRounds: number;
+  drawRounds: number;
+  championSeats: number[];
+  players: MatchPlayerSummary[];
+  rounds: MatchRoundSummary[];
+}
+
 export interface RoundSettlement {
   /** 本次结算唯一标识，用于客户端/云端防重复入账 */
   settlementId?: string;
@@ -293,6 +330,63 @@ export interface RoundSettlement {
   seaTile?: TileCode | null;
   /** 四家独立不可变结算牌型快照 */
   playerSnapshots?: SettlementPlayerSnapshot[];
+  /** 打完设定局数后的整场自动总结算（仅终局附带） */
+  matchSummary?: MatchSummary;
+}
+
+export interface PaipuActionEvent {
+  seq: number;
+  seat: number;
+  type:
+    | 'discard'
+    | 'chi'
+    | 'peng'
+    | 'an_gang'
+    | 'ming_gang'
+    | 'bu_gang'
+    | 'kai_shai'
+    | 'sixi'
+    | 'qishou'
+    | 'haidi'
+    | 'hu';
+  tile?: TileCode;
+  tiles?: TileCode[];
+  fromSeat?: number;
+  dice?: [number, number];
+  label?: string;
+}
+
+export interface PaipuRecord {
+  id: string;
+  userId: string;
+  playedAt: string;
+  roomCode: string;
+  isSinglePlayer: boolean;
+  roundNumber: number;
+  totalRounds: number;
+  mySeat: number;
+  dealerSeat: number;
+  settings: {
+    birdCount: 0 | 2 | 4 | 6;
+    kamoMode: boolean;
+  };
+  winSource: SettlementWinSource;
+  winnerSeats: number[];
+  loserSeat: number | null;
+  fanNames: string[];
+  myScoreDelta: number;
+  myFinalScore: number;
+  myOutcome: 'win' | 'loss' | 'draw';
+  scoreDeltas: [number, number, number, number];
+  openingHands: [TileCode[], TileCode[], TileCode[], TileCode[]];
+  playerSnapshots: SettlementPlayerSnapshot[];
+  birds: Bird[];
+  dice?: [number, number];
+  gangRevealSeat?: number | null;
+  gangRevealTiles?: TileCode[];
+  seaTile?: TileCode | null;
+  qishouRecords: QishouHuClaim[];
+  actions: PaipuActionEvent[];
 }
 
 export interface ClientPlayerView {
@@ -331,7 +425,7 @@ export interface RoomStateSnapshot {
   turnId: number;
   totalWall: number;
   currentTurnSeat: number;
-  turnPhase: 'discard' | 'react' | 'haidi';
+  turnPhase: 'qishou' | 'discard' | 'react' | 'haidi';
   turnDeadline: number; // epoch ms
   turnDurationSec: number;
   players: ClientPlayerView[];
@@ -340,6 +434,7 @@ export interface RoomStateSnapshot {
   viewerSeat: number; // 0..3 for players, or focused seat for spectator
   myReaction: PendingReaction | null;
   mySelfActions: SelfActionOptions | null;
+  myQishouTypes?: string[] | null;
   lastDiscard: { seat: number; tile: TileCode; id: number; tiles: TileCode[]; dice?: [number, number] } | null;
   lastAnim: LastActionAnim | null;
   settlement: RoundSettlement | null;

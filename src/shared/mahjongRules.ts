@@ -204,7 +204,7 @@ export interface HuResult {
   canHu: boolean;
   isDaHu: boolean;
   fanNames: string[];
-  multiplier: number; // score multiplier (1 for XiaoHu, 6+ for DaHu)
+  multiplier: number; // score multiplier (1 for XiaoHu, 4+ for DaHu)
   blockedByKaMo: boolean;
 }
 
@@ -316,10 +316,9 @@ export function evaluateHu(hand: TileCode[], melds: Meld[], ctx: HuContext): HuR
     };
   }
 
-  // 豪华七小对按两项大胡计算。
+  // 豪华七小对按两项大胡计算，每项大胡基础 4 分。
   const daHuUnits = fanNames.reduce((acc, f) => acc + (f === '豪华七小对' ? 2 : 1), 0);
-  // 海底按四分大胡结算，其余大胡保留原有叠加计分。
-  const multiplier = ctx.isHaiDi ? 4 : daHuUnits * 6;
+  const multiplier = daHuUnits * 4;
 
   return {
     canHu: true,
@@ -565,6 +564,31 @@ export function scoreBirds(base: number, winner: number, loser: number | null, b
     deltas[winner] -= deltas[seat];
   }
   return deltas;
+}
+
+/** 起手胡/四喜摇两粒骰子按小胡基础分（每项 1 分）与抓鸟方位规则计分。 */
+export function scoreQishouDice(
+  winner: number,
+  dice: [number, number],
+  baseUnits = 1,
+): { targetSeats: [number, number]; deltas: [number, number, number, number] } {
+  const birds: Bird[] = dice.map((d) => ({
+    tile: d - 1,
+    targetSeat: (winner + d - 1) % 4,
+    times: 1,
+  }));
+  return {
+    targetSeats: [birds[0].targetSeat, birds[1].targetSeat],
+    deltas: scoreBirds(Math.max(1, baseUnits), winner, null, birds),
+  };
+}
+
+/** 四喜摇两粒骰子按小胡基础分（1分）与抓鸟方位规则计分。 */
+export function scoreSiXiDice(
+  winner: number,
+  dice: [number, number],
+): { targetSeats: [number, number]; deltas: [number, number, number, number] } {
+  return scoreQishouDice(winner, dice, 1);
 }
 
 export { chooseAIDiscard } from './mahjongAI.ts';

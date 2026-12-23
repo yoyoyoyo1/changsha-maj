@@ -1,4 +1,10 @@
-import type { CatConfig, InviteCodeInfo, RoomSettings, UserProfile } from '../shared/types';
+import type {
+  CatConfig,
+  InviteCodeInfo,
+  PaipuRecord,
+  RoomSettings,
+  UserProfile,
+} from '../shared/types';
 
 let inMemoryToken: string | null = null;
 
@@ -75,6 +81,11 @@ export const api = {
     apiFetch<{ code: InviteCodeInfo; codes: InviteCodeInfo[] }>('/api/auth/codes/generate', {
       method: 'POST',
       body: JSON.stringify({}),
+    }),
+  getPaipuList: () => apiFetch<{ records: PaipuRecord[] }>('/api/paipu'),
+  deletePaipu: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/paipu/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
     }),
   createRoom: (payload: {
     isSinglePlayer?: boolean;

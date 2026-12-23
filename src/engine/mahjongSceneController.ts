@@ -186,6 +186,7 @@ export class MahjongSceneController {
   private hoveredHandKey: string | null = null;
   private lastNotifiedHoverKey: string | null = null;
   private lastAnimIdSeen = -1;
+  private lastDiceAnimId = -1;
   private lastDiscardId = -1;
   private lastDiscardAt = 0;
   private boardKey = '';
@@ -201,6 +202,7 @@ export class MahjongSceneController {
   private drawAnimTimers: [number, number, number, number] = [0, 0, 0, 0];
   private discardAnimTimers: [number, number, number, number] = [0, 0, 0, 0];
   private meldAnimTimers: [number, number, number, number] = [0, 0, 0, 0];
+  private diceRitualTimers: [number, number, number, number] = [0, 0, 0, 0];
   private isPortrait = false;
   private lastHandActionBottom: number | null = null;
   private lastHandAnchorsKey = '';
@@ -589,9 +591,30 @@ export class MahjongSceneController {
     this.wallBackInst.instanceMatrix.needsUpdate = true;
   }
 
-  rollGangDice(dice: [number, number]): void {
-    teahouseAudio.playDiceShuffle();
-    this.teahouse.triggerDiceRoll(dice[0], dice[1]);
+  rollGangDice(
+    dice: [number, number],
+    serverSeat?: number,
+    celebratory = false,
+    animId?: number,
+  ): void {
+    if (animId !== undefined) {
+      if (this.lastDiceAnimId === animId) return;
+      this.lastDiceAnimId = animId;
+    }
+    const viewerSeat = this.roomState?.viewerSeat ?? 0;
+    const localSeat =
+      serverSeat !== undefined ? (serverSeat - viewerSeat + 4) % 4 : 0;
+    const pan = localSeat === 1 ? 0.55 : localSeat === 3 ? -0.55 : 0;
+    teahouseAudio.playDiceRitual(pan);
+    this.diceRitualTimers[localSeat] = 1.85;
+    this.seatMoods[localSeat] = { mood: 'happy', until: performance.now() + 3200 };
+    this.teahouse.triggerDiceRoll(dice[0], dice[1], 0.52);
+    if (celebratory && this.animationsEnabled) {
+      const rig = this.seatRigs[localSeat];
+      if (rig) {
+        this.choreographer.startTaunt(`seat:${localSeat}`, 'cheer_confetti', rig.root.position);
+      }
+    }
   }
 
   setMode(mode: 'title' | 'game'): void {
@@ -601,7 +624,8 @@ export class MahjongSceneController {
       this.clearBoardTiles();
       this.updateWallInstances();
       this.boardKey = '';
-      this.lastAnimIdSeen = this.lastDiscardId = -1;
+      this.lastAnimIdSeen = this.lastDiscardId = this.lastDiceAnimId = -1;
+      this.diceRitualTimers = [0, 0, 0, 0];
       this.drawnSlotBar.visible = false;
       this.selectedTileBar.visible = false;
       this.lastDiscardRing.visible = false;
@@ -794,7 +818,7 @@ export class MahjongSceneController {
       this.lastDiscardAt = performance.now();
       const local = toLocal(state.lastDiscard.seat);
       const pan = seatPan(local);
-      this.discardAnimTimers[local] = 0.36;
+      this.discardAnimTimers[local] = 0.76;
       if (this.animationsEnabled) {
         this.spawnParabolicDiscard(local, state.lastDiscard.tile, pan);
       } else {
@@ -809,27 +833,31 @@ export class MahjongSceneController {
       const pan = seatPan(localSeat);
       if (state.lastAnim.type === 'draw') {
         teahouseAudio.playTileSlide(pan);
-        this.drawAnimTimers[localSeat] = 0.52;
+        this.drawAnimTimers[localSeat] = 0.72;
         const slot = state.lastAnim.wallSlots?.[0];
         if (slot !== undefined && this.animationsEnabled) {
           this.spawnParabolicDraw(localSeat, state.lastAnim.tile ?? null, slot);
         }
       } else if (state.lastAnim.type === 'chi') {
         teahouseAudio.playActionCall('chi', pan);
-        this.meldAnimTimers[localSeat] = 0.56;
-        this.seatMoods[localSeat] = { mood: 'happy', until: now + 1800 };
+        this.meldAnimTimers[localSeat] = 0.92;
+        this.seatMoods[localSeat] = { mood: 'happy', until: now + 2200 };
       } else if (state.lastAnim.type === 'peng') {
         teahouseAudio.playActionCall('peng', pan);
-        this.meldAnimTimers[localSeat] = 0.56;
-        this.seatMoods[localSeat] = { mood: 'happy', until: now + 1800 };
+        this.meldAnimTimers[localSeat] = 0.92;
+        this.seatMoods[localSeat] = { mood: 'happy', until: now + 2200 };
         if (state.lastAnim.fromSeat !== undefined) {
           const victim = toLocal(state.lastAnim.fromSeat);
-          this.seatMoods[victim] = { mood: 'alert', until: now + 1900 };
+          this.seatMoods[victim] = { mood: 'alert', until: now + 2200 };
         }
       } else if (state.lastAnim.type === 'gang') {
         teahouseAudio.playActionCall('gang', pan);
-        this.drawAnimTimers[localSeat] = 0.58;
-        this.seatMoods[localSeat] = { mood: 'happy', until: now + 2200 };
+        if (state.lastAnim.dice) {
+          this.rollGangDice(state.lastAnim.dice, state.lastAnim.seat, false, state.lastAnim.id);
+        } else {
+          this.drawAnimTimers[localSeat] = 0.82;
+        }
+        this.seatMoods[localSeat] = { mood: 'happy', until: now + 2600 };
         const slots = state.lastAnim.wallSlots ?? [];
         if (this.animationsEnabled) {
           if (state.lastAnim.dice) this.spawnGangTailDraws(slots);
@@ -837,8 +865,19 @@ export class MahjongSceneController {
             this.spawnParabolicDraw(localSeat, state.players[state.lastAnim.seat].drawnTile, slots[0]);
           }
         }
-      } else if (state.lastAnim.type === 'hu' || state.lastAnim.type === 'qishou') {
-        teahouseAudio.playActionCall(state.lastAnim.type, pan);
+      } else if (state.lastAnim.type === 'qishou') {
+        teahouseAudio.playActionCall('qishou', pan);
+        if (state.lastAnim.dice) {
+          this.rollGangDice(state.lastAnim.dice, state.lastAnim.seat, true, state.lastAnim.id);
+        } else {
+          this.seatMoods[localSeat] = { mood: 'happy', until: now + 3600 };
+          const rig = this.seatRigs[localSeat];
+          if (rig && this.animationsEnabled) {
+            this.choreographer.startTaunt(`seat:${localSeat}`, 'win_spin', rig.root.position);
+          }
+        }
+      } else if (state.lastAnim.type === 'hu') {
+        teahouseAudio.playActionCall('hu', pan);
         this.seatMoods[localSeat] = { mood: 'happy', until: now + 4500 };
         if (state.lastAnim.fromSeat !== undefined) {
           const loserLocal = toLocal(state.lastAnim.fromSeat);
@@ -1414,8 +1453,8 @@ export class MahjongSceneController {
       endRotY: localSeat * (Math.PI / 2),
       arcHeight: 0.32,
       elapsed: 0,
-      delay: 0.06,
-      duration: 0.32,
+      delay: 0.08,
+      duration: 0.42,
       spin: false,
       hiddenTargetMesh: targetMesh,
     });
@@ -1446,8 +1485,8 @@ export class MahjongSceneController {
         endRotY: 0,
         arcHeight: 0.38,
         elapsed: 0,
-        delay: 0.14 + i * 0.08,
-        duration: 0.34,
+        delay: 0.58 + i * 0.12,
+        duration: 0.44,
         spin: false,
         hiddenTargetMesh: target.mesh,
       });
@@ -1488,7 +1527,7 @@ export class MahjongSceneController {
       arcHeight: 0.36,
       elapsed: 0,
       delay: 0,
-      duration: 0.28,
+      duration: 0.46,
       spin: true,
       hiddenTargetMesh: targetMesh,
       revealDiscardRing: Boolean(targetMesh),
@@ -1931,13 +1970,53 @@ export class MahjongSceneController {
 
     this.teahouse.updateDiceRoll(dt);
 
-    // 5. 摸牌、出牌、吃碰自然伸爪动作（相对坐姿 -0.26rad 平滑叠加，结束零跳变）
+    // 5. 猫猫摇骰仪式、摸牌、出牌、吃碰自然伸爪动作（相对坐姿 -0.26rad 平滑叠加，结束零跳变）
     for (let i = 0; i < 4; i++) {
       const rig = this.seatRigs[i];
-      if (this.drawAnimTimers[i] > 0) {
+      if (this.diceRitualTimers[i] > 0) {
+        this.diceRitualTimers[i] = Math.max(0, this.diceRitualTimers[i] - dt);
+        if (rig && !this.choreographer.isSeatBusy(i)) {
+          const total = 1.85;
+          const elapsed = total - this.diceRitualTimers[i];
+          if (elapsed < 0.52) {
+            // 阶段一：双爪捧骰胸前节奏摇晃蓄力
+            const ramp = Math.min(1, elapsed / 0.14);
+            const shake = Math.sin(elapsed * 34) * 0.28 * ramp;
+            rig.torsoGroup.rotation.x = 0.15 * ramp;
+            rig.headGroup.rotation.z = Math.sin(elapsed * 18) * 0.14 * ramp;
+            rig.headGroup.rotation.x = -0.06 * ramp;
+            rig.leftArm.rotation.x = -0.26 - 0.94 * ramp + shake;
+            rig.rightArm.rotation.x = -0.26 - 0.94 * ramp - shake;
+            rig.leftArm.rotation.z = 0.06 - 0.36 * ramp;
+            rig.rightArm.rotation.z = -0.06 + 0.36 * ramp;
+          } else if (elapsed < 1.15) {
+            // 阶段二：双爪优雅前抛骰子入盘
+            const p = (elapsed - 0.52) / 0.63;
+            const fling = Math.sin(p * Math.PI);
+            rig.torsoGroup.rotation.x = 0.15 + 0.16 * fling;
+            rig.headGroup.rotation.x = 0.16 * fling;
+            rig.headGroup.rotation.z = 0;
+            rig.rightArm.rotation.x = -0.26 - 1.32 * fling - 0.35 * (1 - p);
+            rig.leftArm.rotation.x = -0.26 - 0.85 * fling - 0.25 * (1 - p);
+            rig.leftArm.rotation.z = 0.06 + 0.14 * fling;
+            rig.rightArm.rotation.z = -0.06 - 0.14 * fling;
+          } else {
+            // 阶段三：双爪高举轻挥欢呼并柔滑回归待机
+            const p = (elapsed - 1.15) / 0.7;
+            const env = Math.sin(p * Math.PI);
+            const wave = Math.sin(elapsed * 16) * 0.14 * env;
+            rig.torsoGroup.rotation.x = -0.06 * env;
+            rig.headGroup.rotation.x = -0.1 * env;
+            rig.leftArm.rotation.x = -0.26 - 1.24 * env + wave;
+            rig.rightArm.rotation.x = -0.26 - 1.24 * env - wave;
+            rig.leftArm.rotation.z = 0.06 + 0.22 * env;
+            rig.rightArm.rotation.z = -0.06 - 0.22 * env;
+          }
+        }
+      } else if (this.drawAnimTimers[i] > 0) {
         this.drawAnimTimers[i] = Math.max(0, this.drawAnimTimers[i] - dt);
         if (rig && !this.choreographer.isSeatBusy(i)) {
-          const progress = 1 - this.drawAnimTimers[i] / 0.52;
+          const progress = 1 - this.drawAnimTimers[i] / 0.72;
           if (progress < 0.35) {
             const t = Math.sin((progress / 0.35) * (Math.PI / 2));
             rig.torsoGroup.rotation.x = 0.2 * t;
@@ -1961,14 +2040,14 @@ export class MahjongSceneController {
       } else if (this.discardAnimTimers[i] > 0) {
         this.discardAnimTimers[i] = Math.max(0, this.discardAnimTimers[i] - dt);
         if (rig && !this.choreographer.isSeatBusy(i)) {
-          const p = Math.sin((this.discardAnimTimers[i] / 0.36) * Math.PI);
+          const p = Math.sin((this.discardAnimTimers[i] / 0.76) * Math.PI);
           rig.rightArm.rotation.x = -0.26 - 0.98 * p;
           rig.torsoGroup.rotation.x = 0.14 * p;
         }
       } else if (this.meldAnimTimers[i] > 0) {
         this.meldAnimTimers[i] = Math.max(0, this.meldAnimTimers[i] - dt);
         if (rig && !this.choreographer.isSeatBusy(i)) {
-          const p = Math.sin((this.meldAnimTimers[i] / 0.56) * Math.PI);
+          const p = Math.sin((this.meldAnimTimers[i] / 0.92) * Math.PI);
           rig.torsoGroup.rotation.x = 0.15 * p;
           rig.leftArm.rotation.x = -0.26 - 0.86 * p;
           rig.rightArm.rotation.x = -0.26 - 0.86 * p;

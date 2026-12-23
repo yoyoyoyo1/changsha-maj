@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   createShuffledDeck,
   scoreBirds,
+  scoreQishouDice,
+  scoreSiXiDice,
   canKaiShai,
   validateTileConservation,
   evaluateHu,
@@ -160,7 +162,7 @@ test('将将胡 (all 2/5/8 tiles): wins without any standard melds/pairs, with m
   assert.equal(selfWin.canHu, true);
   assert.equal(selfWin.isDaHu, true);
   assert.deepEqual(selfWin.fanNames, ['将将胡']);
-  assert.equal(selfWin.multiplier, 6);
+  assert.equal(selfWin.multiplier, 4);
 
   const catchWinKaMo = evaluateHu(pureNoShape, [], { isSelfDraw: false, kamoMode: true });
   assert.equal(catchWinKaMo.canHu, true);
@@ -186,7 +188,7 @@ test('将将胡 (all 2/5/8 tiles): wins without any standard melds/pairs, with m
   assert.ok(stackWin.fanNames.includes('将将胡'));
   assert.ok(stackWin.fanNames.includes('碰碰胡'));
   assert.ok(stackWin.fanNames.includes('全球人'));
-  assert.equal(stackWin.multiplier, 18);
+  assert.equal(stackWin.multiplier, 12);
 
   // 4. Rejected if even ONE tile in hand or meld is not 2/5/8
   const oneNon258 = [1, 4, 7, 1, 4, 7, 10, 13, 16, 10, 13, 16, 19, 0]; // 1万 (0) breaks 将将胡
@@ -377,6 +379,31 @@ test('calculateDiscardTingOptions 枚举 14 张可听打张并按总余张排序
 
   // 非 14 张手牌返回空
   assert.deepEqual(calculateDiscardTingOptions(hand14.slice(0, 13), [], [], false), []);
+});
+
+test('四喜摇两粒骰子按小胡基础分 1 分与抓鸟方位规则计分', () => {
+  // 0 号位摇出 1+5：两粒均命中本家，三家各翻 2 次（-4），本家 +12
+  assert.deepEqual(scoreSiXiDice(0, [1, 5]).deltas, [12, -4, -4, -4]);
+  // 0 号位摇出 2+3：分别命中下家(1)与对家(2)，各 -2，上家(3) -1，本家 +5
+  assert.deepEqual(scoreSiXiDice(0, [2, 3]).deltas, [5, -2, -2, -1]);
+  // 0 号位摇出 1+2：命中本家(0)与下家(1)，下家双中 -4，对家与上家各中 1 次 -2，本家 +8
+  assert.deepEqual(scoreSiXiDice(0, [1, 2]).deltas, [8, -4, -2, -2]);
+  // 2 号位摇出 4+4：两粒均命中 2 号位的上家(1 号位)，1 号位 -4，其余两家各 -1，2 号位 +6
+  assert.deepEqual(scoreSiXiDice(2, [4, 4]).deltas, [-1, -4, 6, -1]);
+  // 起手胡叠加两项（如板板胡+缺一色，每项基础 1 分 -> base=2），0 号位摇出 2+3 -> +10/-4/-4/-2
+  assert.deepEqual(scoreQishouDice(0, [2, 3], 2).deltas, [10, -4, -4, -2]);
+  // 小胡基础 1 分、大胡基础 4 分
+  const xiaoHu = evaluateHu([0, 1, 2, 9, 10, 11, 18, 19, 20, 12, 13, 14, 4, 4], [], {
+    isSelfDraw: true,
+    kamoMode: false,
+  });
+  assert.equal(xiaoHu.multiplier, 1);
+  const daHu = evaluateHu([0, 1, 2, 9, 10, 11, 18, 19, 20, 12, 13, 14, 4, 4], [], {
+    isSelfDraw: true,
+    kamoMode: false,
+    isGangShangKaiHua: true,
+  });
+  assert.equal(daHu.multiplier, 4);
 });
 
 test('海底七条双鸟，各方位与连中按赢家旋转', () => {

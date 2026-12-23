@@ -4,12 +4,14 @@ import type { LastActionAnim } from '../shared/types';
 type Dialect = 'mandarin' | 'changsha';
 const lines = {
   mandarin: {
-    chi: '吃', peng: '碰', bu: '补张', gang: '杠', hu: '胡了', self: '自摸', catch: '放炮胡',
+    chi: '吃', peng: '碰', bu: '补张', gang: '杠', kaishai: '开杠，摇骰子', hu: '胡了', self: '自摸', catch: '放炮胡',
     sea: '海底捞月', seaPao: '海底炮', flower: '杠上开花', gangPao: '杠上炮', rob: '抢杠胡',
+    sixi: '四喜，摇骰子', qishou: '起手胡，摇骰子', banbanhu: '板板胡，摇骰子', queyise: '缺一色，摇骰子', liuliushun: '六六顺，摇骰子',
   },
   changsha: {
-    chi: '吃哒', peng: '碰哒', bu: '补一张咯', gang: '杠哒', hu: '胡咯', self: '自摸哒', catch: '放炮胡咯',
+    chi: '吃哒', peng: '碰哒', bu: '补一张咯', gang: '杠哒', kaishai: '杠哒，摇骰子咯', hu: '胡咯', self: '自摸哒', catch: '放炮胡咯',
     sea: '海底捞月咯', seaPao: '海底炮哒', flower: '杠上开花咯', gangPao: '杠上炮咯', rob: '抢杠胡哒',
+    sixi: '四喜咯，摇骰子哒', qishou: '起手胡咯，摇骰子哒', banbanhu: '板板胡咯，摇骰子哒', queyise: '缺一色咯，摇骰子哒', liuliushun: '六六顺咯，摇骰子哒',
   },
 };
 type Cue = keyof typeof lines.mandarin | `tile_${number}`;
@@ -29,8 +31,15 @@ export function voiceCues(action: LastActionAnim): Cue[] {
     return tiles.map(t => `tile_${t}` as Cue);
   }
   if (action.type === 'peng' || action.type === 'chi') return [action.type];
-  if (action.type === 'gang') return [action.dice ? 'gang' : 'bu'];
-  if (action.type === 'qishou') return ['hu'];
+  if (action.type === 'gang') return [action.dice ? 'kaishai' : 'bu'];
+  if (action.type === 'qishou') {
+    const label = action.label ?? '';
+    if (label.includes('四喜')) return ['sixi'];
+    if (label.includes('板板胡')) return ['banbanhu'];
+    if (label.includes('缺一色')) return ['queyise'];
+    if (label.includes('六六顺')) return ['liuliushun'];
+    return ['qishou'];
+  }
   if (action.type !== 'hu') return [];
   for (const key of ['sea', 'seaPao', 'flower', 'gangPao', 'rob'] as const) {
     if (action.label?.includes(lines.mandarin[key])) return [key];
@@ -45,6 +54,7 @@ export class VoiceManager {
   private muted = false;
   private current?: HTMLAudioElement;
   private speech?: SpeechSynthesisUtterance;
+  private currentCue?: Cue;
   private queue: { cue: Cue; seat: number }[] = [];
   private recentActionIds: number[] = [];
   private timeout?: ReturnType<typeof setTimeout>;
@@ -76,12 +86,24 @@ export class VoiceManager {
     }
     const isPriority =
       action.type === 'hu' ||
+      action.type === 'qishou' ||
       action.type === 'chi' ||
       action.type === 'peng' ||
       action.type === 'gang';
     if (isPriority) {
-      // 重要操作清掉积压的旧报牌队列，保留前序关键动作call并限制上限防阻塞
+      // 重要操作清掉积压的旧报牌队列；若当前仍在播旧出牌语音则立刻切播，确保动作与语音同步
       this.queue = this.queue.filter((item) => !item.cue.startsWith('tile_'));
+      if (this.currentCue?.startsWith('tile_')) {
+        clearTimeout(this.timeout);
+        const audio = this.current;
+        this.current = undefined;
+        audio?.pause();
+        if (this.speech) {
+          this.speech = undefined;
+          globalThis.speechSynthesis?.cancel();
+        }
+        this.currentCue = undefined;
+      }
     }
     while (this.queue.length >= 3) {
       this.queue.shift();
@@ -96,6 +118,7 @@ export class VoiceManager {
     clearTimeout(this.timeout);
     const audio = this.current;
     this.current = undefined;
+    this.currentCue = undefined;
     audio?.pause();
     if (this.speech) {
       this.speech = undefined;
@@ -107,8 +130,12 @@ export class VoiceManager {
   private next(): void {
     if (this.current || this.speech) return;
     const item = this.queue.shift();
-    if (!item) return;
+    if (!item) {
+      this.currentCue = undefined;
+      return;
+    }
     const { cue, seat } = item;
+    this.currentCue = cue;
     const url = voiceFiles[this.dialect][cue];
     if (!url || typeof Audio === 'undefined') return this.speak(cue, seat);
     const audio = this.current = new Audio(url);
@@ -125,6 +152,7 @@ export class VoiceManager {
       if (this.current !== audio) return;
       clearTimeout(this.timeout);
       this.current = undefined;
+      this.currentCue = undefined;
       this.next();
     };
     this.timeout = setTimeout(fallback, 4500);
@@ -134,7 +162,10 @@ export class VoiceManager {
   /** 按座位调节四种音色，对缺少语音引擎或不回调的浏览器提供兜底。 */
   private speak(cue: Cue, seat: number): void {
     const synth = globalThis.speechSynthesis;
-    if (!synth || typeof SpeechSynthesisUtterance === 'undefined') return this.next();
+    if (!synth || typeof SpeechSynthesisUtterance === 'undefined') {
+      this.currentCue = undefined;
+      return this.next();
+    }
     const line = cue in lines[this.dialect]
       ? lines[this.dialect][cue as keyof typeof lines.mandarin]
       : tileLabel(Number(cue.slice(5)));
@@ -146,6 +177,7 @@ export class VoiceManager {
       if (this.speech !== speech) return;
       clearTimeout(this.timeout);
       this.speech = undefined;
+      this.currentCue = undefined;
       this.next();
     };
     speech.onend = speech.onerror = done;

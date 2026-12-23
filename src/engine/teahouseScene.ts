@@ -20,7 +20,7 @@ export interface TeahouseRefs {
     viewerSeat?: number,
   ) => void;
   setDiceValues: (d1: number, d2: number) => void;
-  triggerDiceRoll: (d1: number, d2: number) => void;
+  triggerDiceRoll: (d1: number, d2: number, delaySec?: number) => void;
   updateDiceRoll: (dt: number) => void;
   updateAtmosphere: (elapsed: number, animated: boolean) => void;
   setShadowsEnabled: (enabled: boolean) => void;
@@ -1350,10 +1350,29 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
   };
 
   const diceRestY = tableTopY + 0.046;
+  const diceGlowMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: 0xffd978,
+      transparent: true,
+      opacity: 0,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    }),
+  );
+  const diceGlowRing = new THREE.Mesh(
+    trackGeo(new THREE.RingGeometry(0.18, 0.27, 36)),
+    diceGlowMat,
+  );
+  diceGlowRing.rotation.x = -Math.PI / 2;
+  diceGlowRing.position.set(0, tableTopY + 0.015, -0.125);
+  diceGlowRing.visible = false;
+  root.add(diceGlowRing);
+
   const diceRollState = {
     active: false,
     elapsed: 0,
-    duration: 0.78,
+    delay: 0,
+    duration: 1.35,
     targetV1: 2,
     targetV2: 5,
   };
@@ -1366,8 +1385,12 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
     const r2 = dieFaceRotations[v2] ?? dieFaceRotations[5];
     d1.position.set(-0.13, diceRestY, -0.125);
     d2.position.set(0.13, diceRestY, -0.125);
+    d1.scale.setScalar(1);
+    d2.scale.setScalar(1);
     d1.rotation.set(r1[0], r1[1] + 0.2, r1[2]);
     d2.rotation.set(r2[0], r2[1] - 0.16, r2[2]);
+    diceGlowRing.visible = false;
+    diceGlowMat.opacity = 0;
   };
 
   return {
@@ -1394,41 +1417,64 @@ export function buildTeahouseScene(scene: THREE.Scene, maxAnisotropy: number): T
       }
       snapDiceToValues(v1, v2);
     },
-    triggerDiceRoll(v1, v2) {
+    triggerDiceRoll(v1, v2, delaySec = 0) {
       diceRollState.active = true;
       diceRollState.elapsed = 0;
+      diceRollState.delay = Math.max(0, delaySec);
       diceRollState.targetV1 = v1;
       diceRollState.targetV2 = v2;
+      diceGlowRing.visible = true;
+      diceGlowMat.opacity = 0.25;
+      diceGlowRing.scale.setScalar(0.82);
     },
     updateDiceRoll(dt) {
       if (!diceRollState.active) return;
       diceRollState.elapsed += dt;
-      const p = Math.min(1, diceRollState.elapsed / diceRollState.duration);
+      if (diceRollState.elapsed < diceRollState.delay) {
+        // 蓄力阶段：骰子在中心盘轻颤并伴随金环呼吸
+        const pre = diceRollState.elapsed / Math.max(0.01, diceRollState.delay);
+        const jitter = Math.sin(diceRollState.elapsed * 42) * 0.012;
+        d1.position.set(-0.13 + jitter, diceRestY + 0.015 * pre, -0.125 - jitter * 0.6);
+        d2.position.set(0.13 - jitter, diceRestY + 0.015 * pre, -0.125 + jitter * 0.6);
+        diceGlowMat.opacity = 0.28 + Math.sin(pre * Math.PI * 3) * 0.16;
+        diceGlowRing.scale.setScalar(0.84 + pre * 0.24);
+        return;
+      }
+
+      const rollElapsed = diceRollState.elapsed - diceRollState.delay;
+      const p = Math.min(1, rollElapsed / diceRollState.duration);
       if (p >= 1) {
         diceRollState.active = false;
         snapDiceToValues(diceRollState.targetV1, diceRollState.targetV2);
         return;
       }
       const bounce =
-        p < 0.65
-          ? Math.sin((p / 0.65) * Math.PI) * 0.26
-          : Math.sin(((p - 0.65) / 0.35) * Math.PI) * 0.08;
-      const spread = Math.sin(p * Math.PI) * 0.055;
-      d1.position.set(-0.13 + spread * 0.5, diceRestY + bounce, -0.125 + spread);
-      d2.position.set(0.13 - spread * 0.5, diceRestY + bounce * 0.92, -0.125 + spread * 0.8);
+        p < 0.56
+          ? Math.sin((p / 0.56) * Math.PI) * 0.34
+          : p < 0.84
+            ? Math.sin(((p - 0.56) / 0.28) * Math.PI) * 0.12
+            : Math.sin(((p - 0.84) / 0.16) * Math.PI) * 0.04;
+      const spread = Math.sin(p * Math.PI) * 0.07;
+      const scalePop = 1 + Math.sin(p * Math.PI) * 0.22;
+      d1.position.set(-0.13 + spread * 0.55, diceRestY + bounce, -0.125 + spread);
+      d2.position.set(0.13 - spread * 0.55, diceRestY + bounce * 0.94, -0.125 + spread * 0.85);
+      d1.scale.setScalar(scalePop);
+      d2.scale.setScalar(scalePop);
+      diceGlowMat.opacity = (1 - p) * 0.55;
+      diceGlowRing.scale.setScalar(1.02 + p * 0.48);
 
       const r1 = dieFaceRotations[diceRollState.targetV1] ?? dieFaceRotations[2];
       const r2 = dieFaceRotations[diceRollState.targetV2] ?? dieFaceRotations[5];
       const spinLeft = (1 - p) * (1 - p);
       d1.rotation.set(
-        r1[0] + spinLeft * Math.PI * 6,
-        r1[1] + 0.2 + spinLeft * Math.PI * 5,
-        r1[2] + spinLeft * Math.PI * 4,
+        r1[0] + spinLeft * Math.PI * 8,
+        r1[1] + 0.2 + spinLeft * Math.PI * 6,
+        r1[2] + spinLeft * Math.PI * 5,
       );
       d2.rotation.set(
-        r2[0] - spinLeft * Math.PI * 5,
-        r2[1] - 0.16 + spinLeft * Math.PI * 6,
-        r2[2] - spinLeft * Math.PI * 4,
+        r2[0] - spinLeft * Math.PI * 7,
+        r2[1] - 0.16 + spinLeft * Math.PI * 8,
+        r2[2] - spinLeft * Math.PI * 5,
       );
     },
     updateAtmosphere(elapsed, animated) {

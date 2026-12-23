@@ -178,6 +178,26 @@ class TeahouseAudioEngine {
     }
   }
 
+  /** 猫猫摇骰仪式音效：先双爪捧骰清脆晃动，随后抛落桌面双弹定格并伴清脆金铃收尾。 */
+  playDiceRitual(pan = 0): void {
+    // 1. 蓄力晃骰声（0.02s ~ 0.46s）
+    for (let i = 0; i < 5; i++) {
+      const t = 0.02 + i * 0.095;
+      this.playNoiseBurst(0.038, 1750 + i * 110, 4.2, 0.14, t, pan * 0.6);
+      this.playTone(720 + (i % 2) * 140, 460, 0.032, 'triangle', 0.08, t, pan * 0.6);
+    }
+    // 2. 抛骰落地连续回弹声（0.56s ~ 1.48s）
+    const bounces = [0.56, 0.78, 0.98, 1.18, 1.38];
+    bounces.forEach((delay, idx) => {
+      const decay = 1 - idx * 0.14;
+      this.playNoiseBurst(0.042, 1400 + idx * 140, 3.6, 0.18 * decay, delay, idx % 2 === 0 ? -0.15 : 0.15);
+      this.playTone(540 + idx * 80, 290, 0.045, 'triangle', 0.11 * decay, delay);
+    });
+    // 3. 落定清脆喜庆尾音
+    this.playTone(880, 1046.5, 0.24, 'triangle', 0.12, 1.45, pan * 0.3);
+    this.playTone(1318.5, 1318.5, 0.28, 'sine', 0.09, 1.54, pan * 0.3);
+  }
+
   playActionCall(kind: 'chi' | 'peng' | 'gang' | 'hu' | 'qishou', pan = 0): void {
     if (kind === 'hu' || kind === 'qishou') {
       const notes = [523.25, 659.25, 783.99, 1046.5, 1318.5];

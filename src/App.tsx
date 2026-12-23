@@ -33,6 +33,9 @@ const SettlementModal = React.lazy(() =>
 const SettingsModal = React.lazy(() =>
   import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal })),
 );
+const PaipuModal = React.lazy(() =>
+  import('./components/PaipuModal').then((m) => ({ default: m.PaipuModal })),
+);
 import { BREED_MAP } from './shared/catBreeds';
 import { DEFAULT_TOTAL_ROUNDS, VALID_TOTAL_ROUNDS } from './shared/matchConfig';
 import { loadGameSettings, saveGameSettings, type GameSettings } from './shared/gameSettings';
@@ -61,6 +64,7 @@ import {
   Trophy,
   Cloud,
   Sliders,
+  ScrollText,
   X,
 } from 'lucide-react';
 
@@ -105,6 +109,7 @@ export default function App() {
   // 弹窗状态
   const [showWorkshop, setShowWorkshop] = useState(false);
   const [showInviteCodes, setShowInviteCodes] = useState(false);
+  const [showPaipuModal, setShowPaipuModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showPauseModal, setShowPauseModal] = useState(false);
   const [fightTarget, setFightTarget] = useState<{
@@ -394,7 +399,9 @@ export default function App() {
         if (type === 'game:action') {
           const action = msg.action as LastActionAnim;
           voiceManager.play(action);
-          if (action.type === 'gang' && action.dice) sceneRef.current?.rollGangDice(action.dice);
+          if ((action.type === 'gang' || action.type === 'qishou') && action.dice) {
+            sceneRef.current?.rollGangDice(action.dice, action.seat, action.type === 'qishou', action.id);
+          }
         } else if (type === 'room:state') {
           if (typeof msg.serverTime === 'number') {
             setServerClockOffsetMs(msg.serverTime - Date.now());
@@ -630,6 +637,7 @@ export default function App() {
       if (e.code === 'Escape') {
         if (e.repeat) return;
         if (showSettingsModal) setShowSettingsModal(false);
+        else if (showPaipuModal) setShowPaipuModal(false);
         else if (showWorkshop) setShowWorkshop(false);
         else if (showInviteCodes) setShowInviteCodes(false);
         else if (fightTarget) setFightTarget(null);
@@ -639,7 +647,7 @@ export default function App() {
         return;
       }
 
-      if (showPauseModal || showSettingsModal || showWorkshop || showInviteCodes || fightTarget || incomingFight) {
+      if (showPauseModal || showSettingsModal || showPaipuModal || showWorkshop || showInviteCodes || fightTarget || incomingFight) {
         return;
       }
       if ((e.code === 'Enter' || e.code === 'Space') && e.repeat) return;
@@ -662,7 +670,8 @@ export default function App() {
         rm.mySelfActions?.canHu ||
         myP.gangRevealTiles?.length ||
         myP.isKaiShaiLocked ||
-        rm.turnPhase === 'haidi'
+        rm.turnPhase === 'haidi' ||
+        rm.turnPhase === 'qishou'
       ) {
         return;
       }
@@ -704,7 +713,7 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showPauseModal, showWorkshop, showInviteCodes, showSettingsModal, fightTarget, incomingFight, sendWs]);
+  }, [showPauseModal, showWorkshop, showPaipuModal, showInviteCodes, showSettingsModal, fightTarget, incomingFight, sendWs]);
 
   const handleStartSinglePlayer = async () => {
     setLobbyError(null);
@@ -975,14 +984,24 @@ export default function App() {
                       <span className="font-num text-[#dfc070]">{user.stats.totalScore}分</span>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setShowWorkshop(true)}
-                    className="th-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap"
-                  >
-                    <Palette className="h-3.5 w-3.5 text-[#dfc070]" />
-                    猫咪工坊
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setShowPaipuModal(true)}
+                      className="th-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap"
+                    >
+                      <ScrollText className="h-3.5 w-3.5 text-[#dfc070]" />
+                      我的牌谱
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowWorkshop(true)}
+                      className="th-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap"
+                    >
+                      <Palette className="h-3.5 w-3.5 text-[#dfc070]" />
+                      猫咪工坊
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
@@ -1297,10 +1316,13 @@ export default function App() {
             <div className="mb-4 space-y-1.5 rounded-lg border border-[#452e1e] bg-[#140c08] p-3 text-left text-[11px] leading-relaxed text-[#d7c3a3]">
               <div className="font-display text-xs font-bold text-[#ecc977]">长沙麻将规则速览</div>
               <div>
-                <strong className="text-[#ffe8b3]">平胡</strong>：须以 2/5/8 作将；卡摸模式下平胡仅允许自摸。
+                <strong className="text-[#ffe8b3]">平胡（小胡）</strong>：基础 1 分，须以 2/5/8 作将；卡摸模式下平胡仅允许自摸。
               </div>
               <div>
-                <strong className="text-[#ffe8b3]">大胡</strong>：将将胡（全 2/5/8 无需成顺刻）、七小对、清一色、碰碰胡、全求人、杠上开花、杠上炮、抢杠胡、海底捞月均无需 2/5/8 作将。
+                <strong className="text-[#ffe8b3]">大胡</strong>：每项基础 4 分，将将胡（全 2/5/8 无需成顺刻）、七小对、清一色、碰碰胡、全求人、杠上开花、杠上炮、抢杠胡、海底捞月均无需 2/5/8 作将。
+              </div>
+              <div>
+                <strong className="text-[#ffe8b3]">起手胡与四喜</strong>：所有起手胡（大四喜、板板胡、缺一色、六六顺）与中途四喜均可自由选择胡或不胡；点击胡才摇两粒骰子按抓鸟规则（每项基础 1 分）即时算分，不点不计分。
               </div>
               <div>
                 <strong className="text-[#ffe8b3]">补张与开骰</strong>：补张从尾墩摸一张可换打；开杠后听牌即可开骰亮 0–4 张，过胡后锁听。
@@ -1318,7 +1340,18 @@ export default function App() {
               >
                 继续牌局
               </button>
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowPauseModal(false);
+                    setShowPaipuModal(true);
+                  }}
+                  className="th-btn-secondary inline-flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold"
+                >
+                  <ScrollText className="h-3.5 w-3.5 text-[#dfc070]" />
+                  我的牌谱
+                </button>
                 <button
                   type="button"
                   onClick={() => {
@@ -1373,6 +1406,16 @@ export default function App() {
             initialConfig={user.catConfig}
             onSave={handleSaveCat}
             onClose={() => setShowWorkshop(false)}
+          />
+        </Suspense>
+      )}
+
+      {/* ==================== 我的牌谱历史复盘弹窗 ==================== */}
+      {showPaipuModal && user && (
+        <Suspense fallback={null}>
+          <PaipuModal
+            backStyle={settings.tileBackStyle}
+            onClose={() => setShowPaipuModal(false)}
           />
         </Suspense>
       )}

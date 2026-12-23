@@ -66,7 +66,13 @@ test('报牌全覆盖，普通话和方言随角色、音量、静音切换，�
     heard.at(-1)?.onend!();
   }
   manager.play({...action, id: seq++, type:'gang',dice:[3,4]});
-  assert.equal(heard.at(-1)?.text,'杠');
+  assert.equal(heard.at(-1)?.text,'开杠，摇骰子');
+  heard.at(-1)?.onend!();
+  manager.play({...action, id: seq++, type:'qishou', label:'大四喜 · 骰子 1+5 · +12分', dice:[1,5]});
+  assert.equal(heard.at(-1)?.text,'四喜，摇骰子');
+  heard.at(-1)?.onend!();
+  manager.play({...action, id: seq++, type:'qishou', label:'起手胡 · 缺一色 · 骰子 2+3 · +5分', dice:[2,3]});
+  assert.equal(heard.at(-1)?.text,'缺一色，摇骰子');
   manager.setDialect(true);
   assert.equal(cancels,1);
   voiceFiles.changsha.peng = '/voices/changsha/peng.wav';
@@ -74,6 +80,9 @@ test('报牌全覆盖，普通话和方言随角色、音量、静音切换，�
   await Promise.resolve();
   assert.deepEqual(files,['/voices/changsha/peng.wav']);
   assert.equal(heard.at(-1)?.text,'碰哒');
+  heard.at(-1)?.onend!();
+  manager.play({...action, id: seq++, type:'qishou', label:'起手胡 · 板板胡 · 骰子 1+2 · +8分', dice:[1,2]});
+  assert.equal(heard.at(-1)?.text,'板板胡咯，摇骰子哒');
   heard.at(-1)?.onend!();
   manager.play({...action, id: seq++, type:'hu',label:'海底捞月'});
   assert.equal(heard.at(-1)?.text,'海底捞月咯');

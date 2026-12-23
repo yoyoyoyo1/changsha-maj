@@ -1,15 +1,17 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { sortTiles } from '../shared/mahjongRules';
 import { CatAvatar } from './CatAvatar';
 import { MahjongBirdTile, MahjongHandSummary, MahjongTile } from './MahjongTile';
 import type {
+  MatchPlayerSummary,
+  MatchSummary,
   Meld,
   RoomStateSnapshot,
   SettlementPlayerSnapshot,
   TileBackStyle,
   WinDetail,
 } from '../shared/types';
-import { Trophy, RotateCw, Home, Crown, Sparkles } from 'lucide-react';
+import { Trophy, RotateCw, Home, Crown, Sparkles, BarChart3, Layers } from 'lucide-react';
 
 interface SettlementModalProps {
   room: RoomStateSnapshot;
@@ -151,6 +153,52 @@ function buildPayoutBreakdown(
   return rows;
 }
 
+function buildFallbackMatchSummary(
+  room: RoomStateSnapshot,
+  snapshots: SettlementPlayerSnapshot[],
+): MatchSummary {
+  const totalRounds = room.settings.totalRounds ?? 4;
+  const raw = snapshots
+    .map((p) => {
+      const startScore = 100;
+      const netDelta = p.finalScore - startScore;
+      const outcome: MatchPlayerSummary['outcome'] =
+        netDelta > 0 ? 'win' : netDelta < 0 ? 'loss' : 'draw';
+      return {
+        seatIndex: p.seatIndex,
+        username: p.username,
+        catConfig: p.catConfig,
+        startScore,
+        finalScore: p.finalScore,
+        netDelta,
+        outcome,
+        winsCount: p.winningTile !== null ? 1 : 0,
+        selfDrawCount: p.roleTag === 'self_draw' ? 1 : 0,
+        daHuCount: p.winningTile !== null && p.basePoints > 1 ? 1 : 0,
+        dianPaoCount: p.roleTag === 'loser' ? 1 : 0,
+        sixiCount: 0,
+        maxSingleWin: Math.max(0, p.scoreDelta),
+      };
+    })
+    .sort((a, b) => b.finalScore - a.finalScore || a.seatIndex - b.seatIndex);
+
+  const players: MatchPlayerSummary[] = raw.map((p, idx) => ({ ...p, rank: idx + 1 }));
+  for (let i = 1; i < players.length; i++) {
+    if (players[i].finalScore === players[i - 1].finalScore) {
+      players[i].rank = players[i - 1].rank;
+    }
+  }
+  const topScore = players[0]?.finalScore ?? 100;
+  return {
+    totalRounds,
+    completedRounds: room.roundNumber,
+    drawRounds: room.settlement?.winSource === 'draw' ? 1 : 0,
+    championSeats: players.filter((p) => p.finalScore === topScore).map((p) => p.seatIndex),
+    players,
+    rounds: [],
+  };
+}
+
 export const SettlementModal: React.FC<SettlementModalProps> = ({
   room,
   myUserId,
@@ -159,14 +207,53 @@ export const SettlementModal: React.FC<SettlementModalProps> = ({
   onReturnLobby,
 }) => {
   const st = room.settlement;
+  const totalRounds = room.settings.totalRounds ?? 4;
+  const isMatchOver = Boolean(st && (st.isMatchOver || room.roundNumber >= totalRounds));
+  const [activeTab, setActiveTab] = useState<'match' | 'round'>(isMatchOver ? 'match' : 'round');
+
+  useEffect(() => {
+    setActiveTab(isMatchOver ? 'match' : 'round');
+  }, [st?.settlementId, isMatchOver]);
+
   if (!st) return null;
 
   const snapshots = buildPlayerSnapshots(room);
   const canRestart = room.isSinglePlayer || room.isWatchAIOnly || room.hostUserId === myUserId;
-  const totalRounds = room.settings.totalRounds ?? 4;
-  const isMatchOver = Boolean(st.isMatchOver || room.roundNumber >= totalRounds);
   const topScore = Math.max(...snapshots.map((p) => p.finalScore));
   const { title, subtitle } = getHeroHeadline(room);
+  const matchSummary = isMatchOver
+    ? st.matchSummary ?? buildFallbackMatchSummary(room, snapshots)
+    : null;
+  const showMatchView = Boolean(isMatchOver && matchSummary && activeTab === 'match');
+
+  const myPlayerSummary =
+    matchSummary && room.viewerRole === 'player'
+      ? matchSummary.players.find((p) => p.seatIndex === room.viewerSeat) ?? null
+      : null;
+  const championNames = matchSummary
+    ? matchSummary.players
+        .filter((p) => matchSummary.championSeats.includes(p.seatIndex))
+        .map((p) => p.catConfig.name)
+        .join('、')
+    : '';
+
+  const matchHeroTitle = myPlayerSummary
+    ? myPlayerSummary.outcome === 'win'
+      ? '本场胜利'
+      : myPlayerSummary.outcome === 'loss'
+        ? '本场惜败'
+        : '本场平局'
+    : `本场 ${totalRounds} 局完赛结算`;
+
+  const matchHeroSubtitle = myPlayerSummary
+    ? `第 ${myPlayerSummary.rank} 名 · ${
+        myPlayerSummary.netDelta > 0
+          ? `净赢 +${myPlayerSummary.netDelta} 分`
+          : myPlayerSummary.netDelta < 0
+            ? `净输 ${myPlayerSummary.netDelta} 分`
+            : '不输不赢 0 分'
+      }（总分 ${myPlayerSummary.finalScore} 分）`
+    : `本场雀神：${championNames}（${topScore} 分）`;
 
   const orderedSnapshots = [...snapshots].sort((a, b) => {
     const aWin = a.winningTile !== null ? 0 : 1;
@@ -182,39 +269,79 @@ export const SettlementModal: React.FC<SettlementModalProps> = ({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/68 p-2 sm:p-3.5">
       <div className="th-panel th-animate-modal flex max-h-[95vh] w-full max-w-5xl flex-col overflow-hidden rounded-xl">
-        {/* 终局总榜条 */}
+        {/* 终局总榜条 + 视图切换 */}
         {isMatchOver && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#d6b262]/45 bg-gradient-to-r from-[#4b1a14] via-[#5e2118] to-[#4b1a14] px-4 py-1.5 text-xs font-bold text-[#ffecc0]">
             <span className="inline-flex items-center gap-1.5">
               <Crown className="h-3.5 w-3.5 text-[#f3ca64]" />
-              本场 {totalRounds} 局终局总榜
+              本场 {totalRounds} 局已打完 · 自动终局结算
             </span>
-            <span className="text-[#ffd875]">
-              本场雀神：
-              {snapshots
-                .filter((p) => p.finalScore === topScore)
-                .map((p) => p.catConfig.name)
-                .join('、')}
-              （{topScore} 分）
-            </span>
+            <div className="inline-flex items-center gap-1 rounded-lg bg-[#240d0a]/80 p-0.5">
+              <button
+                type="button"
+                onClick={() => setActiveTab('match')}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-0.5 text-[11px] font-bold transition-colors ${
+                  showMatchView
+                    ? 'bg-[#e1b85b] text-[#1c1006]'
+                    : 'text-[#e5cfa4] hover:text-white'
+                }`}
+              >
+                <BarChart3 className="h-3 w-3" />
+                整场输赢总榜
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('round')}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-0.5 text-[11px] font-bold transition-colors ${
+                  !showMatchView
+                    ? 'bg-[#e1b85b] text-[#1c1006]'
+                    : 'text-[#e5cfa4] hover:text-white'
+                }`}
+              >
+                <Layers className="h-3 w-3" />
+                末局牌型明细
+              </button>
+            </div>
           </div>
         )}
 
         {/* 精炼结算抬头（留出充裕 padding 保证角标永不裁切） */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#4c3422] bg-[#170e09]/92 px-4 py-2.5 sm:px-5">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-[#e0be6d]/55 bg-[#8a231c] text-[#fae09e] shadow">
-              <Trophy className="h-4 w-4" />
+            <div
+              className={`flex h-9 w-9 items-center justify-center rounded-lg border shadow ${
+                showMatchView && myPlayerSummary?.outcome === 'win'
+                  ? 'border-[#ffe290] bg-gradient-to-b from-[#c78f28] to-[#875810] text-[#fff8df]'
+                  : showMatchView && myPlayerSummary?.outcome === 'loss'
+                    ? 'border-[#b95e55]/70 bg-[#511d1a] text-[#f5b4ac]'
+                    : 'border-[#e0be6d]/55 bg-[#8a231c] text-[#fae09e]'
+              }`}
+            >
+              {showMatchView ? <Crown className="h-4 w-4" /> : <Trophy className="h-4 w-4" />}
             </div>
             <div>
               <h2 className="font-display text-xl font-black tracking-wide text-[#fff4de]">
-                {title}
+                {showMatchView ? matchHeroTitle : title}
               </h2>
-              <div className="text-[11px] text-[#c7b08e]">{subtitle}</div>
+              <div className="text-[11px] text-[#c7b08e]">
+                {showMatchView ? matchHeroSubtitle : subtitle}
+              </div>
             </div>
           </div>
 
-          {hasGangReveal && (
+          {showMatchView && matchSummary && (
+            <div className="flex items-center gap-2 rounded-lg border border-[#c9a45c]/40 bg-[#23150d] px-3 py-1.5 text-xs">
+              <Crown className="h-4 w-4 text-[#f3ca64]" />
+              <div className="leading-tight">
+                <div className="text-[10px] text-[#bfa582]">本场雀神</div>
+                <div className="font-display font-bold text-[#ffe39c]">
+                  {championNames} · {topScore} 分
+                </div>
+              </div>
+            </div>
+          )}
+
+          {!showMatchView && hasGangReveal && (
             <div className="flex flex-wrap items-center gap-2.5 rounded-lg border border-[#c9a45c]/35 bg-[#23150d] px-3 py-1.5">
               <div className="text-right text-[11px] leading-tight">
                 <div className="font-bold text-[#f0cf80]">
@@ -249,7 +376,7 @@ export const SettlementModal: React.FC<SettlementModalProps> = ({
             </div>
           )}
 
-          {!hasGangReveal && isHaiDiRound && st.seaTile !== null && st.seaTile !== undefined && (
+          {!showMatchView && !hasGangReveal && isHaiDiRound && st.seaTile !== null && st.seaTile !== undefined && (
             <div className="flex items-center gap-2.5 rounded-lg border border-[#c9a45c]/45 bg-[#26160e] px-3 py-1.5">
               <div className="text-right text-[11px] leading-tight">
                 <div className="font-bold text-[#f4d487]">海底牌</div>
@@ -269,13 +396,209 @@ export const SettlementModal: React.FC<SettlementModalProps> = ({
           )}
         </div>
 
-        {/* 主体区域：横向紧凑排布，1920×1080 与 1280×720 均可舒展容纳四家牌型 + 抓鸟开奖 + 得分明细 */}
+        {/* 主体区域：终局时默认展示整场输赢总榜，也可一键切看末局牌型 */}
         <div className="teahouse-scroll flex-1 space-y-2 overflow-y-auto px-4 py-2.5 sm:px-5 [@media(max-height:760px)]:space-y-1.5 [@media(max-height:760px)]:py-1.5">
+          {showMatchView && matchSummary ? (
+            <div className="space-y-3">
+              {/* 四家整场输赢总榜 */}
+              <div className="space-y-2">
+                {matchSummary.players.map((p) => {
+                  const isChampion = matchSummary.championSeats.includes(p.seatIndex);
+                  const isMe = room.viewerRole === 'player' && room.viewerSeat === p.seatIndex;
+                  const rankBadgeCls =
+                    p.rank === 1
+                      ? 'border-[#f4d177] bg-gradient-to-b from-[#d39c35] to-[#8c5e14] text-[#1a0f05]'
+                      : p.rank === 2
+                        ? 'border-[#cfd7df]/75 bg-[#46515c] text-[#f3f7fa]'
+                        : p.rank === 3
+                          ? 'border-[#cc8b5a]/75 bg-[#5a351e] text-[#fce7d4]'
+                          : 'border-[#5a4635]/60 bg-[#261b14] text-[#b49c82]';
+                  const outcomeTag =
+                    p.outcome === 'win'
+                      ? { label: '赢', cls: 'border-[#59b680]/65 bg-[#194531] text-[#8ef0b8]' }
+                      : p.outcome === 'loss'
+                        ? { label: '输', cls: 'border-[#c45b51]/65 bg-[#461b18] text-[#ffaca3]' }
+                        : { label: '平', cls: 'border-[#7a6855]/60 bg-[#2c221b] text-[#d6c5ae]' };
+
+                  return (
+                    <div
+                      key={p.seatIndex}
+                      className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 ${
+                        isChampion
+                          ? 'border-[#e5c168]/80 bg-gradient-to-r from-[#3b2110] via-[#2f1a0e] to-[#23140c] shadow-[0_4px_18px_rgba(229,193,104,0.16)]'
+                          : isMe
+                            ? 'border-[#8fb99f]/55 bg-[#1b2019]'
+                            : 'border-[#473020]/80 bg-[#160e09]'
+                      }`}
+                    >
+                      <div className="flex items-center gap-3">
+                        <div
+                          className={`font-num flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border text-sm font-black ${rankBadgeCls}`}
+                        >
+                          {p.rank}
+                        </div>
+                        <CatAvatar cat={p.catConfig} size={36} highlight={isChampion} />
+                        <div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="rounded bg-[#2e1e14] px-1.5 py-0.5 font-display text-[10px] font-bold text-[#d8b468]">
+                              {WIND_NAMES[p.seatIndex]}
+                            </span>
+                            <span className="font-display text-sm font-bold text-[#fff4de]">
+                              {p.catConfig.name}
+                            </span>
+                            {isMe && (
+                              <span className="rounded bg-[#29634b] px-1.5 py-0.5 text-[10px] font-bold leading-none text-[#dcfff0]">
+                                我
+                              </span>
+                            )}
+                            {isChampion && (
+                              <span className="inline-flex items-center gap-0.5 rounded bg-[#cfa24a] px-1.5 py-0.5 text-[10px] font-black leading-none text-[#1a1008]">
+                                <Crown className="h-3 w-3" />
+                                本场雀神
+                              </span>
+                            )}
+                            <span
+                              className={`rounded border px-1.5 py-0.5 text-[10px] font-bold leading-none ${outcomeTag.cls}`}
+                            >
+                              {outcomeTag.label}
+                            </span>
+                          </div>
+
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-[#bfa787]">
+                            <span>胡牌 {p.winsCount} 次</span>
+                            {p.selfDrawCount > 0 && <span>· 自摸 {p.selfDrawCount}</span>}
+                            {p.daHuCount > 0 && (
+                              <span className="text-[#f0cf7b]">· 大胡 {p.daHuCount}</span>
+                            )}
+                            {p.sixiCount > 0 && (
+                              <span className="text-[#f0c078]">· 四喜 {p.sixiCount}</span>
+                            )}
+                            {p.dianPaoCount > 0 && (
+                              <span className="text-[#e78f86]">· 放炮 {p.dianPaoCount}</span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="ml-auto flex items-baseline gap-3 text-right">
+                        <div>
+                          <div
+                            className={`font-num text-2xl font-black leading-none ${
+                              p.netDelta > 0
+                                ? 'text-[#72cf97]'
+                                : p.netDelta < 0
+                                  ? 'text-[#eb786e]'
+                                  : 'text-[#b6a288]'
+                            }`}
+                          >
+                            {p.netDelta > 0 ? `+${p.netDelta}` : p.netDelta}分
+                          </div>
+                          <div className="mt-0.5 font-num text-[11px] text-[#bfa786]">
+                            总分 {p.finalScore}（初 {p.startScore}）
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* 各局得分明细总表 */}
+              {matchSummary.rounds.length > 0 && (
+                <div className="rounded-xl border border-[#4f3623]/80 bg-[#140c08] p-3">
+                  <div className="mb-2 flex items-center justify-between text-xs">
+                    <span className="font-display font-bold text-[#ecc977]">
+                      各局战况明细（共 {matchSummary.completedRounds} 局
+                      {matchSummary.drawRounds > 0 ? ` · 流局 ${matchSummary.drawRounds} 局` : ''}）
+                    </span>
+                    <span className="text-[10px] text-[#a58e71]">每局收支合计等于最终总输赢</span>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full min-w-[460px] border-collapse text-left text-[11px]">
+                      <thead>
+                        <tr className="border-b border-[#3a2618] text-[#b89f7e]">
+                          <th className="py-1 pr-2 font-semibold">局次</th>
+                          <th className="py-1 pr-2 font-semibold">赛果</th>
+                          {[0, 1, 2, 3].map((seatIdx) => (
+                            <th key={seatIdx} className="py-1 px-2 text-right font-semibold">
+                              {snapshots[seatIdx]?.catConfig.name ?? `${WIND_NAMES[seatIdx]}位`}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {matchSummary.rounds.map((r) => {
+                          const winnerText =
+                            r.winSource === 'draw'
+                              ? '荒庄流局'
+                              : `${r.winnerSeats
+                                  .map((s) => snapshots[s]?.catConfig.name ?? `${WIND_NAMES[s]}位`)
+                                  .join('、')} · ${r.fanNames.map(displayFan).join('/')}`;
+                          return (
+                            <tr
+                              key={r.roundNumber}
+                              className="border-b border-[#2b1c12]/80 last:border-b-0"
+                            >
+                              <td className="font-num py-1 pr-2 text-[#cbb492]">
+                                第 {r.roundNumber} 局
+                              </td>
+                              <td className="py-1 pr-2 text-[#ebd9bb]">{winnerText}</td>
+                              {[0, 1, 2, 3].map((seatIdx) => {
+                                const d = r.scoreDeltas[seatIdx];
+                                return (
+                                  <td
+                                    key={seatIdx}
+                                    className={`font-num py-1 px-2 text-right font-bold ${
+                                      d > 0
+                                        ? 'text-[#72cf97]'
+                                        : d < 0
+                                          ? 'text-[#eb786e]'
+                                          : 'text-[#84725d]'
+                                    }`}
+                                  >
+                                    {d > 0 ? `+${d}` : d}
+                                  </td>
+                                );
+                              })}
+                            </tr>
+                          );
+                        })}
+                        <tr className="border-t border-[#5a3f28] bg-[#1d120b] font-bold">
+                          <td className="py-1.5 pr-2 text-[#f0cf7b]" colSpan={2}>
+                            整场净输赢总计
+                          </td>
+                          {[0, 1, 2, 3].map((seatIdx) => {
+                            const ps = matchSummary.players.find((p) => p.seatIndex === seatIdx);
+                            const net = ps?.netDelta ?? 0;
+                            return (
+                              <td
+                                key={seatIdx}
+                                className={`font-num py-1.5 px-2 text-right ${
+                                  net > 0
+                                    ? 'text-[#72cf97]'
+                                    : net < 0
+                                      ? 'text-[#eb786e]'
+                                      : 'text-[#c9b597]'
+                                }`}
+                              >
+                                {net > 0 ? `+${net}` : net}
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <>
           {st.qishouRecords.length > 0 && (
             <div className="flex flex-wrap items-center gap-2.5 rounded-lg border border-[#61452b]/70 bg-[#23150d] px-3 py-1.5 text-xs">
               <span className="inline-flex items-center gap-1 font-bold text-[#ecc977]">
                 <Sparkles className="h-3.5 w-3.5" />
-                起手胡
+                起手/四喜
               </span>
               {st.qishouRecords.map((q, qi) => (
                 <div key={qi} className="flex flex-wrap items-center gap-1.5 text-[#f2dfc0]">
@@ -287,6 +610,17 @@ export const SettlementModal: React.FC<SettlementModalProps> = ({
                       <MahjongTile key={ti} code={t} size="xs" backStyle={backStyle} />
                     ))}
                   </div>
+                  {q.dice && (
+                    <div className="inline-flex items-center gap-1 rounded border border-[#5a3f28] bg-[#180f0a] px-1.5 py-0.5">
+                      <MiniDieSvg value={q.dice[0]} />
+                      <MiniDieSvg value={q.dice[1]} />
+                      {q.scoreDeltas && (
+                        <span className="font-num text-[11px] font-bold text-[#f4d482]">
+                          +{q.scoreDeltas[q.seat]}分
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
@@ -491,16 +825,39 @@ export const SettlementModal: React.FC<SettlementModalProps> = ({
               })}
             </div>
           )}
+            </>
+          )}
         </div>
 
         {/* 底部操作栏 */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#4c3422] bg-[#170e09]/95 px-4 py-2.5 sm:px-5">
           <span className="hidden text-[11px] text-[#9c856b] sm:inline">
-            {st.wins.length > 0
-              ? '抓鸟规则：1/5/9 命中赢家，2/6 下家，3/7 对家，4/8 上家，每中一次翻倍'
-              : '荒庄流局自动顺延下一位庄家'}
+            {showMatchView
+              ? `本场 ${totalRounds} 局已全部完成，点击「再来一场」将重置分数开启新一场`
+              : st.wins.length > 0
+                ? '抓鸟规则：1/5/9 命中赢家，2/6 下家，3/7 对家，4/8 上家，每中一次翻倍'
+                : '荒庄流局自动顺延下一位庄家'}
           </span>
           <div className="ml-auto flex items-center gap-2.5">
+            {isMatchOver && (
+              <button
+                type="button"
+                onClick={() => setActiveTab((cur) => (cur === 'match' ? 'round' : 'match'))}
+                className="th-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold sm:text-sm"
+              >
+                {showMatchView ? (
+                  <>
+                    <Layers className="h-4 w-4" />
+                    末局明细
+                  </>
+                ) : (
+                  <>
+                    <BarChart3 className="h-4 w-4" />
+                    整场总榜
+                  </>
+                )}
+              </button>
+            )}
             <button
               type="button"
               onClick={onReturnLobby}

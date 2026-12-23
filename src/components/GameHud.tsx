@@ -212,7 +212,7 @@ const ReactionCountdownPill: React.FC<{
   return (
     <span
       aria-label={`剩余 ${sec} 秒`}
-      className={`th-pill font-num inline-flex h-[40px] min-w-[44px] items-center justify-center rounded-lg px-2 text-lg font-black max-sm:h-[34px] max-sm:text-sm [@media(max-height:520px)]:h-[34px] [@media(max-height:520px)]:min-w-[36px] [@media(max-height:520px)]:px-1.5 [@media(max-height:520px)]:text-xs ${
+      className={`th-pill font-num inline-flex h-[48px] min-w-[52px] items-center justify-center rounded-xl px-2.5 text-xl font-black max-sm:h-[40px] max-sm:min-w-[44px] max-sm:text-base [@media(max-height:520px)]:h-[38px] [@media(max-height:520px)]:min-w-[40px] [@media(max-height:520px)]:px-1.5 [@media(max-height:520px)]:text-sm ${
         urgent ? 'animate-pulse border-[#e85848]/70 text-[#ff867a]' : 'border-[#dfc070]/45 text-[#f2cd70]'
       }`}
     >
@@ -307,36 +307,36 @@ const ActionToken: React.FC<{
       disabled={disabled}
       title={disabled ? disabledReason : subLabel ? `${label} · ${subLabel}` : label}
       onClick={onClick}
-      className={`th-animate-callout group relative inline-flex items-center justify-center gap-1.5 sm:gap-2 rounded-lg border-[1.5px] transition-transform duration-100 active:scale-95 focus-visible:outline-amber-300 ${shellClass} ${
+      className={`th-animate-callout group relative inline-flex items-center justify-center gap-2 sm:gap-2.5 rounded-xl border-2 transition-transform duration-100 active:scale-95 focus-visible:outline-amber-300 ${shellClass} ${
         disabled ? 'cursor-not-allowed opacity-70' : 'hover:-translate-y-0.5'
       } ${
         isHu
-          ? 'h-[54px] min-w-[96px] px-4 sm:min-w-[104px] sm:px-5 max-sm:h-[40px] max-sm:min-w-[74px] max-sm:px-3 [@media(max-height:520px)]:h-[34px] [@media(max-height:520px)]:min-w-[54px] [@media(max-height:520px)]:px-2'
+          ? 'h-[66px] min-w-[116px] px-5 sm:min-w-[126px] sm:px-6 max-sm:h-[48px] max-sm:min-w-[86px] max-sm:px-3.5 [@media(max-height:520px)]:h-[42px] [@media(max-height:520px)]:min-w-[68px] [@media(max-height:520px)]:px-2.5'
           : isPass
-            ? 'h-[48px] min-w-[64px] px-3 sm:min-w-[68px] sm:px-3.5 max-sm:h-[38px] max-sm:min-w-[50px] max-sm:px-2.5 [@media(max-height:520px)]:h-[34px] [@media(max-height:520px)]:min-w-[42px] [@media(max-height:520px)]:px-2'
-            : 'h-[48px] min-w-[74px] px-2.5 sm:min-w-[82px] sm:px-3.5 max-sm:h-[38px] max-sm:min-w-[58px] max-sm:px-2 [@media(max-height:520px)]:h-[34px] [@media(max-height:520px)]:min-w-[48px] [@media(max-height:520px)]:px-1.5'
+            ? 'h-[56px] min-w-[78px] px-4 sm:min-w-[84px] sm:px-4 max-sm:h-[44px] max-sm:min-w-[60px] max-sm:px-3 [@media(max-height:520px)]:h-[38px] [@media(max-height:520px)]:min-w-[50px] [@media(max-height:520px)]:px-2'
+            : 'h-[62px] min-w-[96px] px-4 sm:min-w-[108px] sm:px-5 max-sm:h-[46px] max-sm:min-w-[72px] max-sm:px-3 [@media(max-height:520px)]:h-[40px] [@media(max-height:520px)]:min-w-[60px] [@media(max-height:520px)]:px-2'
       }`}
     >
       <span
         aria-hidden="true"
-        className={`pointer-events-none absolute inset-[3px] rounded-[5px] border ${innerClass}`}
+        className={`pointer-events-none absolute inset-[3px] rounded-[7px] border ${innerClass}`}
       />
       <div className="relative z-10 flex flex-col items-center justify-center leading-none">
         <span
           className={`inline-flex items-center gap-1 font-display font-black tracking-wider drop-shadow-[0_2px_3px_rgba(0,0,0,0.7)] ${textClass} ${
             isHu
-              ? 'text-2xl max-sm:text-lg [@media(max-height:520px)]:text-lg'
+              ? 'text-3xl max-sm:text-xl [@media(max-height:520px)]:text-lg'
               : isPass
-                ? 'text-lg max-sm:text-sm [@media(max-height:520px)]:text-sm'
-                : 'text-xl max-sm:text-base [@media(max-height:520px)]:text-base'
+                ? 'text-xl max-sm:text-base [@media(max-height:520px)]:text-sm'
+                : 'text-2xl max-sm:text-lg [@media(max-height:520px)]:text-base'
           }`}
         >
-          {disabled && <Lock className="h-3.5 w-3.5 shrink-0 opacity-80" />}
+          {disabled && <Lock className="h-4 w-4 shrink-0 opacity-80" />}
           {label}
         </span>
         {subLabel && (
           <span
-            className={`mt-0.5 max-w-[116px] truncate text-[10px] font-semibold leading-none whitespace-nowrap max-sm:hidden [@media(max-height:520px)]:hidden ${subClass}`}
+            className={`mt-1 max-w-[144px] truncate text-[11px] font-semibold leading-none whitespace-nowrap max-sm:hidden [@media(max-height:520px)]:hidden ${subClass}`}
           >
             {subLabel}
           </span>
@@ -526,12 +526,13 @@ export const GameHud: React.FC<GameHudProps> = ({
       return;
     }
     const id = room.lastAnim.id;
+    const isDiceCallout = Boolean(room.lastAnim.dice || room.lastAnim.type === 'qishou');
     setVisibleAnimId(id);
     const timer = window.setTimeout(() => {
       setVisibleAnimId((cur) => (cur === id ? null : cur));
-    }, 1850);
+    }, isDiceCallout ? 2900 : 1950);
     return () => clearTimeout(timer);
-  }, [room.lastAnim?.id, room.lastAnim?.label, room.lastAnim?.type, room.phase]);
+  }, [room.lastAnim?.id, room.lastAnim?.label, room.lastAnim?.type, room.lastAnim?.dice, room.phase]);
 
   const myPlayer = room.viewerRole === 'player' ? room.players[room.viewerSeat] : null;
   const isMyDiscardTurn =
@@ -689,6 +690,7 @@ export const GameHud: React.FC<GameHudProps> = ({
     room.viewerRole === 'player' &&
       room.phase === 'playing' &&
       (room.myReaction ||
+        (room.turnPhase === 'qishou' && Boolean(room.myQishouTypes?.length)) ||
         (room.turnPhase === 'haidi' && room.currentTurnSeat === room.viewerSeat) ||
         (isMyDiscardTurn &&
           (room.mySelfActions?.canHu ||
@@ -1052,8 +1054,30 @@ export const GameHud: React.FC<GameHudProps> = ({
           room.lastAnim.type !== 'discard' &&
           visibleAnimId === room.lastAnim.id &&
           !hasKaiShaiReveal && (
-            <div className="th-animate-callout absolute left-1/2 top-16 -translate-x-1/2 rounded-lg border border-[#e0be6d]/75 bg-[#6d1c16]/94 px-4 py-1.5 font-display text-base font-bold tracking-wider text-[#fff4dc] shadow-xl">
-              {room.players[room.lastAnim.seat]?.catConfig.name} · {room.lastAnim.label}
+            <div
+              className={`th-animate-callout absolute left-1/2 top-16 flex -translate-x-1/2 items-center gap-2.5 rounded-xl border px-4 py-2 shadow-2xl ${
+                room.lastAnim.dice
+                  ? 'border-[#f4d177] bg-gradient-to-r from-[#5a1912]/96 via-[#7a2419]/96 to-[#5a1912]/96 shadow-[0_0_24px_rgba(244,209,119,0.45)]'
+                  : 'border-[#e0be6d]/75 bg-[#6d1c16]/94'
+              }`}
+            >
+              {room.players[room.lastAnim.seat] && (
+                <CatAvatar
+                  cat={room.players[room.lastAnim.seat].catConfig}
+                  size={room.lastAnim.dice ? 32 : 24}
+                  highlight={Boolean(room.lastAnim.dice)}
+                />
+              )}
+              <span className="font-display text-base font-bold tracking-wider text-[#fff4dc] whitespace-nowrap">
+                {room.players[room.lastAnim.seat]?.catConfig.name} · {room.lastAnim.label}
+              </span>
+              {room.lastAnim.dice && (
+                <div className="flex items-center gap-1 rounded-lg border border-[#f4d177]/60 bg-[#2b100b]/85 px-2 py-1 font-num text-sm font-black text-[#ffe494]">
+                  <span>🎲 {room.lastAnim.dice[0]}</span>
+                  <span className="text-[#cfa458]">+</span>
+                  <span>{room.lastAnim.dice[1]}</span>
+                </div>
+              )}
             </div>
           )}
 
@@ -1168,7 +1192,29 @@ export const GameHud: React.FC<GameHudProps> = ({
               : ''
           }`}
         >
-          <div className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-2 sm:gap-2.5 max-sm:gap-1.5 [@media(max-height:520px)]:gap-1">
+          <div className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-2.5 sm:gap-3 max-sm:gap-2 [@media(max-height:520px)]:gap-1.5">
+            {room.turnPhase === 'qishou' && room.myQishouTypes && room.myQishouTypes.length > 0 && (
+              <>
+                <ActionToken
+                  label="起手胡"
+                  subLabel={`${room.myQishouTypes.join('·')} · 摇骰`}
+                  tone="hu"
+                  onClick={() => onSelfAction('qishou_hu')}
+                />
+                <ActionToken
+                  label="不胡"
+                  subLabel="放弃起手胡"
+                  tone="pass"
+                  onClick={() => onSelfAction('pass')}
+                />
+                <ReactionCountdownPill
+                  deadline={room.turnDeadline}
+                  durationSec={room.turnDurationSec}
+                  clockOffsetMs={serverClockOffsetMs}
+                />
+              </>
+            )}
+
             {room.turnPhase === 'haidi' && room.currentTurnSeat === room.viewerSeat && (
               <>
                 <ActionToken
@@ -1235,7 +1281,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                 {room.mySelfActions.canMidwaySiXi && (
                   <ActionToken
                     label="四喜"
-                    subLabel="中途四喜 +6"
+                    subLabel="摇骰算分"
                     tone="sixi"
                     onClick={() => onSelfAction('midway_sixi')}
                   />
@@ -1245,18 +1291,18 @@ export const GameHud: React.FC<GameHudProps> = ({
 
             {room.myReaction && (
               <>
-                <div className="th-panel flex h-[48px] items-center gap-2 rounded-lg px-2.5 [@media(max-height:520px)]:h-[38px] [@media(max-height:520px)]:px-1.5">
+                <div className="th-panel flex h-[62px] items-center gap-2.5 rounded-xl px-3 max-sm:h-[46px] max-sm:px-2 [@media(max-height:520px)]:h-[40px] [@media(max-height:520px)]:px-2">
                   <MahjongTile
                     code={room.myReaction.discardedTile}
-                    size="xs"
+                    size="sm"
                     backStyle={tileBackStyle}
                     highlighted
                   />
                   <div className="text-left leading-tight [@media(max-height:520px)]:hidden">
-                    <div className="text-[10px] text-[#bfa786]">
+                    <div className="text-[11px] text-[#bfa786]">
                       {room.players[room.myReaction.fromSeat]?.catConfig.name}打出
                     </div>
-                    <div className="font-display text-xs font-bold text-[#f7e5be]">
+                    <div className="font-display text-sm font-bold text-[#f7e5be]">
                       {tileLabel(room.myReaction.discardedTile)}
                     </div>
                   </div>

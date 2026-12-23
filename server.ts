@@ -352,6 +352,24 @@ export async function createAppServer(options: AppServerOptions = {}) {
     res.json({ code: created, codes: store.getAllInviteCodes() });
   });
 
+  app.get('/api/paipu', requireAuth, (req: express.Request & { user?: UserProfile }, res) => {
+    res.json({ records: store.getUserPaipuList(req.user!.id) });
+  });
+
+  app.delete('/api/paipu/:id', requireAuth, (req: express.Request & { user?: UserProfile }, res) => {
+    const id = String(req.params.id ?? '').trim();
+    if (!id) {
+      res.status(400).json({ error: '缺少牌谱编号' });
+      return;
+    }
+    const deleted = store.deleteUserPaipu(req.user!.id, id);
+    if (!deleted) {
+      res.status(404).json({ error: '牌谱不存在或无权删除' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
   app.post('/api/rooms', requireAuth, (req: express.Request & { user?: UserProfile }, res) => {
     const { isSinglePlayer, isWatchAIOnly, settings } = req.body ?? {};
     const room = rm.createRoom(req.user!, {

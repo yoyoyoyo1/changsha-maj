@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import { RoomManager } from './roomManager.ts';
 import { createDefaultCatConfig } from '../src/shared/catBreeds.ts';
 import { createShuffledDeck, isTing } from '../src/shared/mahjongRules.ts';
-import type { UserProfile } from '../src/shared/types.ts';
+import type { PaipuRecord, UserProfile } from '../src/shared/types.ts';
 
 const ready = [0,0,0,9,10,11,18,19,20,13,14,4,4];
 const catchHand = [1,2,3,6,7,8,9,10,11,22,23,7,7];
@@ -88,7 +88,7 @@ test('开骰者选择过，杠上炮一炮双响，共用一张弃牌且总分�
   manager.handlePlayerReaction(code,'test-3','pass');
   assert.deepEqual(room.settlement?.wins.map(w => w.winnerSeat),[1,2]);
   assert.ok(room.settlement?.wins.every(w => w.fanNames.includes('杠上炮')));
-  assert.deepEqual(room.settlement?.scoreDeltas,[-12,6,6,0]);
+  assert.deepEqual(room.settlement?.scoreDeltas,[-8,4,4,0]);
   assert.ok(manager.auditRoomTileConservation(room).valid);
 });
 
@@ -243,15 +243,15 @@ test('真人操作超时按过处理，自摸回到出牌阶段，开骰过胡�
   normal.room.seats[0].hand = [...ready];
   normal.room.seats[0].drawnTile = 15;
   normal.manager['beginDiscardPhase'](normal.room);
-  t.mock.timers.tick(15500);
+  t.mock.timers.tick(15800);
   assert.equal(normal.view(0).mySelfActions?.canHu, false);
   assert.equal(normal.room.seats[0].drawnTile, 15);
   const { manager, room, code } = gangFixture(t, [21,15,16,17]);
   manager.handlePlayerSelfAction(code, host.id, 'kai_shai', 0);
-  t.mock.timers.tick(15500);
+  t.mock.timers.tick(15800);
   assert.equal(room.seats[0].isKaiShaiLocked, true);
   assert.equal(room.turnPhase, 'react');
-  t.mock.timers.tick(10500);
+  t.mock.timers.tick(10800);
   assert.equal(room.currentTurnSeat, 1);
   assert.equal(room.settlement, null);
 });
@@ -300,8 +300,15 @@ test('固定随机序列运行五十局，逐步核对牌数、槽位、分数�
       assert.equal(new Set(room.wallSlots).size, room.wall.length);
       for (const seat of room.seats) {
         const n = seat.hand.length + 3 * seat.melds.length + Number(seat.drawnTile !== null);
-        assert.equal(n, (room.turnPhase === 'discard' && room.currentTurnSeat === seat.seatIndex &&
-          !seat.gangRevealTiles.length) || room.pendingBuGang?.seat === seat.seatIndex ? 14 : 13);
+        assert.equal(
+          n,
+          (room.turnPhase === 'discard' && room.currentTurnSeat === seat.seatIndex &&
+            !seat.gangRevealTiles.length) ||
+            (room.turnPhase === 'qishou' && seat.seatIndex === room.dealerSeat) ||
+            room.pendingBuGang?.seat === seat.seatIndex
+            ? 14
+            : 13,
+        );
       }
       t.mock.timers.tick(700);
     }
@@ -331,7 +338,7 @@ test('真实轮转回到开骰者后，摸到非胡牌自动打出，仍保留�
   assert.equal(room.seats[0].drawnTile,5);
   manager.handlePlayerDiscard(code,host.id,9);
   assert.equal(room.seats[0].drawnTile,5);
-  t.mock.timers.tick(800);
+  t.mock.timers.tick(1200);
   assert.equal(room.seats[0].discards.at(-1),5);
   assert.deepEqual(room.seats[0].hand,oldHand);
   assert.ok(room.seats[0].isKaiShaiLocked);
@@ -350,7 +357,7 @@ test('海底未胡自动打出，禁止换牌和吃碰，无人胡则流局', t 
   manager.handlePlayerSelfAction(code,'test-1','haidi');
   manager.handlePlayerDiscard(code,'test-1',9);
   assert.equal(room.seats[1].drawnTile,6);
-  t.mock.timers.tick(800);
+  t.mock.timers.tick(1200);
   assert.deepEqual(room.seats[1].discards,[6]);
   assert.equal(room.settlement?.winnerSeat,null);
   assert.equal(room.settlement?.winSource,'draw');
@@ -396,34 +403,225 @@ test('结算牌局快照独立不可变，分离胡牌张且记录副露与海�
   assert.equal(JSON.stringify(st.playerSnapshots),snapBefore);
 });
 
-test('起手胡与中途四喜即时得分完整计入结算 scoreDeltas 及流局结算', t => {
-  const { manager, room, code } = fixture(t);
-  // 模拟开局 0 号位已申报起手胡 +6（106, 98, 98, 98），本局初始分均为 100
+test('四喜须主动点击触发并摇两粒骰子按抓鸟计分，不点不计分，且完整记入结算', t => {
+  const { manager, room, code, view } = fixture(t);
   room.roundStartScores = [100, 100, 100, 100];
-  room.seats[0].score = 106;
-  room.seats[1].score = 98;
-  room.seats[2].score = 98;
-  room.seats[3].score = 98;
-  room.qishouRecords.push({ seat: 0, types: ['大四喜'], tiles: [0, 0, 0, 0] });
 
-  // 1 号位申报中途四喜 +6（scores: [104, 104, 96, 96]）
+  // 0 号位有四张同牌但不点四喜直接出牌 -> 不计算任何四喜分
+  room.currentTurnSeat = 0;
+  room.seats[0].hand = [0, 0, 0, 9, 10, 11, 18, 19, 20, 4, 4, 2, 3];
+  room.seats[0].drawnTile = 0;
+  assert.equal(view(0).mySelfActions?.canMidwaySiXi, true);
+  manager.handlePlayerDiscard(code, host.id, 3);
+  assert.deepEqual(room.seats.map((s) => s.score), [100, 100, 100, 100]);
+  assert.equal(room.qishouRecords.length, 0);
+
+  // 1 号位持有四张七万，主动点击四喜并固定骰子为 [1, 2]（命中本家 1 与下家 2）
+  // 2 号位双中 -4，3 号位与 0 号位各中 1 次 -2，1 号位 +8
+  room.turnPhase = 'discard';
   room.currentTurnSeat = 1;
   room.seats[1].hand = [6, 6, 6, 9, 10, 11, 18, 19, 20, 4, 4, 2, 3];
   room.seats[1].drawnTile = 6;
+  let rollIdx = 0;
+  t.mock.method(crypto, 'randomInt', () => (rollIdx++ === 0 ? 1 : 2));
+  assert.equal(view(1).mySelfActions?.canMidwaySiXi, true);
   manager.handlePlayerSelfAction(code, 'test-1', 'midway_sixi');
-  assert.deepEqual(room.seats.map((s) => s.score), [104, 104, 96, 96]);
-  assert.equal(room.qishouRecords.length, 2);
+  assert.deepEqual(room.seats.map((s) => s.score), [98, 108, 96, 98]);
+  assert.equal(room.qishouRecords.length, 1);
+  assert.deepEqual(room.qishouRecords[0].tiles, [6, 6, 6, 6]);
+  assert.deepEqual(room.qishouRecords[0].dice, [1, 2]);
+  assert.deepEqual(room.qishouRecords[0].scoreDeltas, [-2, 8, -4, -2]);
+  // 同一组四张不可重复点击四喜
+  assert.equal(view(1).mySelfActions?.canMidwaySiXi, false);
+  manager.handlePlayerSelfAction(code, 'test-1', 'midway_sixi');
+  assert.deepEqual(room.seats.map((s) => s.score), [98, 108, 96, 98]);
 
-  // 随后流局，结算仍应完整记录起手/四喜总变化 [4, 4, -4, -4]
+  // 随后流局，结算仍应完整记录四喜摇骰总变化 [-2, 8, -4, -2]
   room.wall = [25];
   room.wallSlots = [107];
   manager['finalizeDrawRound'](room);
   assert.ok(room.settlement);
-  assert.deepEqual(room.settlement.scoreDeltas, [4, 4, -4, -4]);
+  assert.deepEqual(room.settlement.scoreDeltas, [-2, 8, -4, -2]);
   assert.deepEqual(room.settlement.winScoreDeltas, [0, 0, 0, 0]);
-  assert.deepEqual(room.settlement.bonusScoreDeltas, [4, 4, -4, -4]);
-  assert.equal(room.settlement.playerSnapshots![1].bonusDelta, 4);
-  assert.equal(room.settlement.playerSnapshots![1].scoreDelta, 4);
+  assert.deepEqual(room.settlement.bonusScoreDeltas, [-2, 8, -4, -2]);
+  assert.deepEqual(room.settlement.qishouRecords[0].dice, [1, 2]);
+  assert.equal(room.settlement.playerSnapshots![1].bonusDelta, 8);
+  assert.equal(room.settlement.playerSnapshots![1].scoreDelta, 8);
+});
+
+test('打完开局设定的局数后自动生成终局总账（排名/输赢/战绩/各局明细），再来一场重置', t => {
+  const { manager, room, code } = fixture(t);
+  room.settings.totalRounds = 4;
+  room.roundNumber = 0;
+
+  // 连续打完 4 局：前 3 局不触发终局总账，第 4 局自动生成 matchSummary
+  for (let r = 1; r <= 4; r++) {
+    room.phase = 'round_end';
+    manager.requestStartMatch(code, host.id);
+    assert.equal(room.roundNumber, r);
+    // 消除随机发牌自带的起手胡与天胡干扰，保证四局剧本确定可验证
+    if (room.turnPhase === 'qishou') {
+      room.qishouQueue = [];
+      room.currentTurnSeat = room.dealerSeat;
+      manager['beginDiscardPhase'](room);
+    }
+    room.qishouRecords = [];
+    for (let i = 0; i < 4; i++) {
+      room.seats[i].score = room.roundStartScores[i];
+      room.seats[i].hadFirstTurn = true;
+      room.seats[i].hand = [...loose];
+      room.seats[i].drawnTile = null;
+    }
+
+    if (r === 1) {
+      // 第 1 局：0 号位平胡自摸（1 分，0 鸟 -> +3 / -1 / -1 / -1）
+      room.currentTurnSeat = 0;
+      room.seats[0].hand = [...ready];
+      room.seats[0].drawnTile = 15;
+      manager.handlePlayerSelfAction(code, host.id, 'hu');
+      assert.equal(room.settlement?.isMatchOver, false);
+      assert.equal(room.settlement?.matchSummary, undefined);
+    } else if (r === 2) {
+      // 第 2 局：1 号位荒庄流局前先点击四喜（骰子 [1, 5] -> 1 号位 +12，其余各 -4）
+      room.currentTurnSeat = 1;
+      room.seats[1].hand = [6, 6, 6, 9, 10, 11, 18, 19, 20, 4, 4, 2, 3];
+      room.seats[1].drawnTile = 6;
+      let idx = 0;
+      const diceMock = t.mock.method(crypto, 'randomInt', () => (idx++ === 0 ? 1 : 5));
+      manager.handlePlayerSelfAction(code, 'test-1', 'midway_sixi');
+      diceMock.mock.restore();
+      manager['finalizeDrawRound'](room);
+      assert.equal(room.settlement?.isMatchOver, false);
+      assert.equal(room.settlement?.matchSummary, undefined);
+    } else if (r === 3) {
+      // 第 3 局：0 号位放炮给 2 号位清一色大胡（基础 4 分 -> 0 号位 -4，2 号位 +4）
+      room.currentTurnSeat = 0;
+      room.seats[0].drawnTile = 5;
+      room.seats[2].hand = [0, 1, 2, 3, 4, 6, 7, 8, 3, 4, 5, 1, 1];
+      manager.handlePlayerDiscard(code, host.id, 5);
+      manager.handlePlayerReaction(code, 'test-2', 'hu');
+      assert.equal(room.settlement?.isMatchOver, false);
+      assert.equal(room.settlement?.matchSummary, undefined);
+    } else {
+      // 第 4 局（终局）：流局收尾 -> 自动生成终局输赢总账
+      manager['finalizeDrawRound'](room);
+      assert.equal(room.settlement?.isMatchOver, true);
+      const summary = room.settlement?.matchSummary;
+      assert.ok(summary);
+      assert.equal(summary.totalRounds, 4);
+      assert.equal(summary.completedRounds, 4);
+      assert.equal(summary.drawRounds, 2);
+      assert.equal(summary.rounds.length, 4);
+      // 最终净输赢：0 号位 (+3-4-4=-5, 输), 1 号位 (-1+12=+11, 赢), 2 号位 (-1-4+4=-1, 输), 3 号位 (-1-4=-5, 输)
+      assert.deepEqual(summary.championSeats, [1]);
+      assert.equal(summary.players[0].seatIndex, 1);
+      assert.equal(summary.players[0].rank, 1);
+      assert.equal(summary.players[0].netDelta, 11);
+      assert.equal(summary.players[0].outcome, 'win');
+      assert.equal(summary.players[0].sixiCount, 1);
+      const p2 = summary.players.find((p) => p.seatIndex === 2)!;
+      assert.equal(p2.rank, 2);
+      assert.equal(p2.daHuCount, 1);
+      assert.equal(p2.outcome, 'loss');
+      const p0 = summary.players.find((p) => p.seatIndex === 0)!;
+      const p3 = summary.players.find((p) => p.seatIndex === 3)!;
+      assert.equal(p0.rank, 3);
+      assert.equal(p3.rank, 3); // 同分并列第 3 名
+      assert.equal(p0.dianPaoCount, 1);
+      assert.equal(summary.players.reduce((sum, p) => sum + p.netDelta, 0), 0);
+    }
+  }
+
+  // 点击「再来一场」后局数、局初基准分和总榜历史重置
+  manager.requestStartMatch(code, host.id);
+  assert.equal(room.roundNumber, 1);
+  assert.deepEqual(room.roundStartScores, [100, 100, 100, 100]);
+  assert.deepEqual(room.matchStartScores, [100, 100, 100, 100]);
+  assert.equal(room.matchRoundHistory.length, 0);
+});
+
+test('每局结束自动为真人玩家保存完整牌谱（含起手牌、终局快照与行牌流水）', t => {
+  const saved: PaipuRecord[] = [];
+  const manager = new RoomManager({
+    recordRoundStats: () => {},
+    recordFightStat: () => {},
+    savePaipuRecord: (rec) => saved.push(rec),
+  });
+  t.after(() => manager.destroy());
+
+  const room = manager.createRoom(host, { isSinglePlayer: true, settings: { birdCount: 0, totalRounds: 4 } });
+  manager.requestStartMatch(room.roomCode, host.id);
+  // 固定起手后，记录出牌并触发 0 号位自摸胡牌
+  room.qishouRecords = [];
+  for (let i = 0; i < 4; i++) {
+    room.seats[i].score = 100;
+    room.seats[i].hadFirstTurn = true;
+  }
+  room.seats[0].hand = [...ready];
+  room.seats[0].drawnTile = 25;
+  room.currentTurnSeat = 0;
+  room.turnPhase = 'discard';
+  manager.handlePlayerDiscard(room.roomCode, host.id, 25);
+
+  room.turnPhase = 'discard';
+  room.currentTurnSeat = 0;
+  room.seats[0].hand = [...ready];
+  room.seats[0].drawnTile = 15;
+  manager.handlePlayerSelfAction(room.roomCode, host.id, 'hu');
+
+  // 仅真人座位（0 号位）保存牌谱，AI 座位不入库
+  assert.equal(saved.length, 1);
+  const rec = saved[0];
+  assert.equal(rec.userId, host.id);
+  assert.equal(rec.mySeat, 0);
+  assert.equal(rec.myOutcome, 'win');
+  assert.equal(rec.myScoreDelta, 3);
+  assert.equal(rec.openingHands.length, 4);
+  assert.equal(rec.playerSnapshots.length, 4);
+  assert.ok(rec.actions.some((a) => a.type === 'discard' && a.tile === 25));
+  assert.ok(rec.actions.some((a) => a.type === 'hu' && a.tile === 15));
+});
+
+test('所有起手胡均可选择胡或不胡：点不胡不摇骰不计分，点胡才摇两粒骰子按抓鸟计分', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { manager, room, code, view } = fixture(t);
+  room.roundStartScores = [100, 100, 100, 100];
+  room.dealerSeat = 0;
+
+  // 0 号位缺一色，1 号位板板胡：依次进入起手胡询问队列
+  room.seats[0].hand = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+  room.seats[0].drawnTile = 13;
+  room.seats[1].hand = [0, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18];
+  room.seats[1].drawnTile = null;
+  room.qishouQueue = [
+    { seat: 0, types: ['缺一色'] },
+    { seat: 1, types: ['板板胡'] },
+  ];
+  manager['askQishou'](room);
+
+  // 0 号位看到起手胡选项并点「不胡（pass）」-> 不摇骰、不算分，立刻轮到 1 号位
+  assert.equal(room.turnPhase, 'qishou');
+  assert.deepEqual(view(0).myQishouTypes, ['缺一色']);
+  manager.handlePlayerSelfAction(code, host.id, 'pass');
+  assert.deepEqual(room.seats.map((s) => s.score), [100, 100, 100, 100]);
+  assert.equal(room.qishouRecords.length, 0);
+
+  // 1 号位看到板板胡并点击「起手胡（qishou_hu）」-> 摇两粒骰子 [2, 3] 按抓鸟计分
+  assert.equal(room.turnPhase, 'qishou');
+  assert.deepEqual(view(1).myQishouTypes, ['板板胡']);
+  let rollIdx = 0;
+  t.mock.method(crypto, 'randomInt', () => (rollIdx++ === 0 ? 2 : 3));
+  manager.handlePlayerSelfAction(code, 'test-1', 'qishou_hu');
+  // 1 号位摇出 2(下家2号位) 与 3(对家3号位)：2号位 -2，3号位 -2，0号位 -1，1号位 +5
+  assert.deepEqual(room.seats.map((s) => s.score), [99, 105, 98, 98]);
+  assert.equal(room.qishouRecords.length, 1);
+  assert.deepEqual(room.qishouRecords[0].dice, [2, 3]);
+  assert.equal(view(1).myQishouTypes, null);
+
+  // 摇骰动画缓冲（2200ms）结束后自动进入庄家（0 号位）出牌阶段
+  t.mock.timers.tick(2250);
+  assert.equal(room.turnPhase, 'discard');
+  assert.equal(room.currentTurnSeat, 0);
 });
 
 test('托管真人拥有自摸或点炮胡机会时保留完整倒计时，绝不被提前自动过胡', t => {

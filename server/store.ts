@@ -5,6 +5,7 @@ import { createDefaultCatConfig, normalizeCatConfig } from '../src/shared/catBre
 import type {
   CatConfig,
   InviteCodeInfo,
+  PaipuRecord,
   UserProfile,
   UserStats,
 } from '../src/shared/types.ts';
@@ -32,7 +33,10 @@ interface StoreData {
   users: StoredUser[];
   inviteCodes: InviteCodeInfo[];
   sessions: StoredSession[];
+  paipuRecords?: PaipuRecord[];
 }
+
+const MAX_PAIPU_PER_USER = 50;
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const STORE_PATH = path.join(DATA_DIR, 'teahouse-store.json');
@@ -87,6 +91,8 @@ export class TeahouseStore {
     data.sessions = (data.sessions ?? []).filter((s) => s.expiresAt > now);
     const activeIds = new Set(data.sessions.map((s) => s.userId));
     data.users = data.users.filter((u) => !u.isGuest || activeIds.has(u.id));
+    const survivingUsers = new Set(data.users.map((u) => u.id));
+    data.paipuRecords = (data.paipuRecords ?? []).filter((r) => survivingUsers.has(r.userId));
   }
 
   private load(): StoreData {
@@ -117,6 +123,7 @@ export class TeahouseStore {
       users: [],
       inviteCodes: PRESET_CODES.map((code) => ({ code, used: false, isPreset: true })),
       sessions: [],
+      paipuRecords: [],
     };
     this.data = initial;
     this.save();
@@ -389,6 +396,34 @@ export class TeahouseStore {
     if (type === 'started') user.stats.fightsStarted += 1;
     else user.stats.parriesWon += 1;
     this.save();
+  }
+
+  savePaipuRecord(record: PaipuRecord): void {
+    if (!this.data.users.some((u) => u.id === record.userId)) return;
+    const list = this.data.paipuRecords ?? [];
+    const deduped = list.filter((r) => !(r.userId === record.userId && r.id === record.id));
+    deduped.unshift(record);
+    let userCount = 0;
+    this.data.paipuRecords = deduped.filter((r) => {
+      if (r.userId !== record.userId) return true;
+      userCount += 1;
+      return userCount <= MAX_PAIPU_PER_USER;
+    });
+    this.save();
+  }
+
+  getUserPaipuList(userId: string, limit = MAX_PAIPU_PER_USER): PaipuRecord[] {
+    const list = this.data.paipuRecords ?? [];
+    return list.filter((r) => r.userId === userId).slice(0, Math.max(1, limit));
+  }
+
+  deleteUserPaipu(userId: string, recordId: string): boolean {
+    const list = this.data.paipuRecords ?? [];
+    const before = list.length;
+    this.data.paipuRecords = list.filter((r) => !(r.userId === userId && r.id === recordId));
+    if (this.data.paipuRecords.length === before) return false;
+    this.save();
+    return true;
   }
 }
 
