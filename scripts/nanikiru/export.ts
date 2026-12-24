@@ -9,15 +9,15 @@ import { chooseGen0 } from '../../src/mahjong-core/ai/gen0.ts';
 import { ACTION_COUNT, ACTION_ID, ACTION_SPACE_VERSION, RuleAdapter, decodeAction } from '../../src/mahjong-core/engine/RuleAdapter.ts';
 import { auditState } from '../../src/mahjong-core/engine/state.ts';
 import {
-  CHANNELS, CHANNELS_V2, CHANNELS_V3,
-  FEATURE_VERSION, FEATURE_VERSION_V2, FEATURE_VERSION_V3,
-  PUBLIC_BYTES, PUBLIC_BYTES_V2, PUBLIC_BYTES_V3, PHASES,
-  packPublic, packPublicV2, packPublicV3,
-  unpackPublic, unpackPublicV2, unpackPublicV3,
+  CHANNELS, CHANNELS_V2, CHANNELS_V3, CHANNELS_V4,
+  FEATURE_VERSION, FEATURE_VERSION_V2, FEATURE_VERSION_V3, FEATURE_VERSION_V4,
+  ORACLE_BYTES, ORACLE_BYTES_V4,
+  PUBLIC_BYTES, PUBLIC_BYTES_V2, PUBLIC_BYTES_V3, PUBLIC_BYTES_V4, PHASES,
+  packOracleRow, packPublic, packPublicV2, packPublicV3, packPublicV4,
+  unpackPublic, unpackPublicV2, unpackPublicV3, unpackPublicV4,
 } from '../../src/mahjong-core/features/encoder.ts';
 import { buildSuitTable, SuitTable, TABLE_BYTES, verifySuitTable } from '../../src/mahjong-core/lookup/suitTable.ts';
 
-const ORACLE_BYTES = 116;
 const shardGames = 1250;
 
 interface Shard {
@@ -31,7 +31,7 @@ interface Job {
   directory: string;
   oracle: boolean;
   resume: boolean;
-  featureVersion: 1 | 2 | 3;
+  featureVersion: 1 | 2 | 3 | 4;
   birdCounts: (0 | 2 | 4 | 6)[];
   teacher: string;
   shards: Shard[];
@@ -49,23 +49,13 @@ function digest(bytes: Buffer) {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
-/** 仅供后续 Critic，前三行是其他座位的暗手，第四行是余墙分布。 */
-function packOracle(game: RuleAdapter, seat: number, row: Buffer) {
-  const state = game.getOracleState();
-  row.fill(0, 6);
-  for (let k = 1; k < 4; k++) {
-    const p = state.seats[(seat + k) % 4];
-    const start = 8 + (k - 1) * 27;
-    for (const t of p.hand) row[start+t]++;
-    if (p.drawnTile !== null) row[start+p.drawnTile]++;
-    for (const meld of p.melds) if (meld.type === 'an_gang') row[start+meld.tiles[0]] |= 8;
-  }
-  for (const t of state.wall) row[89+t]++;
-}
-
 /** 只缓存当前分片，按玩家行动前的视角编码，结算后统一回填本人净收益。 */
 function exportShard(job: Job, part: Shard, table: SuitTable) {
-  const rowBytes = job.featureVersion === 3 ? PUBLIC_BYTES_V3 : job.featureVersion === 2 ? PUBLIC_BYTES_V2 : PUBLIC_BYTES;
+  const rowBytes =
+    job.featureVersion === 4 ? PUBLIC_BYTES_V4 :
+    job.featureVersion === 3 ? PUBLIC_BYTES_V3 :
+    job.featureVersion === 2 ? PUBLIC_BYTES_V2 : PUBLIC_BYTES;
+  const oracleBytes = job.featureVersion === 4 ? ORACLE_BYTES_V4 : ORACLE_BYTES;
   const name = part.split + '-' + part.seed;
   const meta = join(job.directory, 'progress', name + '.json');
   if (job.resume && existsSync(meta)) {
@@ -79,7 +69,7 @@ function exportShard(job: Job, part: Shard, table: SuitTable) {
   const game = new RuleAdapter(0, {}, table);
   const records: Buffer[] = [], hidden: Buffer[] = [];
   const rows = Buffer.alloc(rowBytes * 256);
-  const secret = Buffer.alloc(ORACLE_BYTES * 256);
+  const secret = Buffer.alloc(oracleBytes * 256);
   const actions = Array<number>(ACTION_COUNT).fill(0);
   let samples = 0, forced = 0;
   for (let i = 0; i < part.games; i++) {
@@ -95,7 +85,8 @@ function exportShard(job: Job, part: Shard, table: SuitTable) {
       const style = (seed + seat) % 5;
       const id = chooseGen0(view, table, style);
       const row = rows.subarray(step * rowBytes, (step + 1) * rowBytes);
-      if (job.featureVersion === 3) packPublicV3(view, table, row);
+      if (job.featureVersion === 4) packPublicV4(view, table, row);
+      else if (job.featureVersion === 3) packPublicV3(view, table, row);
       else if (job.featureVersion === 2) packPublicV2(view, table, row);
       else packPublic(view, table, row);
       row.writeUInt32LE(seed, 0);
@@ -104,9 +95,9 @@ function exportShard(job: Job, part: Shard, table: SuitTable) {
       row[6] = id;
       row[7] = style;
       if (job.oracle) {
-        const other = secret.subarray(step * ORACLE_BYTES, (step+1) * ORACLE_BYTES);
+        const other = secret.subarray(step * oracleBytes, (step + 1) * oracleBytes);
         row.copy(other, 0, 0, 6);
-        packOracle(game, seat, other);
+        packOracleRow(game.peekOracleState(), seat, other, table, job.featureVersion === 4);
       }
       game.step(decodeAction(view, id));
       actions[id]++;
@@ -121,7 +112,7 @@ function exportShard(job: Job, part: Shard, table: SuitTable) {
       rows.writeInt32LE(end.result!.scoreDeltas[rows[pos+5]], pos+8);
     }
     records.push(Buffer.from(rows.subarray(0, step * rowBytes)));
-    if (job.oracle) hidden.push(Buffer.from(secret.subarray(0, step * ORACLE_BYTES)));
+    if (job.oracle) hidden.push(Buffer.from(secret.subarray(0, step * oracleBytes)));
     samples += step;
   }
 
@@ -130,6 +121,7 @@ function exportShard(job: Job, part: Shard, table: SuitTable) {
   // 用每片首行校准跨语言特征，防止公开特征与训练解码器发生偏移。
   const firstRow = records[0].subarray(0, rowBytes);
   const check =
+    job.featureVersion === 4 ? unpackPublicV4(firstRow) :
     job.featureVersion === 3 ? unpackPublicV3(firstRow) :
     job.featureVersion === 2 ? unpackPublicV2(firstRow) : unpackPublic(firstRow);
   const parity = { x: Array.from(check.features), mask: Array.from(check.legal_action_mask) };
@@ -153,7 +145,8 @@ async function main() {
   assert.ok(Number.isInteger(first) && first >= 0 && Number.isInteger(games) && games >= 2 && first + games <= 2**32);
   assert.ok(Number.isInteger(workers) && workers >= 1 && workers <= availableParallelism());
   const oracle = !flags.includes('--no-oracle');
-  const featureVersion: 1 | 2 | 3 =
+  const featureVersion: 1 | 2 | 3 | 4 =
+    flags.includes('--v4') || flags.includes('--feature-version=4') ? 4 :
     flags.includes('--v3') || flags.includes('--feature-version=3') ? 3 :
     flags.includes('--v2') || flags.includes('--feature-version=2') ? 2 : 1;
   const birdsArg = flags.find(v => v.startsWith('--birds='))?.slice(8);
@@ -161,8 +154,8 @@ async function main() {
     ? birdsArg.split(',').map(s => Number(s.trim()) as 0 | 2 | 4 | 6)
     : featureVersion >= 2 ? [0, 2, 4, 6] : [4];
   assert.ok(birdCounts.length > 0 && birdCounts.every(b => b === 0 || b === 2 || b === 4 || b === 6), '--birds 只支持 0,2,4,6');
-  const teacher = featureVersion === 3 ? 'm13-gen0-v3' : 'm13-gen0-v1';
-  const tag = featureVersion === 3 ? 'v3-' : featureVersion === 2 ? 'v2-' : '';
+  const teacher = featureVersion === 4 ? 'm13-gen0-v4' : featureVersion === 3 ? 'm13-gen0-v3' : 'm13-gen0-v1';
+  const tag = featureVersion === 4 ? 'v4-' : featureVersion === 3 ? 'v3-' : featureVersion === 2 ? 'v2-' : '';
   const directory = 'build/nanikiru/m15-' + tag + games + '-' + first + (oracle ? '' : '-public');
   for (const folder of ['actor', 'progress', ...(oracle ? ['oracle'] : [])]) mkdirSync(join(directory, folder), { recursive: true });
   const trainGames = games - Math.max(1, Math.floor(games / 20));
@@ -203,18 +196,33 @@ async function main() {
   }
   const common = {
     teacher, first, games, trainGames,
-    featureVersion: featureVersion === 3 ? FEATURE_VERSION_V3 : featureVersion === 2 ? FEATURE_VERSION_V2 : FEATURE_VERSION,
+    featureVersion:
+      featureVersion === 4 ? FEATURE_VERSION_V4 :
+      featureVersion === 3 ? FEATURE_VERSION_V3 :
+      featureVersion === 2 ? FEATURE_VERSION_V2 : FEATURE_VERSION,
     actionVersion: ACTION_SPACE_VERSION,
   };
   const manifest = {
     ...common,
-    channels: featureVersion === 3 ? CHANNELS_V3 : featureVersion === 2 ? CHANNELS_V2 : CHANNELS,
+    channels:
+      featureVersion === 4 ? CHANNELS_V4 :
+      featureVersion === 3 ? CHANNELS_V3 :
+      featureVersion === 2 ? CHANNELS_V2 : CHANNELS,
     tiles: 27, actionCount: ACTION_COUNT, actionIds: ACTION_ID, phases: PHASES,
-    rowBytes: featureVersion === 3 ? PUBLIC_BYTES_V3 : featureVersion === 2 ? PUBLIC_BYTES_V2 : PUBLIC_BYTES,
+    rowBytes:
+      featureVersion === 4 ? PUBLIC_BYTES_V4 :
+      featureVersion === 3 ? PUBLIC_BYTES_V3 :
+      featureVersion === 2 ? PUBLIC_BYTES_V2 : PUBLIC_BYTES,
     stats, shards: actor,
   };
+  const oracleRowBytes = featureVersion === 4 ? ORACLE_BYTES_V4 : ORACLE_BYTES;
   save(join(directory, 'manifest.json'), JSON.stringify(manifest) + '\n');
-  if (oracle) save(join(directory, 'oracle.json'), JSON.stringify({ ...common, rowBytes: ORACLE_BYTES, shards: secret }) + '\n');
+  if (oracle) {
+    save(
+      join(directory, 'oracle.json'),
+      JSON.stringify({ ...common, rowBytes: oracleRowBytes, oracleChannels: featureVersion === 4 ? 19 : 16, shards: secret }) + '\n',
+    );
+  }
   console.log(directory, '训练', stats.train, '验证', stats.valid, '动作覆盖', stats.actions.filter(Boolean).length);
 }
 

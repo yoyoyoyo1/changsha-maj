@@ -27,6 +27,39 @@ export interface RoundResult {
   nextDealerSeat: number;
 }
 
+export interface DiscardHistoryEntry {
+  seat: number;
+  tile: TileCode;
+  tedashi: boolean;
+  /** true 表示紧跟在吃/碰副露之后当巡打出的第一张舍牌，用于捕捉鸣牌节奏与听口指向。 */
+  afterMeld: boolean;
+}
+
+/** 汇总某座位通过起手胡/中途四喜公开亮出过的牌（同牌码跨多次亮牌按最大张数合并，最多 4 张）。 */
+export function collectSeatRevealedTiles(records: readonly QishouHuClaim[], seatIndex: number): TileCode[] {
+  const maxCounts = new Uint8Array(27);
+  let any = false;
+  for (const rec of records) {
+    if (rec.seat !== seatIndex || !rec.tiles.length) continue;
+    const cur = new Uint8Array(27);
+    for (const t of rec.tiles) {
+      if (t >= 0 && t < 27 && cur[t] < 4) cur[t]++;
+    }
+    for (let t = 0; t < 27; t++) {
+      if (cur[t] > maxCounts[t]) {
+        maxCounts[t] = cur[t];
+        any = true;
+      }
+    }
+  }
+  if (!any) return [];
+  const out: TileCode[] = [];
+  for (let t = 0; t < 27; t++) {
+    for (let n = 0; n < maxCounts[t]; n++) out.push(t);
+  }
+  return out;
+}
+
 export interface SeatState extends RuleSeat {
   score: number;
   qishouDeclared: string[];
@@ -45,6 +78,8 @@ export interface OracleState extends RuleContext {
   currentTurnSeat: number;
   qishouQueue: { seat: number; types: string[] }[];
   qishouRecords: QishouHuClaim[];
+  /** 全局跨家弃牌时序（按落河先后记录，即使被吃碰杠也保留历史顺序以供读河）。 */
+  discardHistory: DiscardHistoryEntry[];
   seaQueue: number[];
   lastDiscard: { seat: number; tile: number; tiles: number[]; dice?: Dice } | null;
   pendingBuGang: { seat: number; tile: number; kaiShai: boolean } | null;
@@ -95,7 +130,7 @@ export function openRound(seed: number, options: RoundOptions): OracleState {
   return {
     rng: random.rng, settings, dealerSeat, dice, startScores, seats, wall: deal.wall, wallSlots,
     turnPhase: qishouQueue.length ? 'qishou' : 'discard', currentTurnSeat: qishouQueue[0]?.seat ?? dealerSeat,
-    qishouQueue, qishouRecords: [], seaQueue: [], passedSelfHu: false, lastDiscard: null, pendingBuGang: null,
+    qishouQueue, qishouRecords: [], discardHistory: [], seaQueue: [], passedSelfHu: false, lastDiscard: null, pendingBuGang: null,
     pendingReactions: new Map(), submittedReactions: new Map(), result: null,
   };
 }

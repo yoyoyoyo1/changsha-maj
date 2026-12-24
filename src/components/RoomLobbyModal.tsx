@@ -247,6 +247,32 @@ export const RoomLobbyModal: React.FC<RoomLobbyModalProps> = ({
                 );
               })}
             </div>
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[#2e1e13]/80 pt-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-[#e6c37a]">AI 深度思考</span>
+                <span className="text-[11px] text-[#9b8366]">
+                  关键局面自动蒙特卡洛多世界推演（普通巡目仍秒出）
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={!isHost || currentAIProfile === 'rule'}
+                onClick={() =>
+                  onUpdateSettings({ aiThinkingMode: !room.settings.aiThinkingMode })
+                }
+                className={`rounded px-2.5 py-1 text-xs font-bold transition-colors disabled:cursor-not-allowed disabled:opacity-55 ${
+                  room.settings.aiThinkingMode && currentAIProfile !== 'rule'
+                    ? 'bg-[#c99b44] text-[#1a1008]'
+                    : 'bg-[#26180f] text-[#bca585] hover:bg-[#382417]'
+                }`}
+              >
+                {currentAIProfile === 'rule'
+                  ? '仅神经网 AI 可用'
+                  : room.settings.aiThinkingMode
+                    ? '蒙特卡洛长考 · 开启'
+                    : '极速直觉 · 关闭'}
+              </button>
+            </div>
           </div>
         </div>
 

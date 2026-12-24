@@ -27,8 +27,10 @@ import type {
   TauntId,
   TileBackStyle,
   TileCode,
+  TileReadingRadar,
 } from '../shared/types';
 import {
+  Activity,
   Camera,
   Volume2,
   VolumeX,
@@ -43,6 +45,7 @@ import {
   Pause,
   Sliders,
   Lightbulb,
+  Sparkles,
   Hand,
   Lock,
   X,
@@ -566,33 +569,64 @@ export const GameHud: React.FC<GameHudProps> = ({
   const [discard, setDiscard] = useState<RoomStateSnapshot['lastDiscard']>(null);
   const [visibleAnimId, setVisibleAnimId] = useState<number | null>(null);
   const [nnAdvice, setNnAdvice] = useState<AIAdviceResult | null>(null);
-  const [nnAdviceLoading, setNnAdviceLoading] = useState(false);
+  const [nnAdviceLoadingMode, setNnAdviceLoadingMode] = useState<'fast' | 'mc' | null>(null);
+  const nnAdviceLoading = nnAdviceLoadingMode !== null;
   const [nnAdviceError, setNnAdviceError] = useState<string | null>(null);
   const [nnAdviceDismissedTurn, setNnAdviceDismissedTurn] = useState<number | null>(null);
+  const [tileRadar, setTileRadar] = useState<TileReadingRadar | null>(null);
+  const [tileRadarLoading, setTileRadarLoading] = useState(false);
 
   useEffect(() => {
     setNnAdvice(null);
     setNnAdviceError(null);
-    setNnAdviceLoading(false);
+    setNnAdviceLoadingMode(null);
     setNnAdviceDismissedTurn(null);
+    setTileRadar(null);
+    setTileRadarLoading(false);
   }, [room.turnId, room.turnPhase, room.phase, room.roomCode]);
 
-  const handleRequestNNAdvice = useCallback(async () => {
+  const handleRequestNNAdvice = useCallback(
+    async (deep = false) => {
+      const reqTurnId = room.turnId;
+      setNnAdviceDismissedTurn(null);
+      setNnAdviceLoadingMode(deep ? 'mc' : 'fast');
+      setNnAdviceError(null);
+      try {
+        const res = await api.getRoomAIAdvice(room.roomCode, deep);
+        if (res.advice.turnId === reqTurnId) {
+          setNnAdvice(res.advice);
+          if (res.advice.radar) {
+            setTileRadar(res.advice.radar);
+          }
+        }
+      } catch (err) {
+        setNnAdviceError(err instanceof Error ? err.message : '获取 AI 一选失败');
+      } finally {
+        setNnAdviceLoadingMode(null);
+      }
+    },
+    [room.roomCode, room.turnId],
+  );
+
+  const handleRequestTileRadar = useCallback(async () => {
+    if (tileRadar && tileRadar.turnId === room.turnId) {
+      setTileRadar(null);
+      return;
+    }
     const reqTurnId = room.turnId;
-    setNnAdviceDismissedTurn(null);
-    setNnAdviceLoading(true);
+    setTileRadarLoading(true);
     setNnAdviceError(null);
     try {
-      const res = await api.getRoomAIAdvice(room.roomCode);
-      if (res.advice.turnId === reqTurnId) {
-        setNnAdvice(res.advice);
+      const res = await api.getRoomTileRadar(room.roomCode);
+      if (res.radar.turnId === reqTurnId) {
+        setTileRadar(res.radar);
       }
     } catch (err) {
-      setNnAdviceError(err instanceof Error ? err.message : '获取 AI 一选失败');
+      setNnAdviceError(err instanceof Error ? err.message : '获取读牌雷达失败');
     } finally {
-      setNnAdviceLoading(false);
+      setTileRadarLoading(false);
     }
-  }, [room.roomCode, room.turnId]);
+  }, [room.roomCode, room.turnId, tileRadar]);
   const [showTauntWheel, setShowTauntWheel] = useState(false);
   const [showTingPopover, setShowTingPopover] = useState(false);
   const [showCamMenu, setShowCamMenu] = useState(false);
@@ -727,6 +761,8 @@ export const GameHud: React.FC<GameHudProps> = ({
 
   const activeNNAdvice =
     nnAdvice && nnAdvice.turnId === room.turnId && room.phase === 'playing' ? nnAdvice : null;
+  const activeTileRadar =
+    tileRadar && tileRadar.turnId === room.turnId && room.phase === 'playing' ? tileRadar : null;
   const nnTop1 = activeNNAdvice?.candidates[0] ?? null;
 
   const canRequestNNAdvice = Boolean(
@@ -907,6 +943,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                 <span className="hidden text-[#6f5840] sm:inline">·</span>
                 <span className="hidden font-semibold text-[#8ee6bd] whitespace-nowrap sm:inline">
                   {getAIProfileShortLabel(room.settings.aiProfile)}
+                  {room.settings.aiThinkingMode && room.settings.aiProfile !== 'rule' ? ' · MC' : ''}
                 </span>
               </>
             )}
@@ -1454,9 +1491,98 @@ export const GameHud: React.FC<GameHudProps> = ({
               : ''
           }`}
         >
-          {/* 神经网络 AI 一选浮层（展示 Top-3 推荐概率与本局预期净分） */}
+          {/* 三家读牌雷达浮层（100% 无透视公开视角多世界推演：听牌率、牌型倾向与高危听口） */}
+          {activeTileRadar && (
+            <div className="pointer-events-auto mb-1 w-[min(calc(100vw-24px),410px)] rounded-xl border border-[#63b3ed]/75 bg-[#0c1b29]/95 px-3 py-2 shadow-[0_8px_24px_rgba(0,0,0,0.58)] backdrop-blur-sm">
+              <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px]">
+                <div className="flex items-center gap-1.5">
+                  <span className="rounded bg-[#1a4b78] px-1.5 py-0.5 text-[10px] font-black text-[#e0f2ff]">
+                    读牌雷达
+                  </span>
+                  <span className="font-num text-[10px] text-[#8ec5ef]">
+                    {activeTileRadar.worlds} 组无透视推演 · {activeTileRadar.radarMs}ms
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTileRadar(null)}
+                  className="text-[11px] text-[#8ab4d8] hover:text-white"
+                  aria-label="收起读牌雷达"
+                >
+                  ✕
+                </button>
+              </div>
+              <div className="space-y-1">
+                {activeTileRadar.opponents.map((opp) => {
+                  const player = room.players[opp.seatIndex];
+                  const tenpaiPct = Math.round(opp.tenpaiProb * 100);
+                  const threatCls =
+                    opp.threatLevel === 'high'
+                      ? 'border-[#f87171]/70 bg-[#3b1518]/85 text-[#fecaca]'
+                      : opp.threatLevel === 'medium'
+                        ? 'border-[#fbbf24]/60 bg-[#35250e]/85 text-[#fde68a]'
+                        : 'border-[#335775]/60 bg-[#112639]/80 text-[#bfdbfe]';
+                  return (
+                    <div
+                      key={opp.seatIndex}
+                      className={`flex flex-wrap items-center justify-between gap-1.5 rounded-lg border px-2 py-1 text-[11px] ${threatCls}`}
+                    >
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-bold">{opp.relLabel}</span>
+                        <span className="max-w-[74px] truncate text-[10px] opacity-80">
+                          {player?.catConfig.name ?? ''}
+                        </span>
+                        <span className="rounded bg-black/25 px-1 py-0.5 text-[10px]">
+                          {opp.styleTag}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 font-num text-[10px]">
+                        <span className="font-bold">听 {tenpaiPct}%</span>
+                        {opp.topWaits.length > 0 ? (
+                          <span className="opacity-90">
+                            防 {opp.topWaits.map((w) => w.label).join(' ')}
+                          </span>
+                        ) : (
+                          <span className="opacity-65">暂未成型</span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+              {activeTileRadar.dangerHandTiles.length > 0 && (
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5 border-t border-[#244462]/80 pt-1.5 text-[10px]">
+                  <span className="text-[#8ec5ef]">手牌预警:</span>
+                  {activeTileRadar.dangerHandTiles.map((ht) => (
+                    <button
+                      key={ht.tile}
+                      type="button"
+                      onClick={() => selectDiscardOptionTile(ht.tile)}
+                      className={`rounded px-1.5 py-0.5 font-num font-bold ${
+                        ht.level === 'danger'
+                          ? 'bg-[#7f1d1d]/90 text-[#fecaca]'
+                          : ht.level === 'warn'
+                            ? 'bg-[#78350f]/90 text-[#fde68a]'
+                            : 'bg-[#1e3a5f]/80 text-[#bfdbfe]'
+                      }`}
+                    >
+                      {ht.label} {Math.round(ht.risk * 100)}%
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 神经网络 AI 一选 / MC 深度思考浮层（展示 Top-3 推荐概率、预期净分与模拟放铳率） */}
           {(activeNNAdvice || nnAdviceError) && (
-            <div className="pointer-events-auto mb-1 w-[min(calc(100vw-24px),360px)] rounded-xl border border-[#5ed8a5]/75 bg-[#0f241b]/94 px-3 py-2 shadow-[0_8px_24px_rgba(0,0,0,0.55)] backdrop-blur-sm">
+            <div
+              className={`pointer-events-auto mb-1 w-[min(calc(100vw-24px),392px)] rounded-xl border px-3 py-2 shadow-[0_8px_24px_rgba(0,0,0,0.55)] backdrop-blur-sm ${
+                activeNNAdvice?.mode === 'mc'
+                  ? 'border-[#f0c56e]/80 bg-[#1e150b]/95'
+                  : 'border-[#5ed8a5]/75 bg-[#0f241b]/94'
+              }`}
+            >
               {nnAdviceError ? (
                 <div className="flex items-center justify-between gap-2 text-[11px] text-[#ffb8ae]">
                   <span>{nnAdviceError}</span>
@@ -1474,11 +1600,28 @@ export const GameHud: React.FC<GameHudProps> = ({
               ) : activeNNAdvice ? (
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between gap-2 text-[11px]">
-                    <div className="flex items-center gap-1.5">
-                      <span className="rounded bg-[#1a6849] px-1.5 py-0.5 text-[10px] font-black text-[#e6fff4]">
-                        AI 一选
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-black ${
+                          activeNNAdvice.mode === 'mc'
+                            ? 'bg-[#8f5b14] text-[#fff2cf]'
+                            : 'bg-[#1a6849] text-[#e6fff4]'
+                        }`}
+                      >
+                        {activeNNAdvice.mode === 'mc' ? 'MC 深度思考' : 'AI 一选'}
                       </span>
-                      <span className="text-[10px] text-[#98d8bd]">{activeNNAdvice.modelName}</span>
+                      <span
+                        className={`text-[10px] ${
+                          activeNNAdvice.mode === 'mc' ? 'text-[#e3c38a]' : 'text-[#98d8bd]'
+                        }`}
+                      >
+                        {activeNNAdvice.modelName}
+                      </span>
+                      {activeNNAdvice.mode === 'mc' && activeNNAdvice.simulations ? (
+                        <span className="font-num text-[10px] text-[#c7a976]">
+                          {activeNNAdvice.simulations} 局 · {activeNNAdvice.searchMs ?? 0}ms
+                        </span>
+                      ) : null}
                     </div>
                     <div className="flex items-center gap-2">
                       <span
@@ -1510,6 +1653,9 @@ export const GameHud: React.FC<GameHudProps> = ({
                     {activeNNAdvice.candidates.map((cand, idx) => {
                       const pct = Math.round(cand.prob * 100);
                       const isDiscard = cand.actionType === 'discard' && cand.tile !== undefined;
+                      const isMC = activeNNAdvice.mode === 'mc' && cand.mcValue !== undefined;
+                      const dealInPct = Math.round((cand.mcDealInRate ?? 0) * 100);
+                      const winPct = Math.round((cand.mcWinRate ?? 0) * 100);
                       return (
                         <button
                           key={cand.id}
@@ -1519,33 +1665,67 @@ export const GameHud: React.FC<GameHudProps> = ({
                               selectDiscardOptionTile(cand.tile);
                             }
                           }}
-                          className={`group flex w-full items-center gap-2 rounded-lg border px-2 py-1 text-left transition-colors ${
+                          className={`group flex w-full flex-col gap-1 rounded-lg border px-2 py-1 text-left transition-colors ${
                             idx === 0
-                              ? 'border-[#6ee7b7]/70 bg-[#153c2b]/90 text-[#ecfff6]'
-                              : 'border-[#2b5241]/60 bg-[#102b20]/70 text-[#c6e4d6] hover:border-[#4c8f73]'
+                              ? isMC
+                                ? 'border-[#f0c56e]/75 bg-[#38250e]/90 text-[#fff5dc]'
+                                : 'border-[#6ee7b7]/70 bg-[#153c2b]/90 text-[#ecfff6]'
+                              : isMC
+                                ? 'border-[#5c411d]/65 bg-[#24180b]/75 text-[#e6d2ae] hover:border-[#b5873e]'
+                                : 'border-[#2b5241]/60 bg-[#102b20]/70 text-[#c6e4d6] hover:border-[#4c8f73]'
                           }`}
                         >
-                          <span
-                            className={`font-num w-4 text-[10px] font-black ${
-                              idx === 0 ? 'text-[#8cf0c3]' : 'text-[#7ea996]'
-                            }`}
-                          >
-                            #{idx + 1}
-                          </span>
-                          <span className="min-w-[84px] text-xs font-bold">{cand.label}</span>
-                          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[#0a1a13]">
-                            <div
-                              className={`h-full rounded-full ${
+                          <div className="flex w-full items-center gap-2">
+                            <span
+                              className={`font-num w-4 text-[10px] font-black ${
                                 idx === 0
-                                  ? 'bg-gradient-to-r from-[#34d399] to-[#a7f3d0]'
-                                  : 'bg-[#4f8f75]'
+                                  ? isMC
+                                    ? 'text-[#ffd884]'
+                                    : 'text-[#8cf0c3]'
+                                  : isMC
+                                    ? 'text-[#b59462]'
+                                    : 'text-[#7ea996]'
                               }`}
-                              style={{ width: `${Math.max(4, pct)}%` }}
-                            />
+                            >
+                              #{idx + 1}
+                            </span>
+                            <span className="min-w-[84px] text-xs font-bold">{cand.label}</span>
+                            <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[#0a1a13]">
+                              <div
+                                className={`h-full rounded-full ${
+                                  idx === 0
+                                    ? isMC
+                                      ? 'bg-gradient-to-r from-[#d99b32] to-[#ffe19c]'
+                                      : 'bg-gradient-to-r from-[#34d399] to-[#a7f3d0]'
+                                    : isMC
+                                      ? 'bg-[#946b2f]'
+                                      : 'bg-[#4f8f75]'
+                                }`}
+                                style={{ width: `${Math.max(4, pct)}%` }}
+                              />
+                            </div>
+                            <span className="font-num w-9 text-right text-[11px] font-bold">
+                              {pct}%
+                            </span>
                           </div>
-                          <span className="font-num w-9 text-right text-[11px] font-bold">
-                            {pct}%
-                          </span>
+                          {isMC && (
+                            <div className="flex items-center justify-end gap-2 pl-6 font-num text-[10px]">
+                              <span
+                                className={
+                                  (cand.mcValue ?? 0) >= 0 ? 'text-[#8cf0c3]' : 'text-[#ff9c90]'
+                                }
+                              >
+                                推演 {(cand.mcValue ?? 0) >= 0 ? '+' : ''}
+                                {(cand.mcValue ?? 0).toFixed(1)} 分
+                              </span>
+                              {winPct > 0 && (
+                                <span className="text-[#8ef2c5]">胡 {winPct}%</span>
+                              )}
+                              {dealInPct > 0 && (
+                                <span className="font-bold text-[#ff8b7e]">铳 {dealInPct}%</span>
+                              )}
+                            </div>
+                          )}
                         </button>
                       );
                     })}
@@ -1557,19 +1737,57 @@ export const GameHud: React.FC<GameHudProps> = ({
 
           <div className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-2.5 sm:gap-3 max-sm:gap-2 [@media(max-height:520px)]:gap-1.5">
             {canRequestNNAdvice && (
+              <>
+                <button
+                  type="button"
+                  disabled={nnAdviceLoading}
+                  onClick={() => void handleRequestNNAdvice(false)}
+                  title="调用神经网络快速查询当前回合 AI 一选与 Top-3 推荐"
+                  className={`inline-flex h-[40px] items-center gap-1.5 rounded-xl border px-3 text-xs font-bold shadow-md transition-all active:scale-95 disabled:opacity-60 max-sm:h-[36px] max-sm:px-2.5 [@media(max-height:520px)]:h-[34px] ${
+                    activeNNAdvice && activeNNAdvice.mode !== 'mc'
+                      ? 'border-[#7cf2be] bg-[#16523a] text-[#ecfff6]'
+                      : 'border-[#48a87e]/80 bg-[#123628]/92 text-[#b8f5da] hover:border-[#7cf2be] hover:bg-[#184b36]'
+                  }`}
+                >
+                  <Lightbulb
+                    className={`h-3.5 w-3.5 ${nnAdviceLoadingMode === 'fast' ? 'animate-pulse' : ''}`}
+                  />
+                  <span>{nnAdviceLoadingMode === 'fast' ? '算牌中…' : 'AI 一选'}</span>
+                </button>
+                {room.turnPhase !== 'qishou' && (
+                  <button
+                    type="button"
+                    disabled={nnAdviceLoading}
+                    onClick={() => void handleRequestNNAdvice(true)}
+                    title="对高概率候选做无透视多世界蒙特卡洛推演（约 1 秒左右），展示模拟期望分与放铳风险"
+                    className={`inline-flex h-[40px] items-center gap-1.5 rounded-xl border px-3 text-xs font-bold shadow-md transition-all active:scale-95 disabled:opacity-60 max-sm:h-[36px] max-sm:px-2.5 [@media(max-height:520px)]:h-[34px] ${
+                      activeNNAdvice?.mode === 'mc'
+                        ? 'border-[#ffd985] bg-[#664112] text-[#fff6de]'
+                        : 'border-[#c9953e]/80 bg-[#33210d]/92 text-[#fce0a4] hover:border-[#ffd985] hover:bg-[#4a3012]'
+                    }`}
+                  >
+                    <Sparkles
+                      className={`h-3.5 w-3.5 ${nnAdviceLoadingMode === 'mc' ? 'animate-spin' : ''}`}
+                    />
+                    <span>{nnAdviceLoadingMode === 'mc' ? '推演中…' : '深度思考'}</span>
+                  </button>
+                )}
+              </>
+            )}
+            {room.phase === 'playing' && room.viewerRole === 'player' && (
               <button
                 type="button"
-                disabled={nnAdviceLoading}
-                onClick={() => void handleRequestNNAdvice()}
-                title="调用神经网络查询当前回合 AI 一选与 Top-3 推荐"
+                disabled={tileRadarLoading}
+                onClick={() => void handleRequestTileRadar()}
+                title="基于公开信息无透视推演三家听口概率、牌型倾向与当前手牌放铳预警（约 5ms）"
                 className={`inline-flex h-[40px] items-center gap-1.5 rounded-xl border px-3 text-xs font-bold shadow-md transition-all active:scale-95 disabled:opacity-60 max-sm:h-[36px] max-sm:px-2.5 [@media(max-height:520px)]:h-[34px] ${
-                  activeNNAdvice
-                    ? 'border-[#7cf2be] bg-[#16523a] text-[#ecfff6]'
-                    : 'border-[#48a87e]/80 bg-[#123628]/92 text-[#b8f5da] hover:border-[#7cf2be] hover:bg-[#184b36]'
+                  activeTileRadar
+                    ? 'border-[#7cc4ff] bg-[#164166] text-[#e6f5ff]'
+                    : 'border-[#4a8ec2]/80 bg-[#10273b]/92 text-[#b8dffb] hover:border-[#7cc4ff] hover:bg-[#173854]'
                 }`}
               >
-                <Lightbulb className={`h-3.5 w-3.5 ${nnAdviceLoading ? 'animate-pulse' : ''}`} />
-                <span>{nnAdviceLoading ? '算牌中…' : 'AI 一选'}</span>
+                <Activity className={`h-3.5 w-3.5 ${tileRadarLoading ? 'animate-pulse' : ''}`} />
+                <span>{tileRadarLoading ? '扫描中…' : '读牌雷达'}</span>
               </button>
             )}
 

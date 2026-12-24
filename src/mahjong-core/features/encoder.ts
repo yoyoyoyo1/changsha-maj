@@ -10,21 +10,28 @@ export type PlayerView = ReturnType<RuleAdapter['getPublicState']>;
 export const FEATURE_VERSION = 1;
 export const FEATURE_VERSION_V2 = 2;
 export const FEATURE_VERSION_V3 = 3;
+export const FEATURE_VERSION_V4 = 4;
 export const CHANNELS = 64;
 export const CHANNELS_V2 = 80;
 export const CHANNELS_V3 = 92;
+export const CHANNELS_V4 = 108;
 export const PUBLIC_BYTES = 384;
 export const PUBLIC_BYTES_V2 = 672;
 export const PUBLIC_BYTES_V3 = 996;
+export const PUBLIC_BYTES_V4 = 1428;
+export const ORACLE_BYTES = 116;
+export const ORACLE_BYTES_V4 = 128;
 export const MASK_BYTES = Math.ceil(ACTION_COUNT / 8);
 export const PHASES = ['qishou', 'discard', 'react', 'haidi'];
 const EMPTY = new Array<number>(27).fill(0);
 const V3_SCALES = [255, 255, 14, 108, 255, 255, 255, 255, 255, 255, 255, 255] as const;
+const V4_SCALES = [4, 4, 4, 4, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255] as const;
 
 export function channelsForVersion(version: number): number {
   if (version === FEATURE_VERSION) return CHANNELS;
   if (version === FEATURE_VERSION_V2) return CHANNELS_V2;
   if (version === FEATURE_VERSION_V3) return CHANNELS_V3;
+  if (version === FEATURE_VERSION_V4) return CHANNELS_V4;
   throw new Error(`不支持的特征版本: ${version}`);
 }
 
@@ -32,6 +39,7 @@ export function rowBytesForVersion(version: number): number {
   if (version === FEATURE_VERSION) return PUBLIC_BYTES;
   if (version === FEATURE_VERSION_V2) return PUBLIC_BYTES_V2;
   if (version === FEATURE_VERSION_V3) return PUBLIC_BYTES_V3;
+  if (version === FEATURE_VERSION_V4) return PUBLIC_BYTES_V4;
   throw new Error(`不支持的特征版本: ${version}`);
 }
 
@@ -518,7 +526,133 @@ export function unpackPublicV3(row: Uint8Array) {
   return { features, legal_action_mask: base.legal_action_mask };
 }
 
-/** 从玩家视角构建一个批次，按特征版本自动编码 64 通道 (V1)、80 通道 (V2) 或 88 通道 (V3)。 */
+/**
+ * V4 公开编码（1428 字节 / 108 通道）：前 996 字节与 V3 逐位一致，后 432 字节（16 × 27）追加：
+ * - v4[0..3]   (ch 92..95):   四家起手胡/中途四喜仍未手切/碰杠消耗的公开亮牌张数（本人、下家、对家、上家，/4）
+ * - v4[4..7]   (ch 96..99):   全局跨家近 24 步出牌统一时钟时序（本人、下家、对家、上家，/255）
+ * - v4[8..11]  (ch 100..103): 全局跨家近 24 步手切（tedashi）统一时钟时序（/255）
+ * - v4[12..15] (ch 104..107): 全局跨家近 24 步「吃/碰鸣牌后当巡舍牌」时序（/255）
+ */
+export function packPublicV4(view: PlayerView, table: SuitTable, row: Uint8Array): void {
+  if (row.length !== PUBLIC_BYTES_V4) throw new Error('V4 公开样本长度不符');
+  row.fill(0);
+  packPublicV3(view, table, row.subarray(0, PUBLIC_BYTES_V3));
+
+  const v4 = row.subarray(PUBLIC_BYTES_V3);
+  const seat = view.seatIndex;
+  const hist = view.discardHistory;
+
+  // ch 92..95: 各座位通过起手胡/四喜公开亮出且尚未手切或碰杠消费的牌张数
+  for (let k = 0; k < 4; k++) {
+    const p = view.players[(seat + k) % 4];
+    const rev = p.revealedTiles;
+    if (!rev || rev.length === 0) continue;
+    const rem = new Int8Array(27);
+    for (const t of rev) {
+      if (t >= 0 && t < 27 && rem[t] < 4) rem[t]++;
+    }
+    if (hist && hist.length > 0) {
+      for (const e of hist) {
+        if (e.seat === p.seatIndex && e.tedashi && rem[e.tile] > 0) rem[e.tile]--;
+      }
+    } else {
+      const ted = p.discardTedashi;
+      for (let j = 0; j < p.discards.length; j++) {
+        if (ted && !ted[j]) continue;
+        const d = p.discards[j];
+        if (rem[d] > 0) rem[d]--;
+      }
+    }
+    for (const m of p.melds) {
+      if (!m.tiles.length) continue;
+      if (m.type === 'peng') rem[m.tiles[0]] -= 2;
+      else if (m.type === 'ming_gang' || m.type === 'bu_gang') rem[m.tiles[0]] -= 3;
+      else if (m.type === 'an_gang') rem[m.tiles[0]] -= 4;
+    }
+    const base = k * 27;
+    for (let t = 0; t < 27; t++) {
+      if (rem[t] > 0) v4[base + t] = Math.min(4, rem[t]);
+    }
+  }
+
+  // ch 96..107: 跨家统一时钟全局弃牌、手切与吃碰鸣牌直后舍牌顺序（近 24 步）
+  if (hist && hist.length > 0) {
+    const windowSize = 24;
+    const start = Math.max(0, hist.length - windowSize);
+    for (let idx = start; idx < hist.length; idx++) {
+      const e = hist[idx];
+      const age = hist.length - 1 - idx;
+      const recency = Math.max(1, Math.round(((windowSize - age) * 255) / windowSize));
+      const rel = (e.seat - seat + 4) % 4;
+      const allPos = (4 + rel) * 27 + e.tile;
+      if (recency > v4[allPos]) v4[allPos] = recency;
+      if (e.tedashi) {
+        const tedPos = (8 + rel) * 27 + e.tile;
+        if (recency > v4[tedPos]) v4[tedPos] = recency;
+      }
+      if (e.afterMeld) {
+        const meldPos = (12 + rel) * 27 + e.tile;
+        if (recency > v4[meldPos]) v4[meldPos] = recency;
+      }
+    }
+  }
+}
+
+/** 解包 V4 108 通道特征（V3 92 通道 + 4 通道亮牌 + 8 通道跨家弃牌/手切时序 + 4 通道鸣牌直后舍牌时序）。 */
+export function unpackPublicV4(row: Uint8Array) {
+  if (row.length !== PUBLIC_BYTES_V4) throw new Error('V4 公开样本长度不符');
+  const base = unpackPublicV3(row.subarray(0, PUBLIC_BYTES_V3));
+  const features = new Float32Array(CHANNELS_V4 * 27);
+  features.set(base.features, 0);
+  const v4 = row.subarray(PUBLIC_BYTES_V3);
+  for (let c = 0; c < V4_SCALES.length; c++) {
+    const scale = V4_SCALES[c];
+    for (let t = 0; t < 27; t++) {
+      features[(92 + c) * 27 + t] = v4[c * 27 + t] / scale;
+    }
+  }
+  return { features, legal_action_mask: base.legal_action_mask };
+}
+
+/** 打包训练期离线 Oracle 字节行（116B=16ch；V4 128B=19ch 追加三家精确听口 uint32 位图）。 */
+export function packOracleRow(
+  oracle: ReturnType<RuleAdapter['peekOracleState']>,
+  seat: number,
+  row: Uint8Array,
+  table: SuitTable,
+  includeWaits: boolean,
+): void {
+  const expectedLen = includeWaits ? ORACLE_BYTES_V4 : ORACLE_BYTES;
+  if (row.length !== expectedLen) throw new Error('Oracle 样本长度不符');
+  row.fill(0, 6);
+  const oppCounts = includeWaits ? new Array<number>(27) : null;
+  const view = includeWaits ? new DataView(row.buffer, row.byteOffset, row.length) : null;
+  for (let k = 1; k < 4; k++) {
+    const p = oracle.seats[(seat + k) % 4];
+    const start = 8 + (k - 1) * 27;
+    if (oppCounts) oppCounts.fill(0);
+    for (const t of p.hand) {
+      row[start + t]++;
+      if (oppCounts) oppCounts[t]++;
+    }
+    if (p.drawnTile !== null) {
+      row[start + p.drawnTile]++;
+      if (oppCounts) oppCounts[p.drawnTile]++;
+    }
+    for (const meld of p.melds) if (meld.type === 'an_gang') row[start + meld.tiles[0]] |= 8;
+    if (oppCounts && view) {
+      const handLen = p.hand.length + (p.drawnTile !== null ? 1 : 0);
+      if (handLen % 3 === 1) {
+        const ev = new FastHand(table, p.melds).evaluate(oppCounts);
+        const waitMask = ev.shanten === 0 ? ((ev.mask & 0x7ffffff) >>> 0) : 0;
+        view.setUint32(116 + (k - 1) * 4, waitMask, true);
+      }
+    }
+  }
+  for (const t of oracle.wall) row[89 + t]++;
+}
+
+/** 从玩家视角构建一个批次，按特征版本自动编码 64 通道 (V1)、80 通道 (V2)、92 通道 (V3) 或 104 通道 (V4)。 */
 export function encodeBatch(views: PlayerView[], table: SuitTable, featureVersion = FEATURE_VERSION) {
   if (views.length === 0) throw new Error('空批次');
   const ch = channelsForVersion(featureVersion);
@@ -527,7 +661,12 @@ export function encodeBatch(views: PlayerView[], table: SuitTable, featureVersio
   const legal_action_mask = new Float32Array(views.length * ACTION_COUNT);
   const row = new Uint8Array(bytes);
   for (let i = 0; i < views.length; i++) {
-    if (featureVersion === FEATURE_VERSION_V3) {
+    if (featureVersion === FEATURE_VERSION_V4) {
+      packPublicV4(views[i], table, row);
+      const tensor = unpackPublicV4(row);
+      features.set(tensor.features, i * ch * 27);
+      legal_action_mask.set(tensor.legal_action_mask, i * ACTION_COUNT);
+    } else if (featureVersion === FEATURE_VERSION_V3) {
       packPublicV3(views[i], table, row);
       const tensor = unpackPublicV3(row);
       features.set(tensor.features, i * ch * 27);

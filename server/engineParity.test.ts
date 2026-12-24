@@ -86,7 +86,7 @@ function compare(f: Fixture) {
     assert.deepEqual(state.lastDiscard, discard);
   } else assert.equal(state.lastDiscard, null);
   for (const key of ['turnPhase', 'currentTurnSeat', 'wall', 'wallSlots', 'dice', 'seaTile', 'seaQueue',
-    'pendingBuGang', 'pendingReactions', 'qishouQueue', 'qishouRecords'] as const) {
+    'pendingBuGang', 'pendingReactions', 'qishouQueue', 'qishouRecords', 'discardHistory'] as const) {
     assert.deepEqual(state[key], room[key], key);
   }
   for (const player of state.seats) {

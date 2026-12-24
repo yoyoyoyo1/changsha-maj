@@ -28,7 +28,6 @@ INCLUDE_FILES = [
 REQUIRED_SEEDS = [
     ("seed_opponents/gen3.5/best_ppo.pt", "build/nanikiru/models/gen3.5/best_ppo.pt"),
     ("seed_opponents/gen3/best_ppo.pt", "build/nanikiru/models/v2-gen3/best_ppo.pt"),
-    ("seed_opponents/gen2/best_ppo.pt", "build/nanikiru/models/v2-gen2/best_ppo.pt"),
 ]
 
 
@@ -77,7 +76,7 @@ def pack_gen4_a100(repo: Path, out: Path):
     out_nb = out / "Gen4-A100-Direct.ipynb"
     out_nb.write_text(json.dumps(notebook, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"已生成 A100 直炼 Gen 4 包: {target} ({target.stat().st_size:,} 字节) SHA-256={digest}")
-    print("已内置权重: Gen 3.5 (92ch) + Gen 3 (80ch 120万局) + Gen 2 (80ch)")
+    print("已内置权重: Gen 3.5 (92ch) + Gen 3 (80ch 120万局)")
     print(f"已生成配套笔记本: {out_nb}")
 
 

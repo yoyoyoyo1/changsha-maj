@@ -1,15 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { computeDenoisedScoreDeltas, expectedBirdMultiplier } from '../scripts/nanikiru/ppoBridge.ts';
 import { ACTION_ID, encodeAction, RuleAdapter } from '../src/mahjong-core/engine/RuleAdapter.ts';
+import { scoreQishouDice } from '../src/shared/mahjongRules.ts';
 import { chooseGen0 } from '../src/mahjong-core/ai/gen0.ts';
 import { encodeBatch } from '../src/mahjong-core/features/encoder.ts';
 import { loadOrBuildSuitTable } from '../src/mahjong-core/inference/nodePolicy.ts';
 import { createDefaultCatConfig } from '../src/shared/catBreeds.ts';
+import { getAIProfileLabel, getAIProfileShortLabel, normalizeAIProfile } from '../src/shared/matchConfig.ts';
 import type { PaipuAIReview, PaipuRecord, UserProfile } from '../src/shared/types.ts';
 import {
   analyzeRoundDecisions,
   listAIProfileOptions,
   loadDefaultGamePolicy,
+  policyMatchesProfile,
   type GameAIPolicy,
   type RecordedDecisionSample,
 } from './aiPolicy.ts';
@@ -25,15 +29,25 @@ const host: UserProfile = {
 
 const noopStore = { recordRoundStats() {}, recordFightStat() {} };
 
-test('RoomManager.buildPlayerView 与 RuleAdapter.getPublicState V1/V2 编码完全一致', () => {
+test('RoomManager.buildPlayerView 与 RuleAdapter.getPublicState V1/V2/V3/V4 编码完全一致且严格前缀兼容', () => {
   const table = loadOrBuildSuitTable();
   const manager = new RoomManager(noopStore);
   try {
     const room = manager.createRoom(host, { isWatchAIOnly: true, settings: { totalRounds: 1, kamoMode: true, birdCount: 4 } });
-    const engine = new RuleAdapter(12345, { dealerSeat: 0, kamoMode: true, birdCount: 4 }, table);
+    // 种子 387 起手有大四喜，推进若干步以同时覆盖起手胡亮牌(revealedTiles)与跨家全局弃牌时序(discardHistory)
+    const engine = new RuleAdapter(387, { dealerSeat: 0, kamoMode: true, birdCount: 4 }, table);
+    engine.step({ seat: 0, type: 'qishou_hu' });
+    for (let s = 0; s < 12 && !engine.isTerminal(); s++) {
+      const seatNow = engine.getDecisionSeat();
+      const v = engine.getPublicState(seatNow);
+      const id = chooseGen0(v, table, (387 + seatNow) % 5);
+      engine.stepById(id, seatNow);
+    }
     const oracle = engine.getOracleState();
+    assert.ok(oracle.qishouRecords.length > 0, '种子 387 应触发起手胡亮牌');
+    assert.ok(oracle.discardHistory.length >= 6, '推进后应有跨家全局弃牌记录');
 
-    // 同步牌桌公开与手牌状态，对比 V1(64ch) 与 V2(80ch) 编码张量
+    // 同步牌桌公开与手牌状态，对比 V1(64ch)、V2(80ch)、V3(92ch) 与 V4(104ch) 编码张量
     room.phase = 'playing';
     room.dealerSeat = oracle.dealerSeat;
     room.dice = [...oracle.dice];
@@ -42,9 +56,24 @@ test('RoomManager.buildPlayerView 与 RuleAdapter.getPublicState V1/V2 编码完
     room.turnPhase = oracle.turnPhase;
     room.currentTurnSeat = oracle.currentTurnSeat;
     room.qishouQueue = oracle.qishouQueue.map((q) => ({ seat: q.seat, types: [...q.types] }));
+    room.qishouRecords = oracle.qishouRecords.map((r) => ({
+      ...r,
+      types: [...r.types],
+      tiles: [...r.tiles],
+      dice: [...r.dice] as [number, number],
+      scoreDeltas: [...r.scoreDeltas] as [number, number, number, number],
+    }));
+    room.discardHistory = oracle.discardHistory.map((e) => ({ ...e }));
     room.seaQueue = [...oracle.seaQueue];
     room.seaTile = oracle.seaTile;
     room.lastDiscard = oracle.lastDiscard ? { ...oracle.lastDiscard, id: 1 } : null;
+    room.pendingReactions = new Map(
+      Array.from(oracle.pendingReactions.entries(), ([k, v]) => [
+        k,
+        { ...v, chiOptions: v.chiOptions.map((p) => [...p] as [number, number]), huFans: v.huFans?.slice() },
+      ]),
+    );
+    room.submittedReactions.clear();
     for (let i = 0; i < 4; i++) {
       room.seats[i].hand = [...oracle.seats[i].hand];
       room.seats[i].drawnTile = oracle.seats[i].drawnTile;
@@ -62,9 +91,67 @@ test('RoomManager.buildPlayerView 与 RuleAdapter.getPublicState V1/V2 编码完
     const seat = engine.getDecisionSeat();
     const roomView = manager.buildPlayerView(room, seat);
     const engineView = engine.getPublicState(seat);
-    assert.deepEqual(encodeBatch([roomView], table, 1), encodeBatch([engineView], table, 1));
-    assert.deepEqual(encodeBatch([roomView], table, 2), encodeBatch([engineView], table, 2));
-    assert.deepEqual(encodeBatch([roomView], table, 3), encodeBatch([engineView], table, 3));
+    const v1R = encodeBatch([roomView], table, 1);
+    const v2R = encodeBatch([roomView], table, 2);
+    const v3R = encodeBatch([roomView], table, 3);
+    const v4R = encodeBatch([roomView], table, 4);
+    assert.deepEqual(v1R, encodeBatch([engineView], table, 1));
+    assert.deepEqual(v2R, encodeBatch([engineView], table, 2));
+    assert.deepEqual(v3R, encodeBatch([engineView], table, 3));
+    assert.deepEqual(v4R, encodeBatch([engineView], table, 4));
+    assert.equal(v4R.channels, 108);
+
+    // 严格前缀兼容断言：V4[:92] == V3, V4[:80] == V2, V4[:64] == V1（支撑零拷贝跨代对战）
+    assert.deepEqual(v4R.features.subarray(0, 92 * 27), v3R.features);
+    assert.deepEqual(v4R.features.subarray(0, 80 * 27), v2R.features);
+    assert.deepEqual(v4R.features.subarray(0, 64 * 27), v1R.features);
+
+    // 验证 V4 新增通道非零：起手胡亮牌 (ch 92..95) 与全局跨家出牌时序 (ch 96..99)
+    const relSeat0 = (0 - seat + 4) % 4;
+    const revCh = v4R.features.subarray((92 + relSeat0) * 27, (93 + relSeat0) * 27);
+    assert.ok(revCh.some((x) => x > 0), 'V4 ch 92..95 应编码起手大四喜公开亮牌');
+    const lastHist = oracle.discardHistory[oracle.discardHistory.length - 1];
+    const relLast = (lastHist.seat - seat + 4) % 4;
+    assert.equal(v4R.features[(96 + relLast) * 27 + lastHist.tile], 1, 'V4 ch 96..99 最近全局弃牌时钟应为 1.0');
+
+    // 验证吃/碰鸣牌直后舍牌标志 (afterMeld) 在 RoomManager 与 RuleAdapter 间完全一致且命中 ch 104..107
+    const meldEntry = { seat: (seat + 1) % 4, tile: 5, tedashi: true, afterMeld: true };
+    room.discardHistory.push(meldEntry);
+    const engineOracleWithMeld = engine.getOracleState();
+    engineOracleWithMeld.discardHistory.push(meldEntry);
+    const engineMeld = new RuleAdapter(engineOracleWithMeld, {}, table);
+    const rMeld = encodeBatch([manager.buildPlayerView(room, seat)], table, 4);
+    const eMeld = encodeBatch([engineMeld.getPublicState(seat)], table, 4);
+    assert.deepEqual(rMeld, eMeld);
+    assert.equal(rMeld.features[(104 + 1) * 27 + 5], 1, 'V4 ch 104..107 应编码鸣牌后当巡舍牌');
+
+    // 验证起手胡/四喜骰子去噪解析期望严格等于 36 种骰子组合的真实均值且保持零和
+    const syntheticEnd = engine.getOracleState();
+    syntheticEnd.qishouRecords = [
+      { seat: 1, types: ['大四喜', '六六顺'], tiles: [21, 21, 21, 21], dice: [1, 1], scoreDeltas: [-8, 24, -8, -8] },
+    ];
+    syntheticEnd.result = {
+      winSource: 'draw',
+      wins: [],
+      loserSeat: null,
+      scoreDeltas: [-8, 24, -8, -8],
+      bonusScoreDeltas: [-8, 24, -8, -8],
+      winScoreDeltas: [0, 0, 0, 0],
+      nextDealerSeat: 0,
+    };
+    const denoised = computeDenoisedScoreDeltas(syntheticEnd);
+    const exactMean = [0, 0, 0, 0];
+    for (let d1 = 1; d1 <= 6; d1++) {
+      for (let d2 = 1; d2 <= 6; d2++) {
+        const { deltas } = scoreQishouDice(1, [d1, d2], 2);
+        for (let i = 0; i < 4; i++) exactMean[i] += deltas[i] / 36;
+      }
+    }
+    for (let i = 0; i < 4; i++) {
+      assert.ok(Math.abs(denoised[i] - exactMean[i]) < 1e-9);
+    }
+    assert.ok(Math.abs(denoised.reduce((a, b) => a + b, 0)) < 1e-9);
+    assert.equal(expectedBirdMultiplier(0, 0, 4), 1);
   } finally {
     manager.destroy();
   }
@@ -368,11 +455,17 @@ test('AI 一选提示与牌谱复盘分析可输出合法 Top-3、预期净分�
   }
 });
 
-test('开房可按房间独立切换 AI 类别（V3 Gen 3.5 / V2 Gen 3 / V1 Gen 1 / 经典规则，已剔除 Gen 2）', async () => {
+test('开房可按房间独立切换 AI 类别（Gen 3.5、Gen 3.4、Gen 3、Gen 1 和经典规则）', async () => {
   const profiles = listAIProfileOptions();
   const byId = new Map(profiles.map((p) => [p.id, p]));
   assert.equal(byId.get('gen3.5')?.available, true);
   assert.equal(byId.get('gen3.5')?.isDefault, true);
+  assert.equal(byId.get('gen3.4')?.available, true);
+  assert.equal(byId.get('gen3.4')?.isDefault, false);
+  assert.equal(normalizeAIProfile('gen3.8'), 'gen3.4');
+  assert.equal(getAIProfileLabel('gen3.4'), 'V3 Gen 3.4');
+  assert.equal(getAIProfileShortLabel('gen3.4'), 'Gen3.4');
+  assert.ok(!profiles.some((p) => p.label.includes('3.8')));
   assert.equal(byId.get('v2-gen3')?.available, true);
   assert.equal(byId.get('gen1')?.available, true);
   assert.equal(byId.get('rule')?.available, true);
@@ -386,6 +479,23 @@ test('开房可按房间独立切换 AI 类别（V3 Gen 3.5 / V2 Gen 3 / V1 Gen 
       settings: { totalRounds: 1, birdCount: 2, aiProfile: 'gen3.5' },
     });
     assert.equal(await manager.resolveRoomAIPolicy(lobbyRoom), policy, '同档位应直接复用默认策略实例');
+
+    // 切换到改名后的实战权重，确认不会复用同为 92 通道的 Gen 3.5。
+    manager.updateSettings(lobbyRoom.roomCode, host.id, { aiProfile: 'gen3.4' });
+    assert.equal(lobbyRoom.settings.aiProfile, 'gen3.4');
+    const gen34Policy = await manager.resolveRoomAIPolicy(lobbyRoom);
+    assert.ok(gen34Policy);
+    assert.equal(gen34Policy.name, 'v3-gen3.4-ppo');
+    assert.equal(gen34Policy.info?.channels, 92);
+    assert.equal(policyMatchesProfile(gen34Policy, 'gen3.4'), true);
+    assert.equal(policyMatchesProfile(gen34Policy, 'gen3.5'), false);
+    assert.equal(await manager.resolveRoomAIPolicy(lobbyRoom), gen34Policy);
+
+    // 用一副真实起手牌验证当前策略能返回合法动作。
+    const engine = new RuleAdapter(885000000, { birdCount: 2, dealerSeat: 0, kamoMode: true }, gen34Policy.table);
+    const view = engine.getPublicState(engine.getDecisionSeat());
+    const [prediction] = await gen34Policy.predict([view]);
+    assert.ok(view.legalActionIds.includes(prediction.id));
 
     // 大厅切换为 V2 Gen 3，按需加载 models/v2-gen3 (80ch) 并缓存
     manager.updateSettings(lobbyRoom.roomCode, host.id, { aiProfile: 'v2-gen3' });

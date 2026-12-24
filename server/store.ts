@@ -2,7 +2,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createDefaultCatConfig, normalizeCatConfig } from '../src/shared/catBreeds.ts';
+import { isSqlConfigured } from '../src/db/index.ts';
+import * as teahouseDb from '../src/db/teahouseDb.ts';
 import type {
+  AdminUserSummary,
   CatConfig,
   InviteCodeInfo,
   PaipuRecord,
@@ -20,6 +23,7 @@ interface StoredUser {
   createdAt: string;
   isAdmin?: boolean;
   isGuest?: boolean;
+  isFirebase?: boolean;
 }
 
 interface StoredSession {
@@ -80,11 +84,95 @@ export class TeahouseStore {
   private storePath: string;
   private dataDir: string;
   private data: StoreData;
+  private readonly useSql: boolean;
+  private sqlReadyPromise: Promise<void> | null = null;
+  private userProfileCache = new Map<string, UserProfile>();
+  private paipuWriteQueue = new Map<string, Promise<void>>();
 
-  constructor(storePath = process.env.TEAHOUSE_STORE_PATH || STORE_PATH) {
-    this.storePath = path.resolve(storePath);
+  constructor(storePath?: string) {
+    const resolvedPath = storePath || process.env.TEAHOUSE_STORE_PATH || STORE_PATH;
+    this.storePath = path.resolve(resolvedPath);
     this.dataDir = path.dirname(this.storePath);
-    this.data = this.load();
+    // Tests passing an explicit temp storePath remain isolated file-backed stores.
+    this.useSql = !storePath && !process.env.TEAHOUSE_STORE_PATH && isSqlConfigured();
+    this.data = this.useSql ? this.readSeedSnapshotOnly() : this.load();
+  }
+
+  isUsingSql(): boolean {
+    return this.useSql;
+  }
+
+  private readSeedSnapshotOnly(): StoreData {
+    try {
+      if (fs.existsSync(this.storePath)) {
+        const raw = fs.readFileSync(this.storePath, 'utf-8');
+        const parsed = JSON.parse(raw) as StoreData;
+        if (parsed && Array.isArray(parsed.users) && Array.isArray(parsed.inviteCodes)) {
+          return parsed;
+        }
+      }
+    } catch {
+      // Ignore missing or unreadable local seed snapshot
+    }
+    return {
+      users: [],
+      inviteCodes: PRESET_CODES.map((code) => ({ code, used: false, isPreset: true })),
+      sessions: [],
+      paipuRecords: [],
+    };
+  }
+
+  private async ensureSqlReady(): Promise<void> {
+    if (!this.useSql) return;
+    if (!this.sqlReadyPromise) {
+      this.sqlReadyPromise = teahouseDb
+        .seedInitialDataSql(PRESET_CODES, this.data.users, this.data.inviteCodes)
+        .catch((err) => {
+          this.sqlReadyPromise = null;
+          throw err;
+        });
+    }
+    await this.sqlReadyPromise;
+  }
+
+  private cacheUserProfile(user: UserProfile | null): UserProfile | null {
+    if (user) {
+      this.userProfileCache.set(user.id, user);
+    }
+    return user;
+  }
+
+  /** 按 userId 串行化牌谱写入与 AI 复盘回填，杜绝 UPDATE 抢跑 INSERT 导致复盘丢失。 */
+  private enqueuePaipuWrite(userId: string, label: string, op: () => Promise<void>): Promise<void> {
+    const prev = this.paipuWriteQueue.get(userId) ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(() => this.ensureSqlReady())
+      .then(op)
+      .catch((err) => {
+        console.error(`[Store] Async ${label} failed:`, err);
+      });
+    this.paipuWriteQueue.set(userId, next);
+    void next.finally(() => {
+      if (this.paipuWriteQueue.get(userId) === next) {
+        this.paipuWriteQueue.delete(userId);
+      }
+    });
+    return next;
+  }
+
+  async flushPaipuWritesAsync(userId?: string): Promise<void> {
+    if (userId) {
+      while (true) {
+        const pending = this.paipuWriteQueue.get(userId);
+        if (!pending) break;
+        await pending;
+      }
+      return;
+    }
+    while (this.paipuWriteQueue.size > 0) {
+      await Promise.allSettled(Array.from(this.paipuWriteQueue.values()));
+    }
   }
 
   private pruneExpiredGuestsIn(data: StoreData, now = Date.now()): void {
@@ -291,6 +379,7 @@ export class TeahouseStore {
     displayName: string;
     catConfig?: unknown;
     stats?: Partial<UserStats>;
+    isAdmin?: boolean;
   }): { user: UserProfile; token: string } | { error: string } {
     const uid = String(payload.uid ?? '').trim();
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(uid)) {
@@ -309,6 +398,10 @@ export class TeahouseStore {
 
     if (existing) {
       existing.username = displayName;
+      existing.isFirebase = true;
+      if (payload.isAdmin) {
+        existing.isAdmin = true;
+      }
       if (payload.catConfig) {
         existing.catConfig = sanitizeCatConfig(payload.catConfig, displayName);
       }
@@ -329,12 +422,78 @@ export class TeahouseStore {
       catConfig: sanitizeCatConfig(payload.catConfig, displayName.slice(0, 14)),
       stats: safeStats,
       createdAt: new Date().toISOString(),
-      isAdmin: this.data.users.length === 0,
+      isAdmin: Boolean(payload.isAdmin) || this.data.users.length === 0,
+      isFirebase: true,
     };
     this.data.users.push(user);
     const token = this.createSession(user.id);
     this.save();
     return { user: toPublicProfile(user), token };
+  }
+
+  listManagedUsers(): AdminUserSummary[] {
+    return this.data.users
+      .filter((u) => !u.isGuest)
+      .map((u) => {
+        const cat = normalizeCatConfig(u.catConfig, u.username);
+        const isFirebase = Boolean(u.isFirebase || (!u.id.startsWith('u_') && u.id.length >= 20));
+        return {
+          id: u.id,
+          username: u.username,
+          catName: cat.name,
+          breed: cat.breed,
+          stats: { ...u.stats },
+          createdAt: u.createdAt,
+          isAdmin: Boolean(u.isAdmin),
+          authType: isFirebase ? 'firebase' : 'local',
+        };
+      });
+  }
+
+  resetUserPassword(
+    userId: string,
+    newPassword: string,
+    preserveSessionToken?: string | null,
+  ): { user: AdminUserSummary; revokedSessions: number } | { error: string } {
+    if (typeof newPassword !== 'string' || newPassword.length < 4 || newPassword.length > 64) {
+      return { error: '新密码长度需在 4 至 64 位之间' };
+    }
+    const target = this.data.users.find((u) => u.id === userId && !u.isGuest);
+    if (!target) {
+      return { error: '未找到该玩家账号' };
+    }
+    const isFirebase = Boolean(
+      target.isFirebase || (!target.id.startsWith('u_') && target.id.length >= 20),
+    );
+    if (isFirebase) {
+      return { error: '该账号通过 Google 云端登录，无需本地密码' };
+    }
+
+    const salt = crypto.randomBytes(16).toString('hex');
+    target.passwordSalt = salt;
+    target.passwordHash = hashPassword(newPassword, salt);
+
+    const beforeSessions = this.data.sessions.length;
+    this.data.sessions = this.data.sessions.filter(
+      (s) => s.userId !== target.id || (preserveSessionToken && s.token === preserveSessionToken),
+    );
+    const revokedSessions = beforeSessions - this.data.sessions.length;
+    this.save();
+
+    const cat = normalizeCatConfig(target.catConfig, target.username);
+    return {
+      user: {
+        id: target.id,
+        username: target.username,
+        catName: cat.name,
+        breed: cat.breed,
+        stats: { ...target.stats },
+        createdAt: target.createdAt,
+        isAdmin: Boolean(target.isAdmin),
+        authType: 'local',
+      },
+      revokedSessions,
+    };
   }
 
   private createSession(userId: string): string {
@@ -360,6 +519,9 @@ export class TeahouseStore {
   }
 
   getUserById(userId: string): UserProfile | null {
+    if (this.useSql) {
+      return this.userProfileCache.get(userId) ?? null;
+    }
     const user = this.data.users.find((u) => u.id === userId);
     return user ? toPublicProfile(user) : null;
   }
@@ -381,6 +543,28 @@ export class TeahouseStore {
     userId: string,
     delta: { won: boolean; daHu: boolean; scoreDelta: number },
   ): void {
+    if (this.useSql) {
+      const cached = this.userProfileCache.get(userId);
+      if (cached) {
+        cached.stats = {
+          ...cached.stats,
+          gamesPlayed: cached.stats.gamesPlayed + 1,
+          wins: cached.stats.wins + (delta.won ? 1 : 0),
+          daHuWins: cached.stats.daHuWins + (delta.daHu ? 1 : 0),
+          totalScore: cached.stats.totalScore + delta.scoreDelta,
+        };
+      }
+      void this.ensureSqlReady()
+        .then(() => teahouseDb.recordRoundStatsSql(userId, delta))
+        .then((nextStats) => {
+          const cur = this.userProfileCache.get(userId);
+          if (cur && nextStats) cur.stats = nextStats;
+        })
+        .catch((err) => {
+          console.error('[Store] Async recordRoundStats failed:', err);
+        });
+      return;
+    }
     const user = this.data.users.find((u) => u.id === userId);
     if (!user) return;
     user.stats.gamesPlayed += 1;
@@ -391,6 +575,26 @@ export class TeahouseStore {
   }
 
   recordFightStat(userId: string, type: 'started' | 'parried'): void {
+    if (this.useSql) {
+      const cached = this.userProfileCache.get(userId);
+      if (cached) {
+        cached.stats = {
+          ...cached.stats,
+          fightsStarted: cached.stats.fightsStarted + (type === 'started' ? 1 : 0),
+          parriesWon: cached.stats.parriesWon + (type === 'parried' ? 1 : 0),
+        };
+      }
+      void this.ensureSqlReady()
+        .then(() => teahouseDb.recordFightStatSql(userId, type))
+        .then((nextStats) => {
+          const cur = this.userProfileCache.get(userId);
+          if (cur && nextStats) cur.stats = nextStats;
+        })
+        .catch((err) => {
+          console.error('[Store] Async recordFightStat failed:', err);
+        });
+      return;
+    }
     const user = this.data.users.find((u) => u.id === userId);
     if (!user) return;
     if (type === 'started') user.stats.fightsStarted += 1;
@@ -399,6 +603,12 @@ export class TeahouseStore {
   }
 
   savePaipuRecord(record: PaipuRecord): void {
+    if (this.useSql) {
+      void this.enqueuePaipuWrite(record.userId, 'savePaipuRecord', () =>
+        teahouseDb.savePaipuRecordSql(record),
+      );
+      return;
+    }
     if (!this.data.users.some((u) => u.id === record.userId)) return;
     const list = this.data.paipuRecords ?? [];
     const deduped = list.filter((r) => !(r.userId === record.userId && r.id === record.id));
@@ -428,11 +638,148 @@ export class TeahouseStore {
 
   updatePaipuAIReview(userId: string, recordId: string, review: PaipuRecord['aiReview']): boolean {
     if (!review) return false;
+    if (this.useSql) {
+      void this.enqueuePaipuWrite(userId, 'updatePaipuAIReview', async () => {
+        const updated = await teahouseDb.updatePaipuAIReviewSql(userId, recordId, review);
+        if (!updated) {
+          console.warn(`[Store] updatePaipuAIReviewSql matched no record for ${userId}/${recordId}`);
+        }
+      });
+      return true;
+    }
     const rec = (this.data.paipuRecords ?? []).find((r) => r.userId === userId && r.id === recordId);
     if (!rec) return false;
     rec.aiReview = review;
     this.save();
     return true;
+  }
+
+  // ==================== ASYNC PERSISTENCE API (Cloud SQL or Local JSON) ====================
+
+  async getPresetCodesAsync(): Promise<InviteCodeInfo[]> {
+    if (!this.useSql) return this.getPresetCodes();
+    await this.ensureSqlReady();
+    return teahouseDb.getPresetCodesSql();
+  }
+
+  async getAllInviteCodesAsync(): Promise<InviteCodeInfo[]> {
+    if (!this.useSql) return this.getAllInviteCodes();
+    await this.ensureSqlReady();
+    return teahouseDb.getAllInviteCodesSql();
+  }
+
+  async generateInviteCodeAsync(): Promise<InviteCodeInfo> {
+    if (!this.useSql) return this.generateInviteCode();
+    await this.ensureSqlReady();
+    return teahouseDb.generateInviteCodeSql();
+  }
+
+  async registerAsync(
+    usernameRaw: string,
+    password: string,
+    inviteCodeRaw: string,
+    catNameRaw?: string,
+  ): Promise<{ user: UserProfile; token: string } | { error: string }> {
+    if (!this.useSql) return this.register(usernameRaw, password, inviteCodeRaw, catNameRaw);
+    await this.ensureSqlReady();
+    const res = await teahouseDb.registerUserSql(usernameRaw, password, inviteCodeRaw, catNameRaw);
+    if ('user' in res) this.cacheUserProfile(res.user);
+    return res;
+  }
+
+  async loginAsync(
+    usernameRaw: string,
+    password: string,
+  ): Promise<{ user: UserProfile; token: string } | { error: string }> {
+    if (!this.useSql) return this.login(usernameRaw, password);
+    await this.ensureSqlReady();
+    const res = await teahouseDb.loginUserSql(usernameRaw, password);
+    if ('user' in res) this.cacheUserProfile(res.user);
+    return res;
+  }
+
+  async createQuickDemoUserAsync(
+    existingToken?: string | null,
+  ): Promise<{ user: UserProfile; token: string }> {
+    if (!this.useSql) return this.createQuickDemoUser(existingToken);
+    await this.ensureSqlReady();
+    const res = await teahouseDb.createQuickDemoUserSql(existingToken);
+    this.cacheUserProfile(res.user);
+    return res;
+  }
+
+  async upsertFirebaseUserAsync(payload: {
+    uid: string;
+    displayName: string;
+    catConfig?: unknown;
+    stats?: Partial<UserStats>;
+    isAdmin?: boolean;
+  }): Promise<{ user: UserProfile; token: string } | { error: string }> {
+    if (!this.useSql) return this.upsertFirebaseUser(payload);
+    await this.ensureSqlReady();
+    const res = await teahouseDb.upsertFirebaseUserSql(payload);
+    if ('user' in res) this.cacheUserProfile(res.user);
+    return res;
+  }
+
+  async getUserByTokenAsync(token: string | null | undefined): Promise<UserProfile | null> {
+    if (!this.useSql) return this.getUserByToken(token);
+    await this.ensureSqlReady();
+    const user = await teahouseDb.getUserByTokenSql(token);
+    return this.cacheUserProfile(user);
+  }
+
+  async getUserByIdAsync(userId: string): Promise<UserProfile | null> {
+    if (!this.useSql) return this.getUserById(userId);
+    await this.ensureSqlReady();
+    const user = await teahouseDb.getUserByIdSql(userId);
+    return this.cacheUserProfile(user);
+  }
+
+  async revokeSessionAsync(token: string): Promise<void> {
+    if (!this.useSql) {
+      this.revokeSession(token);
+      return;
+    }
+    await this.ensureSqlReady();
+    await teahouseDb.revokeSessionSql(token);
+  }
+
+  async listManagedUsersAsync(): Promise<AdminUserSummary[]> {
+    if (!this.useSql) return this.listManagedUsers();
+    await this.ensureSqlReady();
+    return teahouseDb.listManagedUsersSql();
+  }
+
+  async resetUserPasswordAsync(
+    userId: string,
+    newPassword: string,
+    preserveSessionToken?: string | null,
+  ): Promise<{ user: AdminUserSummary; revokedSessions: number } | { error: string }> {
+    if (!this.useSql) return this.resetUserPassword(userId, newPassword, preserveSessionToken);
+    await this.ensureSqlReady();
+    return teahouseDb.resetUserPasswordSql(userId, newPassword, preserveSessionToken);
+  }
+
+  async updateCatConfigAsync(userId: string, configInput: unknown): Promise<UserProfile | null> {
+    if (!this.useSql) return this.updateCatConfig(userId, configInput);
+    await this.ensureSqlReady();
+    const updated = await teahouseDb.updateCatConfigSql(userId, configInput);
+    return this.cacheUserProfile(updated);
+  }
+
+  async getUserPaipuListAsync(userId: string, limit = MAX_PAIPU_PER_USER): Promise<PaipuRecord[]> {
+    if (!this.useSql) return this.getUserPaipuList(userId, limit);
+    await this.flushPaipuWritesAsync(userId);
+    await this.ensureSqlReady();
+    return teahouseDb.getUserPaipuListSql(userId, limit);
+  }
+
+  async deleteUserPaipuAsync(userId: string, recordId: string): Promise<boolean> {
+    if (!this.useSql) return this.deleteUserPaipu(userId, recordId);
+    await this.flushPaipuWritesAsync(userId);
+    await this.ensureSqlReady();
+    return teahouseDb.deleteUserPaipuSql(userId, recordId);
   }
 }
 

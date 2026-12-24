@@ -1,9 +1,8 @@
-import crypto from 'node:crypto';
-import fs from 'node:fs';
 import express from 'express';
 import http from 'node:http';
 import path from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
+import { adminAuth } from './src/lib/firebase-admin.ts';
 import { TeahouseStore, teahouseStore } from './server/store.ts';
 import { RoomManager, roomManager as defaultRoomManager } from './server/roomManager.ts';
 import { listAIProfileOptions, loadDefaultGamePolicy, type GameAIPolicy } from './server/aiPolicy.ts';
@@ -12,122 +11,21 @@ import { FIGHT_MOVE_IDS } from './src/shared/types.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const COOKIE_NAME = 'yuelu_session';
-const FIREBASE_CERTS_URL =
-  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || '1399772300@qq.com').trim().toLowerCase();
 
-function loadFirebaseProjectId(): string {
-  try {
-    const cfgPath = path.resolve(import.meta.dirname, 'firebase-applet-config.json');
-    if (fs.existsSync(cfgPath)) {
-      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) as { projectId?: string };
-      if (parsed.projectId) return parsed.projectId;
-    }
-  } catch {
-    // 使用内置默认 projectId
-  }
-  return 'affable-landing-1drm3';
-}
-
-const FIREBASE_PROJECT_ID = loadFirebaseProjectId();
-let cachedCerts: Record<string, string> = {};
-let certsExpiresAt = 0;
-let certsInFlight: Promise<Record<string, string>> | null = null;
-
-async function getFirebasePublicCerts(forceRefresh = false): Promise<Record<string, string>> {
-  const now = Date.now();
-  if (!forceRefresh && now < certsExpiresAt && Object.keys(cachedCerts).length > 0) {
-    return cachedCerts;
-  }
-  if (certsInFlight) return certsInFlight;
-  certsInFlight = (async () => {
-    const res = await fetch(FIREBASE_CERTS_URL);
-    if (!res.ok) {
-      throw new Error(`获取 Firebase 公钥证书失败 (${res.status})`);
-    }
-    const cc = res.headers.get('cache-control') || '';
-    const maxAgeMatch = cc.match(/max-age=(\d+)/i);
-    const maxAgeSec = maxAgeMatch ? Math.max(60, Number(maxAgeMatch[1])) : 300;
-    const json = (await res.json()) as Record<string, string>;
-    cachedCerts = json;
-    certsExpiresAt = Date.now() + maxAgeSec * 1000;
-    return json;
-  })();
-  try {
-    return await certsInFlight;
-  } finally {
-    certsInFlight = null;
-  }
-}
-
-/** 服务端校验 Firebase ID Token（RS256 签名与签发者/受众/有效期声明）。 */
+/** 服务端使用 Firebase Admin SDK 校验 Firebase ID Token（零 IAM 权限需求）。 */
 export async function verifyFirebaseIdToken(
   idToken: string,
-): Promise<{ uid: string; name?: string }> {
-  const parts = idToken.split('.');
-  if (parts.length !== 3) {
-    throw new Error('无效的云端身份令牌格式');
-  }
-  const [headerB64, payloadB64, sigB64] = parts;
-  let header: { alg?: string; kid?: string };
-  let payload: {
-    aud?: string;
-    iss?: string;
-    sub?: string;
-    exp?: number;
-    iat?: number;
-    auth_time?: number;
-    name?: string;
-  };
-  try {
-    header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf-8'));
-    payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf-8'));
-  } catch {
-    throw new Error('云端身份令牌解析失败');
-  }
-
-  if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
-    throw new Error('云端身份令牌签名算法不支持');
-  }
-  if (
-    payload.aud !== FIREBASE_PROJECT_ID ||
-    payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}` ||
-    typeof payload.sub !== 'string' ||
-    !/^[a-zA-Z0-9_-]{1,128}$/.test(payload.sub)
-  ) {
+): Promise<{ uid: string; name?: string; email?: string; emailVerified?: boolean }> {
+  const decoded = await adminAuth.verifyIdToken(idToken);
+  if (!decoded.uid || !/^[a-zA-Z0-9_-]{1,128}$/.test(decoded.uid)) {
     throw new Error('云端身份令牌归属校验失败');
   }
-
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (
-    typeof payload.exp !== 'number' ||
-    payload.exp <= nowSec ||
-    typeof payload.iat !== 'number' ||
-    payload.iat > nowSec + 300 ||
-    (payload.auth_time !== undefined &&
-      (typeof payload.auth_time !== 'number' || payload.auth_time > nowSec + 300))
-  ) {
-    throw new Error('云端身份令牌已过期或尚未生效');
-  }
-
-  let certs = await getFirebasePublicCerts(false);
-  if (!certs[header.kid]) {
-    certs = await getFirebasePublicCerts(true);
-  }
-  const certPem = certs[header.kid];
-  if (!certPem) {
-    throw new Error('未找到匹配的云端公钥证书');
-  }
-
-  const verifier = crypto.createVerify('RSA-SHA256');
-  verifier.update(`${headerB64}.${payloadB64}`);
-  verifier.end();
-  if (!verifier.verify(certPem, sigB64, 'base64url')) {
-    throw new Error('云端身份令牌签名校验未通过');
-  }
-
   return {
-    uid: payload.sub,
-    name: typeof payload.name === 'string' ? payload.name : undefined,
+    uid: decoded.uid,
+    name: typeof decoded.name === 'string' ? decoded.name : undefined,
+    email: typeof decoded.email === 'string' ? decoded.email : undefined,
+    emailVerified: decoded.email_verified === true,
   };
 }
 
@@ -198,7 +96,9 @@ export interface AppServerOptions {
   roomManager?: RoomManager;
   aiPolicy?: GameAIPolicy | null;
   attachVite?: boolean;
-  verifyIdToken?: (token: string) => Promise<{ uid: string; name?: string }>;
+  verifyIdToken?: (
+    token: string,
+  ) => Promise<{ uid: string; name?: string; email?: string; emailVerified?: boolean }>;
 }
 
 export async function createAppServer(options: AppServerOptions = {}) {
@@ -238,19 +138,36 @@ export async function createAppServer(options: AppServerOptions = {}) {
   });
 
   // Auth helper middleware
-  const requireAuth = (
+  const requireAuth = async (
     req: express.Request & { user?: UserProfile; sessionToken?: string },
     res: express.Response,
     next: express.NextFunction,
   ) => {
-    const token = extractToken(req);
-    const user = store.getUserByToken(token);
-    if (!user || !token) {
-      res.status(401).json({ error: '请先登录或注册账号' });
+    try {
+      const token = extractToken(req);
+      const user = await store.getUserByTokenAsync(token);
+      if (!user || !token) {
+        res.status(401).json({ error: '请先登录或注册账号' });
+        return;
+      }
+      req.user = user;
+      req.sessionToken = token;
+      next();
+    } catch (err) {
+      console.error('[API] requireAuth failed:', err);
+      res.status(500).json({ error: err instanceof Error ? err.message : '认证服务暂时不可用' });
+    }
+  };
+
+  const requireAdmin = (
+    req: express.Request & { user?: UserProfile; sessionToken?: string },
+    res: express.Response,
+    next: express.NextFunction,
+  ) => {
+    if (!req.user?.isAdmin) {
+      res.status(403).json({ error: '需要管理员权限' });
       return;
     }
-    req.user = user;
-    req.sessionToken = token;
     next();
   };
 
@@ -264,49 +181,70 @@ export async function createAppServer(options: AppServerOptions = {}) {
     res.json({ profiles: listAIProfileOptions() });
   });
 
-  app.get('/api/auth/preset-codes', (_req, res) => {
-    res.json({ codes: store.getPresetCodes() });
+  app.get('/api/auth/preset-codes', async (_req, res) => {
+    try {
+      const codes = await store.getPresetCodesAsync();
+      res.json({ codes });
+    } catch (err) {
+      console.error('[API] preset-codes failed:', err);
+      res.status(500).json({ error: err instanceof Error ? err.message : '读取注册码失败' });
+    }
   });
 
-  app.post('/api/auth/register', (req, res) => {
+  app.post('/api/auth/register', async (req, res) => {
     const { username, password, inviteCode, catName } = req.body ?? {};
     if (typeof username !== 'string' || typeof password !== 'string' || typeof inviteCode !== 'string') {
       res.status(400).json({ error: '请完整填写用户名、密码与注册码' });
       return;
     }
-    const result = store.register(
-      username,
-      password,
-      inviteCode,
-      typeof catName === 'string' ? catName : undefined,
-    );
-    if ('error' in result) {
-      res.status(400).json({ error: result.error });
-      return;
+    try {
+      const result = await store.registerAsync(
+        username,
+        password,
+        inviteCode,
+        typeof catName === 'string' ? catName : undefined,
+      );
+      if ('error' in result) {
+        res.status(400).json({ error: result.error });
+        return;
+      }
+      setSessionCookie(req, res, result.token);
+      res.json({ user: result.user, token: result.token });
+    } catch (err) {
+      console.error('[API] register failed:', err);
+      res.status(500).json({ error: err instanceof Error ? err.message : '注册失败，请稍后重试' });
     }
-    setSessionCookie(req, res, result.token);
-    res.json({ user: result.user, token: result.token });
   });
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', async (req, res) => {
     const { username, password } = req.body ?? {};
     if (typeof username !== 'string' || typeof password !== 'string') {
       res.status(400).json({ error: '请输入用户名与密码' });
       return;
     }
-    const result = store.login(username, password);
-    if ('error' in result) {
-      res.status(401).json({ error: result.error });
-      return;
+    try {
+      const result = await store.loginAsync(username, password);
+      if ('error' in result) {
+        res.status(401).json({ error: result.error });
+        return;
+      }
+      setSessionCookie(req, res, result.token);
+      res.json({ user: result.user, token: result.token });
+    } catch (err) {
+      console.error('[API] login failed:', err);
+      res.status(500).json({ error: err instanceof Error ? err.message : '登录失败，请稍后重试' });
     }
-    setSessionCookie(req, res, result.token);
-    res.json({ user: result.user, token: result.token });
   });
 
-  app.post('/api/auth/demo', (req, res) => {
-    const result = store.createQuickDemoUser(extractToken(req));
-    setSessionCookie(req, res, result.token);
-    res.json({ user: result.user, token: result.token });
+  app.post('/api/auth/demo', async (req, res) => {
+    try {
+      const result = await store.createQuickDemoUserAsync(extractToken(req));
+      setSessionCookie(req, res, result.token);
+      res.json({ user: result.user, token: result.token });
+    } catch (err) {
+      console.error('[API] demo login failed:', err);
+      res.status(500).json({ error: err instanceof Error ? err.message : '游客登录失败，请稍后重试' });
+    }
   });
 
   app.post('/api/auth/firebase-session', async (req, res) => {
@@ -315,7 +253,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       res.status(401).json({ error: '缺少云端身份令牌，请重新登录' });
       return;
     }
-    let verified: { uid: string; name?: string };
+    let verified: { uid: string; name?: string; email?: string; emailVerified?: boolean };
     try {
       verified = await verifyTokenFn(idToken.trim());
     } catch (err) {
@@ -326,72 +264,168 @@ export async function createAppServer(options: AppServerOptions = {}) {
       typeof displayName === 'string' && displayName.trim()
         ? displayName
         : verified.name || '岳麓茶客';
-    const result = store.upsertFirebaseUser({
-      uid: verified.uid,
-      displayName: safeDisplayName,
-      catConfig,
-      stats,
-    });
-    if ('error' in result) {
-      res.status(400).json({ error: result.error });
-      return;
+    const isVerifiedAdminEmail =
+      verified.emailVerified === true &&
+      typeof verified.email === 'string' &&
+      verified.email.trim().toLowerCase() === ADMIN_EMAIL;
+    try {
+      const result = await store.upsertFirebaseUserAsync({
+        uid: verified.uid,
+        displayName: safeDisplayName,
+        catConfig,
+        stats,
+        isAdmin: isVerifiedAdminEmail,
+      });
+      if ('error' in result) {
+        res.status(400).json({ error: result.error });
+        return;
+      }
+      setSessionCookie(req, res, result.token);
+      res.json({ user: result.user, token: result.token });
+    } catch (err) {
+      console.error('[API] firebase-session failed:', err);
+      res.status(500).json({ error: err instanceof Error ? err.message : '云端会话同步失败' });
     }
-    setSessionCookie(req, res, result.token);
-    res.json({ user: result.user, token: result.token });
   });
 
-  app.post('/api/auth/logout', (req, res) => {
-    const token = extractToken(req);
-    if (token) store.revokeSession(token);
-    clearSessionCookie(req, res);
-    res.json({ ok: true });
-  });
-
-  app.get('/api/auth/me', (req, res) => {
-    const token = extractToken(req);
-    const user = store.getUserByToken(token);
-    if (!user || !token) {
-      res.json({ user: null, token: null });
-      return;
+  app.post('/api/auth/logout', async (req, res) => {
+    try {
+      const token = extractToken(req);
+      if (token) await store.revokeSessionAsync(token);
+      clearSessionCookie(req, res);
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[API] logout failed:', err);
+      res.status(500).json({ error: err instanceof Error ? err.message : '退出登录失败' });
     }
-    res.json({ user, token });
   });
 
-  app.put('/api/auth/cat', requireAuth, (req: express.Request & { user?: UserProfile }, res) => {
-    const updated = store.updateCatConfig(req.user!.id, req.body?.catConfig);
-    if (!updated) {
-      res.status(404).json({ error: '用户不存在' });
-      return;
+  app.get('/api/auth/me', async (req, res) => {
+    try {
+      const token = extractToken(req);
+      const user = await store.getUserByTokenAsync(token);
+      if (!user || !token) {
+        res.json({ user: null, token: null });
+        return;
+      }
+      res.json({ user, token });
+    } catch (err) {
+      console.error('[API] auth/me failed:', err);
+      res.status(500).json({ error: err instanceof Error ? err.message : '读取当前账号失败' });
     }
-    rm.refreshUserCat(updated);
-    res.json({ user: updated });
   });
 
-  app.get('/api/auth/codes', requireAuth, (_req, res) => {
-    res.json({ codes: store.getAllInviteCodes() });
+  app.put('/api/auth/cat', requireAuth, async (req: express.Request & { user?: UserProfile }, res) => {
+    try {
+      const updated = await store.updateCatConfigAsync(req.user!.id, req.body?.catConfig);
+      if (!updated) {
+        res.status(404).json({ error: '用户不存在' });
+        return;
+      }
+      rm.refreshUserCat(updated);
+      res.json({ user: updated });
+    } catch (err) {
+      console.error('[API] update cat failed:', err);
+      res.status(500).json({ error: err instanceof Error ? err.message : '保存猫咪配置失败' });
+    }
   });
 
-  app.post('/api/auth/codes/generate', requireAuth, (_req, res) => {
-    const created = store.generateInviteCode();
-    res.json({ code: created, codes: store.getAllInviteCodes() });
+  app.get('/api/auth/codes', requireAuth, async (_req, res) => {
+    try {
+      const codes = await store.getAllInviteCodesAsync();
+      res.json({ codes });
+    } catch (err) {
+      console.error('[API] get codes failed:', err);
+      res.status(500).json({ error: err instanceof Error ? err.message : '读取注册码列表失败' });
+    }
   });
 
-  app.get('/api/paipu', requireAuth, (req: express.Request & { user?: UserProfile }, res) => {
-    res.json({ records: store.getUserPaipuList(req.user!.id) });
+  app.post('/api/auth/codes/generate', requireAuth, async (_req, res) => {
+    try {
+      const created = await store.generateInviteCodeAsync();
+      const codes = await store.getAllInviteCodesAsync();
+      res.json({ code: created, codes });
+    } catch (err) {
+      console.error('[API] generate code failed:', err);
+      res.status(500).json({ error: err instanceof Error ? err.message : '生成注册码失败' });
+    }
   });
 
-  app.delete('/api/paipu/:id', requireAuth, (req: express.Request & { user?: UserProfile }, res) => {
+  app.get('/api/admin/users', requireAuth, requireAdmin, async (_req, res) => {
+    try {
+      const users = await store.listManagedUsersAsync();
+      res.json({ users });
+    } catch (err) {
+      console.error('[API] admin users failed:', err);
+      res.status(500).json({ error: err instanceof Error ? err.message : '读取玩家列表失败' });
+    }
+  });
+
+  app.post(
+    '/api/admin/users/:userId/reset-password',
+    requireAuth,
+    requireAdmin,
+    async (req: express.Request & { user?: UserProfile; sessionToken?: string }, res) => {
+      const userId = String(req.params.userId ?? '').trim();
+      const { newPassword } = req.body ?? {};
+      if (!userId || !/^[a-zA-Z0-9_-]{1,128}$/.test(userId)) {
+        res.status(400).json({ error: '无效的玩家账号标识' });
+        return;
+      }
+      if (typeof newPassword !== 'string') {
+        res.status(400).json({ error: '请填写新密码' });
+        return;
+      }
+      try {
+        const result = await store.resetUserPasswordAsync(userId, newPassword, req.sessionToken);
+        if ('error' in result) {
+          const status = result.error.includes('未找到') ? 404 : 400;
+          res.status(status).json({ error: result.error });
+          return;
+        }
+        res.json({
+          ok: true,
+          user: result.user,
+          revokedSessions: result.revokedSessions,
+        });
+      } catch (err) {
+        console.error('[API] reset password failed:', err);
+        res.status(500).json({ error: err instanceof Error ? err.message : '重置密码失败' });
+      }
+    },
+  );
+
+  app.get('/api/paipu', requireAuth, async (req: express.Request & { user?: UserProfile }, res) => {
+    try {
+      await Promise.race([
+        rm.flushPendingReviews(),
+        new Promise<void>((resolve) => setTimeout(resolve, 3000)),
+      ]);
+      const records = await store.getUserPaipuListAsync(req.user!.id);
+      res.json({ records });
+    } catch (err) {
+      console.error('[API] get paipu failed:', err);
+      res.status(500).json({ error: err instanceof Error ? err.message : '读取牌谱失败' });
+    }
+  });
+
+  app.delete('/api/paipu/:id', requireAuth, async (req: express.Request & { user?: UserProfile }, res) => {
     const id = String(req.params.id ?? '').trim();
     if (!id) {
       res.status(400).json({ error: '缺少牌谱编号' });
       return;
     }
-    const deleted = store.deleteUserPaipu(req.user!.id, id);
-    if (!deleted) {
-      res.status(404).json({ error: '牌谱不存在或无权删除' });
-      return;
+    try {
+      const deleted = await store.deleteUserPaipuAsync(req.user!.id, id);
+      if (!deleted) {
+        res.status(404).json({ error: '牌谱不存在或无权删除' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[API] delete paipu failed:', err);
+      res.status(500).json({ error: err instanceof Error ? err.message : '删除牌谱失败' });
     }
-    res.json({ ok: true });
   });
 
   app.post('/api/rooms', requireAuth, (req: express.Request & { user?: UserProfile }, res) => {
@@ -423,7 +457,8 @@ export async function createAppServer(options: AppServerOptions = {}) {
       return;
     }
     try {
-      const advice = await rm.getAIAdviceForUser(code, req.user!.id);
+      const deep = req.query.mode === 'mc' || req.query.deep === '1';
+      const advice = await rm.getAIAdviceForUser(code, req.user!.id, deep);
       if (!advice) {
         res.status(404).json({ error: '当前不可请求 AI 一选（非本人行动回合或未加载模型）' });
         return;
@@ -433,6 +468,20 @@ export async function createAppServer(options: AppServerOptions = {}) {
       console.error('[API] ai-advice failed:', err);
       res.status(500).json({ error: 'AI 一选推理失败' });
     }
+  });
+
+  app.get('/api/rooms/:code/tile-radar', requireAuth, (req: express.Request & { user?: UserProfile }, res) => {
+    const code = String(req.params.code ?? '').trim();
+    if (!code) {
+      res.status(400).json({ error: '缺少房间号' });
+      return;
+    }
+    const radar = rm.getTileRadarForUser(code, req.user!.id);
+    if (!radar) {
+      res.status(404).json({ error: '当前不可读取读牌雷达' });
+      return;
+    }
+    res.json({ radar });
   });
 
   // ==================== HTTP + WEBSOCKET SERVER ====================
@@ -454,11 +503,18 @@ export async function createAppServer(options: AppServerOptions = {}) {
     let authedUser: UserProfile | null = null;
     let activeRoomCode: string | null = null;
 
-    // Try authenticating from HttpOnly cookie on upgrade
+    // Try authenticating from HttpOnly cookie on upgrade (awaited before first WS message)
     const cookies = parseCookies(req.headers.cookie);
-    if (cookies[COOKIE_NAME]) {
-      authedUser = store.getUserByToken(cookies[COOKIE_NAME]);
-    }
+    let msgQueue: Promise<void> = cookies[COOKIE_NAME]
+      ? store
+          .getUserByTokenAsync(cookies[COOKIE_NAME])
+          .then((u) => {
+            if (u) authedUser = u;
+          })
+          .catch((err) => {
+            console.error('[WS] Cookie auth failed:', err);
+          })
+      : Promise.resolve();
 
     const sendError = (message: string) => {
       if (ws.readyState === 1) {
@@ -472,7 +528,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       return Boolean(room && room.clients.get(authedUser.id)?.ws === ws);
     };
 
-    ws.on('message', (raw) => {
+    const handleWsMessage = async (raw: unknown) => {
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(String(raw));
@@ -491,12 +547,19 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
       if (type === 'auth') {
         const token = typeof msg.token === 'string' ? msg.token : null;
-        const user = store.getUserByToken(token);
-        if (user) {
-          authedUser = user;
-          ws.send(JSON.stringify({ type: 'auth:ok', userId: user.id }));
-        } else {
-          sendError('登录会话已失效，请重新登录');
+        try {
+          const user = await store.getUserByTokenAsync(token);
+          if (user) {
+            authedUser = user;
+            if (ws.readyState === 1) {
+              ws.send(JSON.stringify({ type: 'auth:ok', userId: user.id }));
+            }
+          } else {
+            sendError('登录会话已失效，请重新登录');
+          }
+        } catch (err) {
+          console.error('[WS] auth failed:', err);
+          sendError('认证服务暂时不可用，请稍后重试');
         }
         return;
       }
@@ -506,7 +569,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
         return;
       }
 
-      // Refresh profile from store so latest catConfig is always used
+      // Refresh profile from store cache so latest catConfig is always used
       const latestUser = store.getUserById(authedUser.id);
       if (latestUser) authedUser = latestUser;
 
@@ -655,6 +718,14 @@ export async function createAppServer(options: AppServerOptions = {}) {
         default:
           break;
       }
+    };
+
+    ws.on('message', (raw) => {
+      msgQueue = msgQueue
+        .then(() => handleWsMessage(raw))
+        .catch((err) => {
+          console.error('[WS] message handler error:', err);
+        });
     });
 
     ws.on('close', () => {

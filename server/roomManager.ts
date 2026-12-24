@@ -27,13 +27,16 @@ import {
 } from '../src/shared/mahjongRules.ts';
 import { bestReveal, collectReactions, fullHand, scoreClaims, selfActions, takeTile } from '../src/mahjong-core/engine/roundRules.ts';
 import { buildActionSpace, decodeAction, encodeAction, type ActionSpace } from '../src/mahjong-core/engine/actionSpace.ts';
-import type { Action } from '../src/mahjong-core/engine/state.ts';
+import { collectSeatRevealedTiles, type Action, type DiscardHistoryEntry } from '../src/mahjong-core/engine/state.ts';
 import type { PlayerView } from '../src/mahjong-core/features/encoder.ts';
+import { buildTileReadingRadar } from '../src/mahjong-core/ai/monteCarlo.ts';
+import { loadOrBuildSuitTable } from '../src/mahjong-core/inference/nodePolicy.ts';
 import {
   analyzeRoundDecisions,
   buildAIAdvice,
   loadGamePolicyByProfile,
   policyMatchesProfile,
+  predictWithThinking,
   type GameAIPolicy,
   type GameAIStatus,
   type RecordedDecisionSample,
@@ -77,6 +80,7 @@ import type {
   TauntEvent,
   TauntId,
   TileCode,
+  TileReadingRadar,
   UserProfile,
 } from '../src/shared/types.ts';
 import { teahouseStore } from './store.ts';
@@ -177,6 +181,7 @@ interface InternalRoom {
   pendingBuGang: { seat: number; tile: TileCode; kaiShai: boolean } | null;
 
   qishouRecords: QishouHuClaim[];
+  discardHistory: DiscardHistoryEntry[];
   roundStartScores: number[];
   matchStartScores: [number, number, number, number];
   matchSeatStats: [
@@ -484,6 +489,7 @@ export class RoomManager {
       spectatorCanPeek: isWatchAIOnly || options.settings?.spectatorCanPeek === true,
       totalRounds: normalizeTotalRounds(options.settings?.totalRounds),
       aiProfile: normalizeAIProfile(options.settings?.aiProfile),
+      aiThinkingMode: Boolean(options.settings?.aiThinkingMode),
     };
 
     const usedBreeds: CatBreedId[] = isWatchAIOnly ? [] : [host.catConfig.breed];
@@ -526,6 +532,7 @@ export class RoomManager {
       pendingBuGang: null,
 
       qishouRecords: [],
+      discardHistory: [],
       roundStartScores: seats.map(s => s.score),
       matchStartScores: [seats[0].score, seats[1].score, seats[2].score, seats[3].score],
       matchSeatStats: createEmptyMatchSeatStats(),
@@ -842,6 +849,9 @@ export class RoomManager {
     if (patch.aiProfile !== undefined) {
       room.settings.aiProfile = normalizeAIProfile(patch.aiProfile);
     }
+    if (typeof patch.aiThinkingMode === 'boolean') {
+      room.settings.aiThinkingMode = patch.aiThinkingMode;
+    }
     this.broadcastState(room);
   }
 
@@ -909,6 +919,7 @@ export class RoomManager {
     room.pendingBuGang = null;
 
     room.qishouRecords = [];
+    room.discardHistory = [];
     room.roundDecisionLogs = [[], [], [], []];
     // 起手胡、中途四喜即时给分。另存局初分数，结算和战绩才能反映完整收支。
     room.roundStartScores = room.seats.map(s => s.score);
@@ -1211,6 +1222,7 @@ export class RoomManager {
       hand: me.hand.slice(),
       drawnTile: me.drawnTile,
       ...this.getSeatActionSpace(room, viewer),
+      discardHistory: room.discardHistory.map((e) => ({ ...e })),
       myReaction: r ? { ...r, chiOptions: r.chiOptions.map((pair) => pair.slice() as [TileCode, TileCode]), huFans: r.huFans?.slice() } : null,
       myQishouTypes:
         playing && room.turnPhase === 'qishou' && room.currentTurnSeat === viewer && room.qishouQueue.length
@@ -1229,6 +1241,7 @@ export class RoomManager {
         isKaiShaiLocked: p.isKaiShaiLocked,
         gangRevealTiles: p.gangRevealTiles.slice(),
         qishouDeclared: p.qishouDeclared.slice(),
+        revealedTiles: collectSeatRevealedTiles(room.qishouRecords, p.seatIndex),
       })),
     };
   }
@@ -1408,7 +1421,11 @@ export class RoomManager {
         this.executeRuleDiscardTurn(room, seatIdx);
         return;
       }
-      const [pred] = await policy.predict([view]);
+      const pred = await predictWithThinking(
+        policy,
+        view,
+        Boolean(room.settings.aiThinkingMode),
+      );
       if (
         room.turnId !== turnId ||
         room.phase !== 'playing' ||
@@ -1509,16 +1526,32 @@ export class RoomManager {
     }
   }
 
-  /** 供前端「AI 一选提示」按当前回合请求神经网 Top-3 推荐及预期净分。 */
-  async getAIAdviceForUser(roomCode: string, userId: string): Promise<AIAdviceResult | null> {
-    if (!this.aiPolicy) return null;
+  /** 供前端「AI 一选 / 深度思考」按当前回合请求神经网 Top-3 推荐及预期净分。 */
+  async getAIAdviceForUser(
+    roomCode: string,
+    userId: string,
+    deep = false,
+  ): Promise<AIAdviceResult | null> {
+    const room = this.getRoom(roomCode);
+    if (!room || room.phase !== 'playing') return null;
+    const policy = this.aiPolicy ?? (await this.resolveRoomAIPolicy(room));
+    if (!policy) return null;
+    const seat = room.seats.find((s) => s.userId === userId);
+    if (!seat) return null;
+    const view = this.buildPlayerView(room, seat.seatIndex);
+    if (view.legalActions.length === 0) return null;
+    return await buildAIAdvice(policy, view, room.turnId, { deep });
+  }
+
+  /** 供前端「读牌雷达」在任意对局（含规则AI）按公开视角推演三家听口与手牌放铳风险。 */
+  getTileRadarForUser(roomCode: string, userId: string): TileReadingRadar | null {
     const room = this.getRoom(roomCode);
     if (!room || room.phase !== 'playing') return null;
     const seat = room.seats.find((s) => s.userId === userId);
     if (!seat) return null;
     const view = this.buildPlayerView(room, seat.seatIndex);
-    if (view.legalActions.length === 0) return null;
-    return await buildAIAdvice(this.aiPolicy, view, room.turnId);
+    const table = this.aiPolicy?.table ?? loadOrBuildSuitTable();
+    return buildTileReadingRadar(view, table, { worlds: 16, turnId: room.turnId });
   }
 
   /** 等待所有异步牌谱 AI 复盘任务完成（便于测试和优雅关闭）。 */
@@ -1708,11 +1741,13 @@ export class RoomManager {
     room.aiTimer = null;
 
     const isTedashi = seat.drawnTile !== tile;
+    const isAfterMeld = seat.drawnTile === null;
     takeTile(seat, tile);
     this.consumeSeatQishouReveal(seat, isTedashi ? [tile] : []);
     this.tickQishouReveals(room);
     seat.discards.push(tile);
     seat.discardTedashi.push(isTedashi);
+    room.discardHistory.push({ seat: seatIdx, tile, tedashi: isTedashi, afterMeld: isAfterMeld });
     seat.hadFirstTurn = true;
     this.pushPaipuAction(room, { seat: seatIdx, type: 'discard', tile });
 
@@ -1758,6 +1793,7 @@ export class RoomManager {
     for (const t of batch) {
       seat.discards.push(t);
       seat.discardTedashi.push(false);
+      room.discardHistory.push({ seat: seatIdx, tile: t, tedashi: false, afterMeld: false });
     }
 
     const lastTile = batch[batch.length - 1];
@@ -1859,6 +1895,13 @@ export class RoomManager {
         const views = seats.map((s) => this.buildPlayerView(room, s));
         const preds = await policy.predict(views);
         if (room.turnId !== turnId || room.phase !== 'playing' || room.turnPhase !== 'react') return;
+        if (room.settings.aiThinkingMode) {
+          for (let i = 0; i < seats.length; i++) {
+            if (room.submittedReactions.has(seats[i])) continue;
+            preds[i] = await predictWithThinking(policy, views[i], true, preds[i]);
+          }
+          if (room.turnId !== turnId || room.phase !== 'playing' || room.turnPhase !== 'react') return;
+        }
         for (let i = 0; i < seats.length; i++) {
           const seatIdx = seats[i];
           if (room.submittedReactions.has(seatIdx)) continue;
@@ -2264,7 +2307,11 @@ export class RoomManager {
         if (policy && room.turnId === turnId && room.phase === 'playing' && room.turnPhase === 'haidi') {
           const view = this.buildPlayerView(room, seatIdx);
           if (view.legalActions.length > 0) {
-            const [pred] = await policy.predict([view]);
+            const pred = await predictWithThinking(
+              policy,
+              view,
+              Boolean(room.settings.aiThinkingMode),
+            );
             if (room.turnId !== turnId || room.phase !== 'playing' || room.turnPhase !== 'haidi') return;
             const fresh = this.getSeatActionSpace(room, seatIdx);
             const action = decodeAction(fresh, pred.id);

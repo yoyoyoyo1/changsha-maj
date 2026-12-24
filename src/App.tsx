@@ -73,6 +73,7 @@ import {
   Cloud,
   Sliders,
   ScrollText,
+  Shield,
   Zap,
   X,
 } from './components/icons';
@@ -110,6 +111,7 @@ export default function App() {
     })),
   );
   const [quickAIProfile, setQuickAIProfile] = useState<AIProfileId>(DEFAULT_AI_PROFILE);
+  const [quickAIThinkingMode, setQuickAIThinkingMode] = useState<boolean>(false);
   const [joinCodeInput, setJoinCodeInput] = useState('');
   const [lobbyError, setLobbyError] = useState<string | null>(null);
 
@@ -143,7 +145,7 @@ export default function App() {
 
   // 弹窗状态
   const [showWorkshop, setShowWorkshop] = useState(false);
-  const [showInviteCodes, setShowInviteCodes] = useState(false);
+  const [inviteModalTab, setInviteModalTab] = useState<'codes' | 'users' | null>(null);
   const [showPaipuModal, setShowPaipuModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showPauseModal, setShowPauseModal] = useState(false);
@@ -679,7 +681,7 @@ export default function App() {
         if (showSettingsModal) setShowSettingsModal(false);
         else if (showPaipuModal) setShowPaipuModal(false);
         else if (showWorkshop) setShowWorkshop(false);
-        else if (showInviteCodes) setShowInviteCodes(false);
+        else if (inviteModalTab) setInviteModalTab(null);
         else if (fightTarget) setFightTarget(null);
         else if (roomRef.current && roomRef.current.phase === 'playing') {
           setShowPauseModal((v) => !v);
@@ -687,7 +689,7 @@ export default function App() {
         return;
       }
 
-      if (showPauseModal || showSettingsModal || showPaipuModal || showWorkshop || showInviteCodes || fightTarget || incomingFight) {
+      if (showPauseModal || showSettingsModal || showPaipuModal || showWorkshop || inviteModalTab || fightTarget || incomingFight) {
         return;
       }
       if ((e.code === 'Enter' || e.code === 'Space') && e.repeat) return;
@@ -753,7 +755,7 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showPauseModal, showWorkshop, showPaipuModal, showInviteCodes, showSettingsModal, fightTarget, incomingFight, sendWs]);
+  }, [showPauseModal, showWorkshop, showPaipuModal, inviteModalTab, showSettingsModal, fightTarget, incomingFight, sendWs]);
 
   const handleStartSinglePlayer = async () => {
     setLobbyError(null);
@@ -766,6 +768,7 @@ export default function App() {
           kamoMode: quickKamoMode,
           totalRounds: quickTotalRounds,
           aiProfile: quickAIProfile,
+          aiThinkingMode: quickAIProfile !== 'rule' && quickAIThinkingMode,
         },
       });
       connectAndJoinRoom(res.roomCode, false);
@@ -787,6 +790,7 @@ export default function App() {
           spectatorCanPeek: true,
           totalRounds: quickTotalRounds,
           aiProfile: quickAIProfile,
+          aiThinkingMode: quickAIProfile !== 'rule' && quickAIThinkingMode,
         },
       });
       connectAndJoinRoom(res.roomCode, true);
@@ -806,6 +810,7 @@ export default function App() {
           spectatorCanPeek: false,
           totalRounds: quickTotalRounds,
           aiProfile: quickAIProfile,
+          aiThinkingMode: quickAIProfile !== 'rule' && quickAIThinkingMode,
         },
       });
       connectAndJoinRoom(res.roomCode, false);
@@ -1075,9 +1080,20 @@ export default function App() {
               </button>
               {user && (
                 <>
+                  {user.isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => setInviteModalTab('users')}
+                      aria-label="账号管理与重置密码"
+                      title="账号管理与重置密码"
+                      className="th-pill rounded-lg p-2 text-[#e8d4b4] hover:border-[#dfc070]"
+                    >
+                      <Shield className="h-4 w-4 text-[#79c496]" />
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={() => setShowInviteCodes(true)}
+                    onClick={() => setInviteModalTab('codes')}
                     aria-label="注册码管理"
                     title="注册码管理"
                     className="th-pill rounded-lg p-2 text-[#e8d4b4] hover:border-[#dfc070]"
@@ -1262,6 +1278,27 @@ export default function App() {
                             );
                           })}
                       </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 pt-0.5">
+                      <span className="text-[11px] text-[#b49c7c]">AI 深度思考</span>
+                      <button
+                        type="button"
+                        disabled={quickAIProfile === 'rule'}
+                        onClick={() => setQuickAIThinkingMode((v) => !v)}
+                        title="关键局面自动进行多世界蒙特卡洛推演，常规巡目仍保持秒出"
+                        className={`rounded px-2.5 py-1 text-xs font-bold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                          quickAIThinkingMode && quickAIProfile !== 'rule'
+                            ? 'border border-[#e6b75e]/80 bg-[#462f12] text-[#ffe8ad]'
+                            : 'bg-[#261810] text-[#baa282] hover:bg-[#362216]'
+                        }`}
+                      >
+                        {quickAIProfile === 'rule'
+                          ? '仅神经网 AI 可用'
+                          : quickAIThinkingMode
+                            ? '蒙特卡洛长考 · 开启'
+                            : '极速直觉 · 关闭'}
+                      </button>
                     </div>
 
                     <div className="flex items-center justify-between gap-2 pt-0.5">
@@ -1545,10 +1582,14 @@ export default function App() {
         </Suspense>
       )}
 
-      {/* ==================== 注册码管理 ==================== */}
-      {showInviteCodes && user && (
+      {/* ==================== 注册码与账号管理 ==================== */}
+      {inviteModalTab && user && (
         <Suspense fallback={null}>
-          <InviteCodeModal onClose={() => setShowInviteCodes(false)} />
+          <InviteCodeModal
+            isAdmin={Boolean(user.isAdmin)}
+            initialTab={inviteModalTab}
+            onClose={() => setInviteModalTab(null)}
+          />
         </Suspense>
       )}
     </div>

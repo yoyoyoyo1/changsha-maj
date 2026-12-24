@@ -7,7 +7,7 @@ import {
   bestReveal, collectReactions, fullHand, scoreClaims, takeTile, type ClaimSource,
 } from './roundRules.ts';
 import {
-  auditState, openRound, rollDice, type Action, type OracleState, type RoundOptions, type RoundResult, type Scores,
+  auditState, collectSeatRevealedTiles, openRound, rollDice, type Action, type OracleState, type RoundOptions, type RoundResult, type Scores,
 } from './state.ts';
 
 export type { Action, OracleState, RoundOptions, RoundResult } from './state.ts';
@@ -73,6 +73,7 @@ export class RuleAdapter {
       wallRemaining: s.wall.length, seaTile: s.seaTile,
       lastDiscard: last ? { ...last, tiles: last.tiles.slice(), dice: last.dice?.slice() } : null,
       hand: me.hand.slice(), drawnTile: me.drawnTile, ...this.getActionSpace(viewer),
+      discardHistory: s.discardHistory.map(e => ({ ...e })),
       myReaction: r ? { ...r, chiOptions: r.chiOptions.map(pair => pair.slice()), huFans: r.huFans?.slice() } : null,
       myQishouTypes: s.turnPhase === 'qishou' && s.currentTurnSeat === viewer ? s.qishouQueue[0].types.slice() : [],
       players: s.seats.map(p => ({
@@ -81,6 +82,7 @@ export class RuleAdapter {
         discards: p.discards.slice(), discardTedashi: p.discardTedashi.slice(),
         isKaiShaiLocked: p.isKaiShaiLocked, gangRevealTiles: p.gangRevealTiles.slice(),
         qishouDeclared: p.qishouDeclared.slice(),
+        revealedTiles: collectSeatRevealedTiles(s.qishouRecords, p.seatIndex),
       })),
     };
   }
@@ -252,13 +254,18 @@ export class RuleAdapter {
     const player = s.seats[seat];
     const batch = player.gangRevealTiles.length > 0;
     const isTedashi = !batch && player.drawnTile !== tiles[0];
+    const isAfterMeld = !batch && player.drawnTile === null;
     if (batch) {
       player.isKaiShaiLocked = true;
       player.gangRevealTiles = [];
     } else takeTile(player, tiles[0]);
     player.hadFirstTurn = true;
     player.discards.push(...tiles);
-    for (let i = 0; i < tiles.length; i++) player.discardTedashi.push(batch ? false : isTedashi);
+    for (let i = 0; i < tiles.length; i++) {
+      const ted = batch ? false : isTedashi;
+      player.discardTedashi.push(ted);
+      s.discardHistory.push({ seat, tile: tiles[i], tedashi: ted, afterMeld: isAfterMeld });
+    }
     s.lastDiscard = { seat, tile: tiles[tiles.length - 1], tiles, ...(batch ? { dice: s.dice } : {}) };
     s.pendingReactions = collectReactions(s, seat, batch ? 'gang_pao' : 'discard', tiles);
     if (s.pendingReactions.size) s.turnPhase = 'react';

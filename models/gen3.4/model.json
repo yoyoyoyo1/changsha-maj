@@ -1,0 +1,91 @@
+{
+  "featureVersion": 3,
+  "actionVersion": 1,
+  "channels": 92,
+  "tiles": 27,
+  "actionCount": 171,
+  "actionIds": {
+    "discard": 0,
+    "ting": 27,
+    "an_gang": 54,
+    "bu_gang": 81,
+    "kai_shai": 108,
+    "midway_sixi": 135,
+    "chi_low": 162,
+    "chi_middle": 163,
+    "chi_high": 164,
+    "peng": 165,
+    "gang": 166,
+    "hu": 167,
+    "pass": 168,
+    "qishou_hu": 169,
+    "haidi": 170
+  },
+  "teacher": "ppo-selfplay-v3",
+  "arch": "v3",
+  "smoke": false,
+  "epoch": 155,
+  "evalVsGen0": {
+    "rounds": 256,
+    "meanNet": 0.6328,
+    "ci95": 0.7537,
+    "winRate": 0.2695,
+    "dahuRate": 0.0508,
+    "dealInRate": 0.1016,
+    "drawRate": 0.0195
+  },
+  "evalVsAnchor1v3": {
+    "rounds": 256,
+    "meanNet": 0.1953,
+    "ci95": 0.5605,
+    "winRate": 0.2422,
+    "dahuRate": 0.0625,
+    "dealInRate": 0.1211,
+    "drawRate": 0.0352
+  },
+  "evalVsAnchor3v1": {
+    "rounds": 256,
+    "meanNet": 0.1068,
+    "ci95": 0.1526,
+    "winRate": 0.237,
+    "dahuRate": 0.0443,
+    "dealInRate": 0.1029,
+    "drawRate": 0.0703
+  },
+  "benchmarkName": "seed_gen3_best_ppo",
+  "evalVsBench1v3": {
+    "rounds": 256,
+    "meanNet": -0.0664,
+    "ci95": 0.6905,
+    "winRate": 0.25,
+    "dahuRate": 0.0391,
+    "dealInRate": 0.0938,
+    "drawRate": 0.043
+  },
+  "evalVsBench3v1": {
+    "rounds": 256,
+    "meanNet": 0.0833,
+    "ci95": 0.224,
+    "winRate": 0.2448,
+    "dahuRate": 0.0534,
+    "dealInRate": 0.1172,
+    "drawRate": 0.043
+  },
+  "mirrorBenchNet": 0.0084,
+  "embeddingSize": 128,
+  "inputs": [
+    "features",
+    "legal_action_mask"
+  ],
+  "outputs": [
+    "logits",
+    "value",
+    "embedding"
+  ],
+  "opset": 17,
+  "sha256": "146cb6fe5a39ced7f8719acb471567e6d9f111e2c330b7ff8dc80426e80ec7dd",
+  "verifiedBatchSizes": [
+    1,
+    16
+  ]
+}
