@@ -287,6 +287,64 @@ class TeahouseAudioEngine {
     setTimeout(() => this.playMeow(540, 0.18, false), 90);
   }
 
+  /** 纸团砸中：轻飘飘的“噗”加几声纸的窸窣 */
+  playPaperBonk(pan = 0): void {
+    this.playNoiseBurst(0.06, 1500, 0.9, 0.2, 0, pan);
+    this.playTone(240, 150, 0.07, 'sine', 0.09, 0, pan);
+    for (let i = 0; i < 3; i++) this.playNoiseBurst(0.03, 3800 + i * 500, 2.4, 0.06, 0.05 + i * 0.045, pan);
+  }
+
+  /** 对峙时的低沉长嚎“啊——呜”：先张嘴上扬，再收口压低，带颤音 */
+  playYowl(pan = 0, pitch = 1): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const t = ctx.currentTime;
+    const dur = 1.25;
+    const osc = ctx.createOscillator();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(330 * pitch, t);
+    osc.frequency.linearRampToValueAtTime(470 * pitch, t + 0.42);
+    osc.frequency.linearRampToValueAtTime(420 * pitch, t + 0.6);
+    osc.frequency.linearRampToValueAtTime(300 * pitch, t + dur);
+    // 颤音
+    const lfo = ctx.createOscillator();
+    lfo.frequency.value = 6.5;
+    const lfoGain = ctx.createGain();
+    lfoGain.gain.value = 14 * pitch;
+    lfo.connect(lfoGain).connect(osc.frequency);
+    // “啊”口型共振峰较高，“呜”收口后变暗
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.Q.value = 2.6;
+    filter.frequency.setValueAtTime(1250, t);
+    filter.frequency.linearRampToValueAtTime(1350, t + 0.45);
+    filter.frequency.linearRampToValueAtTime(620, t + dur);
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.0001, t);
+    gain.gain.linearRampToValueAtTime(0.11, t + 0.12);
+    gain.gain.linearRampToValueAtTime(0.09, t + 0.7);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    let tail: AudioNode = gain;
+    if (Math.abs(pan) > 0.02 && typeof ctx.createStereoPanner === 'function') {
+      const panner = ctx.createStereoPanner();
+      panner.pan.value = Math.max(-1, Math.min(1, pan));
+      gain.connect(panner);
+      tail = panner;
+    }
+    osc.connect(filter).connect(gain);
+    tail.connect(this.master!);
+    osc.start(t);
+    lfo.start(t);
+    osc.stop(t + dur + 0.05);
+    lfo.stop(t + dur + 0.05);
+  }
+
+  /** 紧张时咽口水的“咕咚” */
+  playGulp(pan = 0): void {
+    this.playTone(420, 170, 0.1, 'sine', 0.07, 0, pan);
+    this.playNoiseBurst(0.025, 900, 2, 0.04, 0.05, pan);
+  }
+
   playDustBrawl(): void {
     for (let i = 0; i < 8; i++) {
       const d = i * 0.22;

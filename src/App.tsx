@@ -272,6 +272,11 @@ export default function App() {
         if (rm.viewerRole === 'player' && serverSeat === rm.viewerSeat) return;
         const p = rm.players[serverSeat];
         if (!p) return;
+        // 等待开局时没有互动菜单，点猫直接丢纸团
+        if (rm.phase === 'lobby') {
+          sendWs({ type: 'fight:trigger', move: 'paper_ball', targetType: 'seat', targetId: String(serverSeat) });
+          return;
+        }
         setFightTarget({ type: 'seat', id: String(serverSeat), name: p.catConfig.name });
       },
       onClickSpectatorCat: (specId) => {
@@ -1345,6 +1350,9 @@ export default function App() {
           onUpdateSettings={(patch) => sendWs({ type: 'room:settings', settings: patch })}
           onStartMatch={() => sendWs({ type: 'room:start' })}
           onLeave={handleLeaveRoom}
+          onThrowPaper={(seat) =>
+            sendWs({ type: 'fight:trigger', move: 'paper_ball', targetType: 'seat', targetId: String(seat) })
+          }
         />
       )}
 

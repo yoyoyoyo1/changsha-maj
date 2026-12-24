@@ -15,19 +15,19 @@ import {
 } from './catBreeds';
 import type { CatConfig } from './types';
 
-test('CAT_BREEDS contains strictly the 5 retained breeds in exact order', () => {
+test('CAT_BREEDS contains strictly the 6 breeds in exact order', () => {
   assert.deepEqual(
     CAT_BREEDS.map((b) => b.id),
-    ['orange', 'siamese', 'ragdoll', 'american_shorthair', 'sphynx'],
+    ['orange', 'siamese', 'ragdoll', 'american_shorthair', 'sphynx', 'maine_coon'],
   );
 
-  for (const removed of ['calico', 'bombay', 'british_blue', 'scottish_fold', 'maine_coon']) {
+  for (const removed of ['calico', 'bombay', 'british_blue', 'scottish_fold']) {
     assert.equal(isValidCatBreed(removed), false);
   }
 });
 
 test('normalizeCatConfig falls back removed legacy breeds to default breed without throwing', () => {
-  for (const legacyBreed of ['calico', 'bombay', 'british_blue', 'scottish_fold', 'maine_coon', 'unknown_cat']) {
+  for (const legacyBreed of ['calico', 'bombay', 'british_blue', 'scottish_fold', 'unknown_cat']) {
     const normalized = normalizeCatConfig({
       name: '茶馆老客',
       breed: legacyBreed,
@@ -70,7 +70,7 @@ test('applyCoreColorChange links accent to belly/limbs/ears/tail and auto-derive
   assert.equal(darkOutfit.outfitTrim, base.colors.outfitTrim);
 });
 
-test('createRandomAICat only generates breeds from the 5 retained breeds', () => {
+test('createRandomAICat only generates valid breeds', () => {
   for (let i = 0; i < 40; i++) {
     const ai = createRandomAICat(['orange']);
     assert.equal(isValidCatBreed(ai.breed), true);

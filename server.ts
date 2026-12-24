@@ -8,6 +8,7 @@ import { TeahouseStore, teahouseStore } from './server/store.ts';
 import { RoomManager, roomManager as defaultRoomManager } from './server/roomManager.ts';
 import { listAIProfileOptions, loadDefaultGamePolicy, type GameAIPolicy } from './server/aiPolicy.ts';
 import type { SelfAction, ReactionAction, FightMoveId, RoomSettings, TauntId, TileCode, UserProfile } from './src/shared/types.ts';
+import { FIGHT_MOVE_IDS } from './src/shared/types.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const COOKIE_NAME = 'yuelu_session';
@@ -599,6 +600,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
           if (!ensureActiveRoomClient()) return;
           if (!rm.consumeRequestId(activeRoomCode!, authedUser.id, msg.requestId)) return;
           const move = String(msg.move ?? 'table_punch') as FightMoveId;
+          if (!FIGHT_MOVE_IDS.includes(move)) return;
           const targetType = msg.targetType === 'spectator' ? 'spectator' : 'seat';
           const targetId = String(msg.targetId ?? '1');
           rm.triggerFight(activeRoomCode!, authedUser.id, move, targetType, targetId);

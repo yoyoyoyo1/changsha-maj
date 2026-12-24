@@ -69,6 +69,8 @@ export function compactStaticChildren(
   const absorbedGeos = new Set<THREE.BufferGeometry>();
   const collect = (node: THREE.Object3D) => {
     if (excludeObjects?.has(node)) return;
+    // 蒙皮网格随骨骼变形、骨骼下挂的部件随关节运动，都不能并进静态合批
+    if ((node as THREE.SkinnedMesh).isSkinnedMesh || (node as THREE.Bone).isBone) return;
     if ((node as THREE.Mesh).isMesh) {
       const mesh = node as THREE.Mesh;
       if (mesh.visible && !Array.isArray(mesh.material)) {

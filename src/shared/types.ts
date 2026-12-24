@@ -23,7 +23,8 @@ export type CatBreedId =
   | 'siamese'
   | 'ragdoll'
   | 'american_shorthair'
-  | 'sphynx';
+  | 'sphynx'
+  | 'maine_coon';
 
 export type CatPattern = 'solid' | 'tabby' | 'calico' | 'cow' | 'point' | 'tuxedo';
 
@@ -73,7 +74,11 @@ export type FightMoveId =
   | 'table_punch'
   | 'throw_mouse'
   | 'tea_splash'
-  | 'dust_brawl';
+  | 'dust_brawl'
+  | 'paper_ball';
+
+/** 服务器接受的全部互动招式（校验客户端消息用） */
+export const FIGHT_MOVE_IDS: readonly FightMoveId[] = ['table_punch', 'throw_mouse', 'tea_splash', 'dust_brawl', 'paper_ball'];
 
 export type TauntId =
   | 'wiggle_butt'
@@ -531,6 +536,8 @@ export interface FightEvent {
   parryWindowMs: number;
   outcome: 'pending' | 'hit' | 'blocked' | 'brawl';
   resolvedAt?: number;
+  /** 丢纸团：被砸的猫误以为是这个座位（服务器座位号）的猫干的，两只猫随后对峙 */
+  blameSeat?: number;
 }
 
 export interface TauntEvent {

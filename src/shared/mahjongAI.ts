@@ -66,6 +66,8 @@ export const CAT_AI_PROFILES: Record<CatBreedId, CatAIProfile> = {
   american_shorthair: { speedWeight: 1.08, bigHuWeight: 0.94, meldEagerness: 2.5, defenseWeight: 1.14, gangEagerness: 1.08 },
   // 无毛猫：略倾向高番牌型
   sphynx: { speedWeight: 0.95, bigHuWeight: 1.22, meldEagerness: -0.5, defenseWeight: 0.92, gangEagerness: 1.12 },
+  // 缅因：大块头稳坐，偏防守、爱杠
+  maine_coon: { speedWeight: 0.94, bigHuWeight: 1.08, meldEagerness: -1.0, defenseWeight: 1.16, gangEagerness: 1.15 },
 };
 
 export interface AIDiscardDecision {

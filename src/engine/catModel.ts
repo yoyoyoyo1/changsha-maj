@@ -2,7 +2,8 @@ import * as THREE from 'three/webgpu';
 import { paintTabbyWhite } from './tabbyWhite';
 import { getBreedSpec, isTabbyWhite, resolveCatAppearance } from '../shared/catBreeds';
 import { compactStaticChildren } from './geometryBatch';
-import { buildCatLimbs } from './catLimbs';
+import { buildCatLimbs, type HindLegJoints } from './catLimbs';
+import { createSkinnedMesh, writeSkinWeights } from './catSkin';
 import { createEyes, createIrisTexture, createMouth, sculptEar, sculptHead } from './catFace';
 import type { CatConfig, CatPaintStroke } from '../shared/types';
 
@@ -16,6 +17,10 @@ export interface CatRig {
   bodyPivot: THREE.Group;
   headGroup: THREE.Group;
   torsoGroup: THREE.Group;
+  /** 胸椎：弓背/伏低/前探（静止为 0），衣身随之蒙皮弯曲 */
+  chest: THREE.Bone;
+  /** 颈椎：伸脖子、点头，头仍可在 headGroup 上单独转 */
+  neck: THREE.Group;
   leftEar: THREE.Group;
   rightEar: THREE.Group;
   leftArm: THREE.Group;
@@ -27,8 +32,13 @@ export interface CatRig {
   rightWrist: THREE.Group;
   leftLeg: THREE.Group;
   rightLeg: THREE.Group;
+  /** 后腿髋、膝、跗（脚跟）、趾关节，静止为坐姿 */
+  leftHind: HindLegJoints;
+  rightHind: HindLegJoints;
+  /** 尾巴整体摆动与尾尖卷曲的控制节点；实际按多节骨骼带延迟地传到尾尖 */
   tailPivot: THREE.Group;
   tailTip: THREE.Group;
+  tailBones: THREE.Bone[];
   express: (blink: number, smile?: number, openMouth?: number) => void;
   cheekPawPrint: THREE.Mesh;
   dizzyStars: THREE.Group;
@@ -66,9 +76,11 @@ function paintCoatCanvas(
     if (isTabbyWhite(config)) {
       paintTabbyWhite(ctx, config.colors, part);
     } else if (config.pattern === 'tabby') {
+      // 缅因是棕底黑褐虎斑，纹路要比橘猫深得多才看得出来
+      const brownTabby = config.breed === 'maine_coon';
       if (part === 'head') {
         // 额头山形虎斑和顺着颧骨收尖的两道侧纹
-        ctx.fillStyle = 'rgba(130,62,16,0.34)';
+        ctx.fillStyle = brownTabby ? 'rgba(46,30,18,0.58)' : 'rgba(130,62,16,0.34)';
         ctx.beginPath();
         ctx.moveTo(256, 196);
         ctx.bezierCurveTo(245, 161, 244, 111, 256, 62);
@@ -96,7 +108,7 @@ function paintCoatCanvas(
         }
       } else if (part === 'tail') {
         // TubeGeometry 的 U 方向沿尾巴长度延伸，竖向条纹才能呈现真实的横环橘猫尾纹
-        ctx.fillStyle = 'rgba(118, 56, 14, 0.36)';
+        ctx.fillStyle = brownTabby ? 'rgba(42,27,16,0.6)' : 'rgba(118, 56, 14, 0.36)';
         for (let x = 26; x < 492; x += 56) {
           ctx.fillRect(x, 0, 22, 512);
         }
@@ -399,6 +411,12 @@ function createContactShadowTexture(): THREE.CanvasTexture {
 }
 
 const TORSO_Y = 0.43;
+/** 胸椎关节（衣身局部，乘体型比例）：腰线略低于胸口、贴着后背 */
+const WAIST_Y = -0.03;
+const WAIST_Z = -0.1;
+/** 颈椎关节：领口中心 */
+const NECK_Y = 0.25;
+const NECK_Z = 0.06;
 let sharedShadowTex: THREE.CanvasTexture | null = null;
 let sharedPawPrintTex: THREE.CanvasTexture | null = null;
 
@@ -579,9 +597,26 @@ export function buildCatRig(config: CatConfig): CatRig {
     jacketGeo.attributes.uv.setY(i, (y + 0.235) / 0.485);
   }
   jacketGeo.computeVertexNormals();
-  const jacketMesh = new THREE.Mesh(jacketGeo, outfitMat);
+
+  // 脊柱分两节：torsoGroup 本身是腰臀，胸椎骨骼挂着肩、脖子和头；衣身按高度在两节之间平滑过渡，
+  // 弓背、伏低、前探时唐装跟着弯而不是整块转动。胸椎关节在后背一侧，前倾时胸口收拢。
+  const hipsBone = new THREE.Bone();
+  const chest = new THREE.Bone();
+  chest.position.set(0, WAIST_Y * by, WAIST_Z * bz);
+  torsoGroup.add(hipsBone, chest);
+  const spineWeights = (p: THREE.Vector3) => {
+    const w = THREE.MathUtils.smoothstep(p.y, chest.position.y - 0.11 * by, chest.position.y + 0.09 * by);
+    return [1 - w, w];
+  };
+  /** 胸椎以上的刚体部件：换算到胸椎坐标后挂上去 */
+  const onChest = <T extends THREE.Object3D>(obj: T) => {
+    obj.position.sub(chest.position);
+    chest.add(obj);
+    return obj;
+  };
+  writeSkinWeights(jacketGeo, spineWeights);
+  const jacketMesh = createSkinnedMesh(jacketGeo, outfitMat, [hipsBone, chest], torsoGroup);
   jacketMesh.castShadow = jacketMesh.receiveShadow = true;
-  torsoGroup.add(jacketMesh);
 
   // 短衣下方露出的腹毛与臀部仍可在工坊上色。
   const torsoFurDome = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(1, 28, 18)), bodyMat);
@@ -602,10 +637,11 @@ export function buildCatRig(config: CatConfig): CatRig {
   collarRim.rotation.x = Math.PI / 2;
   collarRim.scale.y = bz / bx;
   collarRim.position.set(0, 0.249 * by, 0.057 * bz);
-  torsoGroup.add(collarBase, collarRim);
+  onChest(collarBase);
+  onChest(collarRim);
 
-  // 从领口探出的白胸毛，收尖在第一粒盘扣上方。
-  if (tabbyWhite) {
+  // 从领口探出的白胸毛，收尖在第一粒盘扣上方；缅因的鬃领用同一块，按 neckFluff 放宽。
+  if (tabbyWhite || (m.neckFluff > 0.15 && !config.isWhiteMold)) {
     const bib = trackGeo(new THREE.SphereGeometry(1, 32, 16));
     const pos = bib.getAttribute('position');
     for (let i = 0; i < pos.count; i++) {
@@ -616,16 +652,15 @@ export function buildCatRig(config: CatConfig): CatRig {
     }
     bib.computeVertexNormals();
     const bibMat = trackMat(new THREE.MeshStandardMaterial({ color: config.colors.belly, roughness: furRoughness }));
-    torsoGroup.add(new THREE.Mesh(bib, bibMat));
+    onChest(new THREE.Mesh(bib, bibMat));
   }
 
   // 前襟和盘扣共用衣身截面，随着胸腹曲线贴合。
   const seam = profile.slice(2, -1).map(([y, , depth, center]) =>
     new THREE.Vector3(0, y * by, (center + depth) * bz + 0.002));
-  const placket = new THREE.Mesh(
-    trackGeo(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(seam), 20, 0.0065, 6)), trimMat,
-  );
-  torsoGroup.add(placket);
+  const placketGeo = trackGeo(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(seam), 20, 0.0065, 6));
+  writeSkinWeights(placketGeo, spineWeights);
+  createSkinnedMesh(placketGeo, trimMat, [hipsBone, chest], torsoGroup);
   const loopGeo = trackGeo(new THREE.TorusGeometry(0.009, 0.0035, 6, 10));
   const beadGeo = trackGeo(new THREE.SphereGeometry(0.013, 10, 8));
   for (const index of [8, 6, 4]) {
@@ -642,12 +677,25 @@ export function buildCatRig(config: CatConfig): CatRig {
       loop.rotation.y = side * 0.13;
       frog.add(loop);
     }
-    torsoGroup.add(frog);
+    if (frog.position.y > chest.position.y) onChest(frog);
+    else torsoGroup.add(frog);
   }
 
+  // 颈椎：关节藏在领口里，头绕它点头、伸脖子时沿弧线移动；领口和下巴之间补一截颈毛，抬头低头不露缝
+  const neck = new THREE.Group();
+  neck.position.set(0, NECK_Y * by, NECK_Z * bz);
+  const neckBase = neck.position.clone();
+  onChest(neck);
+  const neckFur = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(0.1 * bx, 0.13 * bx, 0.2, 20, 1, true)), bodyMat,
+  );
+  neckFur.scale.z = bz / bx;
+  neckFur.position.y = 0.07;
+  neck.add(neckFur);
+
   const headGroup = new THREE.Group();
-  headGroup.position.set(0, 0.44 * by + 0.048, 0.084);
-  torsoGroup.add(headGroup);
+  headGroup.position.set(0, 0.44 * by + 0.048, 0.084).sub(neckBase);
+  neck.add(headGroup);
 
   const head = sculptHead(spec);
   const { rx: headRx, ry: headRy, rz: headRz, eyeX: eyeOffsetX, eyeY: eyeOffsetY, surfaceZ } = head;
@@ -805,12 +853,14 @@ export function buildCatRig(config: CatConfig): CatRig {
     ear.rotation.x = 0.16;
     // 耳尖簇毛：沿耳尖方向翘出一撮细毛，挂在耳朵网格下随耳朵一起转动
     if (m.earTuft && !config.isWhiteMold) {
+      // 缅因是标志性的猞猁长耳簇，比狸花加白那撮更长更粗
+      const lynx = spec.id === 'maine_coon' ? 1.8 : 1;
       for (const [lean, length] of [[0, 1], [0.35, 0.7], [-0.3, 0.62]]) {
         const tuft = new THREE.Mesh(earTuftGeo ??= trackGeo(
           new THREE.ConeGeometry(0.0095, 0.085, 6).translate(0, 0.0425, 0)), darkLineMat);
         tuft.position.set(side * m.earWidth * 0.0, m.earHeight * 0.97, m.earWidth * 0.06);
         tuft.rotation.z = -side * (0.12 + lean);
-        tuft.scale.set(1, length, 1);
+        tuft.scale.set(Math.sqrt(lynx), length * lynx, Math.sqrt(lynx));
         ear.add(tuft);
       }
     }
@@ -881,9 +931,10 @@ export function buildCatRig(config: CatConfig): CatRig {
   headGroup.add(heartMark);
 
   const {
-    leftArm, rightArm, leftElbow, rightElbow, leftWrist, rightWrist, leftLeg, rightLeg, tailPivot, tailTip, tailTube,
+    leftArm, rightArm, leftElbow, rightElbow, leftWrist, rightWrist, leftLeg, rightLeg, leftHind, rightHind,
+    tailPivot, tailTip, tailTube, tailBones,
   } = buildCatLimbs(
-    m, torsoGroup, bodyPivot, { outfitMat, trimMat, limbMat, pawMat, padMat, tailMat }, trackGeo, tabbyWhite,
+    m, torsoGroup, bodyPivot, { outfitMat, trimMat, limbMat, pawMat, padMat, tailMat }, trackGeo, tabbyWhite, chest,
   );
   paintTargets.push({ mesh: tailTube, part: 'tail' });
 
@@ -914,16 +965,15 @@ export function buildCatRig(config: CatConfig): CatRig {
   compactStaticChildren(
     torsoGroup,
     trackGeo,
-    new Set<THREE.Object3D>([jacketMesh, torsoFurDome, headGroup, leftArm, rightArm]),
+    new Set<THREE.Object3D>([jacketMesh, torsoFurDome]),
   );
+  compactStaticChildren(chest, trackGeo, new Set<THREE.Object3D>([neck, leftArm, rightArm]));
   // 前腿按关节分三段合批：上臂(袖子+袖口) / 小臂 / 爪子，各段材质数不变，Draw Calls 不增加
   for (const [arm, elbow, wrist] of [[leftArm, leftElbow, leftWrist], [rightArm, rightElbow, rightWrist]]) {
     compactStaticChildren(wrist, trackGeo);
     compactStaticChildren(elbow, trackGeo, new Set<THREE.Object3D>([wrist]));
     compactStaticChildren(arm, trackGeo, new Set<THREE.Object3D>([elbow]));
   }
-  compactStaticChildren(leftLeg, trackGeo);
-  compactStaticChildren(rightLeg, trackGeo);
   compactStaticChildren(dizzyStars, trackGeo);
   compactStaticChildren(angerMark, trackGeo);
   compactStaticChildren(heartMark, trackGeo);
@@ -933,6 +983,8 @@ export function buildCatRig(config: CatConfig): CatRig {
     bodyPivot,
     headGroup,
     torsoGroup,
+    chest,
+    neck,
     leftEar,
     rightEar,
     leftArm,
@@ -943,8 +995,11 @@ export function buildCatRig(config: CatConfig): CatRig {
     rightWrist,
     leftLeg,
     rightLeg,
+    leftHind,
+    rightHind,
     tailPivot,
     tailTip,
+    tailBones,
     express,
     cheekPawPrint,
     dizzyStars,
@@ -975,7 +1030,7 @@ function pulse(t: number, start: number, duration: number) {
   return Math.sin((t - start) * Math.PI / duration) ** 2;
 }
 
-const TEMPO = { orange: 0.93, siamese: 1.02, ragdoll: 1, american_shorthair: 0.97, sphynx: 1.09 };
+const TEMPO = { orange: 0.93, siamese: 1.02, ragdoll: 1, american_shorthair: 0.97, sphynx: 1.09, maine_coon: 0.88 };
 /** 待机循环长度（秒）。前 12 秒是侧耳/伸懒腰/叫/打盹，后段是下面的新增小动作 */
 const IDLE_CYCLE = 24;
 
@@ -1000,7 +1055,7 @@ const GROOM_LICK: ArmPose = [-1.3, 0.5, -0.324, -1.144, 1.338, -0.45, 1.3];
 const GROOM_WIPE_LOW: ArmPose = [-1.411, 0.5, 0.059, -1.576, 1.539, -0.45, 1.3];
 /** 擦脸终点：沿脸颊抹到眼睛外侧 */
 const GROOM_WIPE_HIGH: ArmPose = [-2, 0.496, 0.318, -0.959, 1.502, -0.45, 1.3];
-const blendPose = (a: ArmPose, b: ArmPose, k: number) => a.map((v, i) => v + (b[i] - v) * k);
+const blendPose = (a: ArmPose, b: ArmPose, k: number) => a.map((v, i) => v + (b[i] - v) * k) as unknown as ArmPose;
 
 /** 舔爪洗脸分段编排：抬爪(0–0.75s) → 舔三下 → 擦脸两下 → 放下(3.7–4.4s)。
  * 抬爪时腕先蜷、肘再屈、肩最后抬，放下时顺序反过来，爪子走弧线而不是整条腿一起转。 */
@@ -1101,6 +1156,9 @@ export function updateCatIdleAnimation(
 
   setCatRestPose(rig, 1 + Math.sin(t * 1.95) * 0.009 + 0.019 * stretch);
   rig.torsoGroup.rotation.x = 0;
+  // 伸懒腰时胸口挺起、脖子往上伸
+  rig.chest.rotation.x = -0.1 * stretch;
+  rig.neck.rotation.x = -0.12 * stretch;
   rig.headGroup.rotation.z = (tabby ? -0.075 : 0) + Math.sin(t * 0.92) * 0.024
     + 0.21 * listen - 0.15 * stretch + 0.19 * pet + (extra?.roll ?? 0);
   rig.headGroup.rotation.y += (yaw - rig.headGroup.rotation.y) * 0.11;
@@ -1157,6 +1215,11 @@ export function setCatRestPose(rig: CatRig, breathScale = 1): void {
   rig.torsoGroup.position.y = TORSO_Y * breathScale;
   rig.leftLeg.rotation.set(0, 0, 0);
   rig.rightLeg.rotation.set(0, 0, 0);
+  rig.chest.rotation.set(0, 0, 0);
+  rig.neck.rotation.set(0, 0, 0);
+  for (const leg of [rig.leftHind, rig.rightHind]) {
+    for (const joint of [leg.hip, leg.knee, leg.hock, leg.toes]) joint.rotation.set(0, 0, 0);
+  }
   rig.leftArm.rotation.set(-0.26, 0, 0.06);
   rig.rightArm.rotation.set(-0.26, 0, -0.06);
   for (const joint of [rig.leftElbow, rig.rightElbow, rig.leftWrist, rig.rightWrist]) joint.rotation.set(0, 0, 0);

@@ -2882,8 +2882,36 @@ export class RoomManager {
     // Limit concurrent active fights to 2 to avoid visual pileup
     if (room.activeFights.size >= 2) return;
 
+    // 丢纸团只能砸牌桌上的猫，被砸的猫会怪到旁边一只猫头上
+    const blameSeat = move === 'paper_ball'
+      ? this.pickPaperBallBlame(room, targetType, targetId, attackerType === 'seat' ? Number(attackerId) : null)
+      : undefined;
+    if (move === 'paper_ball' && blameSeat === undefined) return;
+
     room.fightCooldowns.set(attackerId, now);
     this.store.recordFightStat(userId, 'started');
+
+    if (move === 'paper_ball') {
+      // 偷偷丢的纸团没有格挡环节；对峙只是表现，服务器只保留飞行期间的记录
+      const fight: FightEvent = {
+        id: `f_${crypto.randomBytes(4).toString('hex')}`,
+        move,
+        attackerType,
+        attackerId,
+        targetType,
+        targetId,
+        startedAt: now,
+        parryWindowMs: 0,
+        outcome: 'hit',
+        blameSeat,
+      };
+      room.activeFights.set(fight.id, fight);
+      this.broadcastEvent(room, { type: 'fight:start', fight });
+      this.trackRoomTimer(room, () => {
+        room.activeFights.delete(fight.id);
+      }, 3000);
+      return;
+    }
 
     const parryWindowMs = move === 'dust_brawl' ? 900 : 1400;
     const fight: FightEvent = {
@@ -2926,6 +2954,24 @@ export class RoomManager {
         room.activeFights.delete(fight.id);
       }, 3600);
     }
+  }
+
+  /** 被砸的猫看向左右两侧的邻座，优先怪那只无辜的（不是真正丢纸团的） */
+  private pickPaperBallBlame(
+    room: InternalRoom,
+    targetType: 'seat' | 'spectator',
+    targetId: string,
+    attackerSeat: number | null,
+  ): number | undefined {
+    if (targetType !== 'seat') return undefined;
+    const target = Number(targetId);
+    if (!Number.isInteger(target) || target < 0 || target > 3) return undefined;
+    const occupied = (i: number) => room.seats[i].isAI || room.seats[i].userId !== null;
+    const neighbors = [(target + 1) % 4, (target + 3) % 4].filter(occupied);
+    const innocent = neighbors.filter((s) => s !== attackerSeat);
+    const pool = innocent.length > 0 ? innocent : neighbors;
+    if (pool.length === 0) return undefined;
+    return pool[Math.floor(Math.random() * pool.length)];
   }
 
   parryFight(roomCode: string, userId: string, fightId: string, counterBrawl: boolean): void {
