@@ -39,7 +39,8 @@ export interface CatRig {
   tailPivot: THREE.Group;
   tailTip: THREE.Group;
   tailBones: THREE.Bone[];
-  express: (blink: number, smile?: number, openMouth?: number) => void;
+  /** anger 0..1：压眼皮瞪眼、怒眉、张嘴露獠牙 */
+  express: (blink: number, smile?: number, openMouth?: number, anger?: number) => void;
   cheekPawPrint: THREE.Mesh;
   dizzyStars: THREE.Group;
   angerMark: THREE.Group;
@@ -704,7 +705,7 @@ export function buildCatRig(config: CatConfig): CatRig {
   headGroup.add(headMesh);
   paintTargets.push({ mesh: headMesh, part: 'head' });
 
-  const { geometry: eyeGeometry, blink } = createEyes(head);
+  const { geometry: eyeGeometry, blink, upperLid } = createEyes(head);
   const eyes = new THREE.Mesh(trackGeo(eyeGeometry), eyesMat);
   headGroup.add(eyes);
 
@@ -736,9 +737,52 @@ export function buildCatRig(config: CatConfig): CatRig {
   const mouth = createMouth(head, tabbyWhite);
   const lips = new THREE.Mesh(trackGeo(mouth.geometry), trackMat(new THREE.MeshBasicMaterial({ vertexColors: true })));
   headGroup.add(lips);
-  const express = (closed: number, smile = 0, openMouth = 0) => {
-    blink(THREE.MathUtils.clamp(closed, -0.12, 1), smile);
+  // 生气的脸：眉心上方两道往下压的怒眉、张嘴时露出的两颗獠牙。平时隐藏。
+  const angerFace = new THREE.Group();
+  angerFace.visible = false;
+  headGroup.add(angerFace);
+  const faceTube = (points: THREE.Vector3[], radius: number, material: THREE.Material) => {
+    const geo = trackGeo(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(points), 16, radius, 6));
+    const mesh = new THREE.Mesh(geo, material);
+    angerFace.add(mesh);
+    return mesh;
+  };
+  const lidLines: THREE.Mesh[] = [];
+  const { eyeWidth, eyeHeight } = head;
+  const browMat = trackMat(new THREE.MeshStandardMaterial({
+    color: config.colors.body === config.colors.ears ? 0x2a1d18 : 0x241713, roughness: 0.7,
+  }));
+  const fangs: THREE.Mesh[] = [];
+  const fangGeo = trackGeo(new THREE.ConeGeometry(0.0072, 0.024, 8).translate(0, -0.012, 0).rotateX(Math.PI));
+  const fangMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xfbf6ec, roughness: 0.35 }));
+  for (const side of [-1, 1]) {
+    // 怒眼睑：沿压低后的上眼睑画一道粗重的睑线（内低外高），再在内眼角上方压一笔短怒眉
+    lidLines.push(faceTube(upperLid(side, -0.12, 0, 1, 0.002), 0.0075, browMat));
+    faceTube([
+      pointOnFace(side * (eyeOffsetX - eyeWidth * 0.95), eyeOffsetY + eyeHeight * 0.72, 0.008),
+      pointOnFace(side * (eyeOffsetX - eyeWidth * 0.25), eyeOffsetY + eyeHeight * 1.18, 0.008),
+      pointOnFace(side * (eyeOffsetX + eyeWidth * 0.45), eyeOffsetY + eyeHeight * 1.55, 0.008),
+    ], 0.0085, browMat);
+    const fang = new THREE.Mesh(fangGeo, fangMat);
+    fang.position.copy(pointOnFace(side * 0.027, mouthY - 0.004, 0.006));
+    fang.rotation.z = side * 0.12;
+    angerFace.add(fang);
+    fangs.push(fang);
+  }
+  const express = (closed: number, smile = 0, openMouth = 0, anger = 0) => {
+    // 撇嘴会让外眼角耷下显得委屈，生气时眼睛不跟着撇
+    const eyeCurve = smile < 0 ? smile * (1 - anger) : smile;
+    blink(THREE.MathUtils.clamp(closed, -0.12, 1), eyeCurve, anger);
     mouth.pose(openMouth, smile);
+    angerFace.visible = anger > 0.6;
+    // 睑线按全怒睁眼画，眨眼、咽口水眯眼时先收起来
+    for (const lid of lidLines) lid.visible = closed < 0.2;
+    // 嘴张开时獠牙跟着露出来；闭嘴时收进唇线
+    const bite = THREE.MathUtils.smoothstep(openMouth, 0.12, 0.45) * anger;
+    for (const fang of fangs) {
+      fang.visible = bite > 0.05;
+      fang.scale.set(1, Math.max(0.01, bite), 1);
+    }
   };
 
   const coat = new THREE.Color(config.colors.body);
@@ -954,6 +998,7 @@ export function buildCatRig(config: CatConfig): CatRig {
       headMesh,
       eyes,
       lips,
+      angerFace,
       leftEar,
       rightEar,
       cheekPawPrint,

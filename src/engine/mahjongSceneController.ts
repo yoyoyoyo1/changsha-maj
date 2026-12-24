@@ -2025,7 +2025,9 @@ export class MahjongSceneController {
       if (this.mode === 'title') {
         rig.root.rotation.y += 0.28 * Math.sin(this.elapsed * 0.14 - SEAT_FACING_Y[i]);
       }
-      const activeMood = this.seatMoods[i].until > nowMs ? this.seatMoods[i].mood : 'neutral';
+      // 对峙中的猫一直处于戒备状态：不舔爪、不伸懒腰，待机小动作全部停掉
+      const activeMood = this.choreographer.isSeatInStandoff(i) ? 'alert'
+        : this.seatMoods[i].until > nowMs ? this.seatMoods[i].mood : 'neutral';
       updateCatIdleAnimation(
         rig,
         this.elapsed,

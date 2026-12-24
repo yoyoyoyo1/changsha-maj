@@ -3,7 +3,7 @@ import type { CatRig } from './catModel';
 
 /**
  * 丢纸团后的两猫对峙。
- * 姿态参照猫打架前的对峙：飞机耳（耳朵压平向两侧）、身体压低绷紧微微发抖、
+ * 姿态参照猫打架前的对峙：飞机耳（耳朵压平向两侧）、身体压低绷紧、
  * 侧身死盯对方、尾巴低垂甩动、炸毛、低沉长嚎“啊——呜”轮流对吼，中间紧张地咽口水。
  * 对峙只叠加在待机之上（头、耳、尾、躯干和表情），不占用座位，摸牌出牌照常进行。
  */
@@ -72,6 +72,8 @@ export function standoffPose(t: number, role: StandoffRole): StandoffPose {
     mouth = (0.82 * aa + 0.32 * uu) * k;
     lift = 0.08 * aa * k;
   }
+  // 不嚎叫时也咧着一点嘴低吼，露出獠牙尖
+  mouth = Math.max(mouth, 0.24 * k);
   const g = activeEvent(t, GULPS[role], GULP_LENGTH);
   const gulp = g === null ? 0 : Math.sin((g / GULP_LENGTH) * Math.PI) ** 2 * k;
 
@@ -92,7 +94,7 @@ const RAIL_R = 1.25;
 const RAIL_Y = 1.1;
 /** 跳上扶手的落点（离座位正前方往对手一侧偏一点）与最终贴脸位置 */
 const RAIL_START = 0.14;
-const RAIL_REACH = 0.38;
+const RAIL_REACH = 0.28;
 /** 被冤枉的猫晚 1.1 秒才反应过来 */
 const ROLE_DELAY: Record<StandoffRole, number> = { accuser: 0, accused: 1.1 };
 /** 沿扶手挪动的步数和起止时刻（相对各自反应时刻） */
@@ -176,7 +178,7 @@ export function standoffPlacement(t: number, role: StandoffRole, route: Standoff
   const x = baseX + (ax - baseX) * hop + (bx - ax) * along;
   const z = baseZ + (az - baseZ) * hop + (bz - az) * along;
   const lift = along > 0 && along < 1 ? step.lift : 0;
-  const y = SEAT_Y + (RAIL_Y - SEAT_Y) * hop + 0.14 * Math.sin(Math.PI * hop) + 0.012 * lift;
+  const y = SEAT_Y + (RAIL_Y - SEAT_Y) * hop + 0.14 * Math.sin(Math.PI * hop);
   return { x, y, z, climb: hop, along, paws, stepLift: lift, stepSide: step.side };
 }
 
@@ -189,6 +191,9 @@ export function standoffGulpStarts(role: StandoffRole): readonly number[] {
 }
 
 const wrapAngle = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
+/** 贴脸时扭头的一侧（两只猫相同，所以脸朝相反方向）和头顶歪开的幅度 */
+const AWAY_SIDE = 1;
+const ROLL_AWAY = 0.45;
 
 /**
  * 把对峙姿态叠加到已完成待机更新的猫身上。
@@ -213,19 +218,18 @@ export function applyStandoffPose(
   const facing = homeYaw + toOpponent * bodyTurn;
   const rel = wrapAngle(toOpponent + homeYaw - facing);
   const side = Math.sign(rel) || 1;
-  // 贴脸后两只猫都把脸扭向桌子外侧、头歪过去，用脸颊和耳朵对着对方
-  const toCenter = wrapAngle(Math.atan2(-place.x, -place.z) - facing);
-  const outward = -(Math.sign(toCenter) || 1);
+  // 贴脸后两只猫都往自己的同一侧扭头：面对面时两张脸就朝相反方向，各自背着对方，用脸颊和耳朵顶着对方
+  const away = AWAY_SIDE;
   const close = smoother(along, 0.55, 1) * k;
 
   const turn = Math.max(k, confused);
   // 脖子分走一部分转向，头只转剩下的
-  const headYaw = rel * 0.5 * (1 - close) + outward * 0.85 * close;
+  const headYaw = rel * 0.5 * (1 - close) + away * 1.05 * close;
   rig.headGroup.rotation.y = THREE.MathUtils.lerp(rig.headGroup.rotation.y, headYaw, turn);
   // 歪头：贴脸时头顶往外侧歪开（两颗头不会顶在一起）；还没贴近时略偏离对手一侧；困惑时歪得更明显
-  rig.headGroup.rotation.z += -side * 0.2 * k * (1 - close) + outward * 0.5 * close + side * 0.32 * confused;
+  rig.headGroup.rotation.z += -side * 0.2 * k * (1 - close) + away * ROLL_AWAY * close + side * 0.32 * confused;
   rig.headGroup.rotation.x = THREE.MathUtils.lerp(rig.headGroup.rotation.x, 0.1, k)
-    - pose.lift + 0.075 * pose.gulp + 0.004 * k * Math.sin(t * 41);
+    - pose.lift + 0.075 * pose.gulp;
 
   // 飞机耳：耳朵往后压平、向两侧打开
   rig.leftEar.rotation.x = THREE.MathUtils.lerp(rig.leftEar.rotation.x, -0.55, ears);
@@ -245,16 +249,20 @@ export function applyStandoffPose(
     leg.toes.rotation.x += legs[3];
   }
 
-  // 全身绷紧：压低前胸、炸毛、细微发抖；贴脸后胸口和脖子再往前探，一点一点往里挤
-  const inch = close * (0.04 + 0.012 * Math.sin(t * 0.9));
-  // 抬高量按后腿展开后最低点实测：脚掌仍踩在支撑面上
-  rig.bodyPivot.position.y += 0.21 * paws + 0.155 * crouch - 0.028 * k;
-  rig.bodyPivot.position.x += 0.0028 * k * Math.sin(t * 53);
-  rig.bodyPivot.position.z += inch;
-  rig.torsoGroup.rotation.x += 0.08 * k + 0.2 * paws;
-  rig.chest.rotation.x += 0.12 * k + 0.16 * close + 0.18 * paws;
-  // 脖子伸向对手，头往回抬，脸保持平视；咽口水时喉咙一沉
-  rig.neck.rotation.x += 0.14 * close + 0.05 * pose.gulp;
+  // 全身绷紧：四只脚踩稳不动，只有上身压低前倾、炸毛、微微发抖。
+  // 抬高量按后腿展开后最低点实测，脚掌仍踩在支撑面上；身体整体不再下沉或前后滑。
+  rig.bodyPivot.position.y += 0.21 * paws + 0.155 * crouch;
+  const torsoPitch = 0.08 * k + 0.2 * paws;
+  rig.torsoGroup.rotation.x += torsoPitch;
+  // 发抖只在胸椎：两个不成整数比的频率叠加，不会看成规律的摆动；前腿在肩部反向抵消，前爪不跟着晃
+  const quiver = k * (1 - paws);
+  const shakeZ = quiver * (0.009 * Math.sin(t * 47) + 0.005 * Math.sin(t * 71 + 1.3));
+  const shakeX = quiver * 0.006 * Math.sin(t * 59 + 0.7);
+  const chestPitch = 0.12 * k + 0.16 * close + 0.18 * paws + shakeX;
+  rig.chest.rotation.x += chestPitch;
+  rig.chest.rotation.z += shakeZ;
+  // 贴脸后脖子往前探，一点一点往里挤；咽口水时喉咙一沉
+  rig.neck.rotation.x += close * (0.14 + 0.03 * Math.sin(t * 0.9)) + 0.05 * pose.gulp;
   rig.neck.rotation.y += rel * 0.3 * turn * (1 - close);
   rig.headGroup.rotation.x -= 0.16 * close + 0.08 * k;
   rig.torsoGroup.scale.x *= 1 + 0.05 * k;
@@ -264,8 +272,12 @@ export function applyStandoffPose(
   const reach = THREE.MathUtils.lerp(rig.leftArm.rotation.x, -1.25, paws);
   const stepL = place.stepSide < 0 ? place.stepLift : 0;
   const stepR = place.stepSide > 0 ? place.stepLift : 0;
-  rig.leftArm.rotation.x = reach - 0.45 * stepL;
-  rig.rightArm.rotation.x = THREE.MathUtils.lerp(rig.rightArm.rotation.x, -1.25, paws) - 0.45 * stepR;
+  // 上身前倾和发抖时前腿在肩部反向转回，前爪仍竖直踩在原处（搭爪时由伸爪接管）
+  const plant = (torsoPitch + chestPitch) * (1 - paws);
+  rig.leftArm.rotation.x = reach - 0.45 * stepL - plant;
+  rig.rightArm.rotation.x = THREE.MathUtils.lerp(rig.rightArm.rotation.x, -1.25, paws) - 0.45 * stepR - plant;
+  rig.leftArm.rotation.z -= shakeZ;
+  rig.rightArm.rotation.z -= shakeZ;
   rig.leftElbow.rotation.x += 0.5 * stepL;
   rig.rightElbow.rotation.x += 0.5 * stepR;
 
@@ -273,6 +285,6 @@ export function applyStandoffPose(
   rig.tailPivot.rotation.y = THREE.MathUtils.lerp(rig.tailPivot.rotation.y, Math.sin(t * 2.3) * 0.36, k);
   rig.tailTip.rotation.z = THREE.MathUtils.lerp(rig.tailTip.rotation.z, 0.22 + Math.sin(t * 4.6) * 0.3, k);
 
-  if (k > 0.02 || confused > 0.02) rig.express(pose.lids, pose.smile, pose.mouth);
+  if (k > 0.02 || confused > 0.02) rig.express(pose.lids, pose.smile, pose.mouth, k);
   rig.angerMark.visible = k > 0.55;
 }
