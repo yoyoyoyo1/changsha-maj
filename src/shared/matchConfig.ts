@@ -7,6 +7,8 @@ export const VALID_AI_PROFILES: readonly AIProfileId[] = [
   'auto',
   'gen4',
   'gen3.5',
+  'gen2.4',
+  'gen1.5',
 ] as const;
 export const DEFAULT_AI_PROFILE: AIProfileId = 'auto';
 
@@ -24,6 +26,20 @@ export const AI_PROFILE_CATALOG: readonly Omit<AIProfileOption, 'available' | 'i
     shortLabel: 'Gen3.5',
     description: '92通道全求人/将将胡/动态七对/筋壁 · 117万局 PPO',
     badge: 'V3',
+  },
+  {
+    id: 'gen2.4',
+    label: 'V4 Gen 2.4 · 雀杰',
+    shortLabel: 'Gen2.4',
+    description: 'Gen 4 蒸馏 · 72 万参数 · 双鸟训练',
+    badge: '轻量',
+  },
+  {
+    id: 'gen1.5',
+    label: 'V4 Gen 1.5 · 雀士',
+    shortLabel: 'Gen1.5',
+    description: 'Gen 4 蒸馏 · 28 万参数 · 双鸟训练',
+    badge: '入门',
   },
 ] as const;
 

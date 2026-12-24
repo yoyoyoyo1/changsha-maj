@@ -455,7 +455,7 @@ test('AI 一选提示与牌谱复盘分析可输出合法 Top-3、预期净分�
   }
 });
 
-test('开房可按房间独立切换 AI 类别（Gen 4、Gen 3.5）并兼容下线旧编号', async () => {
+test('开房可以切换四档 AI，蒸馏模型独立加载并兼容下线旧编号', async () => {
   const profiles = listAIProfileOptions();
   const byId = new Map(profiles.map((p) => [p.id, p]));
   assert.equal(byId.get('gen4')?.available, true);
@@ -500,6 +500,29 @@ test('开房可按房间独立切换 AI 类别（Gen 4、Gen 3.5）并兼容下�
     const view = engine.getPublicState(engine.getDecisionSeat());
     const [prediction] = await policy.predict([view]);
     assert.ok(view.legalActionIds.includes(prediction.id));
+
+    // 切换到两个蒸馏模型，确认按所选档位真实推理，并且切回时能复用对应实例。
+    for (const id of ['gen2.4', 'gen1.5'] as const) {
+      assert.equal(byId.get(id)?.available, true);
+      assert.equal(byId.get(id)?.isDefault, false);
+      assert.equal(normalizeAIProfile(id), id);
+      assert.equal(getAIProfileShortLabel(id), id === 'gen2.4' ? 'Gen2.4' : 'Gen1.5');
+      manager.updateSettings(lobbyRoom.roomCode, host.id, { aiProfile: id });
+      assert.equal(lobbyRoom.settings.aiProfile, id);
+      const student = await manager.resolveRoomAIPolicy(lobbyRoom);
+      assert.ok(student);
+      assert.equal(student.name, `v4-${id}-distill`);
+      assert.equal(student.info?.channels, 108);
+      for (const other of profiles) {
+        assert.equal(policyMatchesProfile(student, other.id), other.id === id);
+      }
+      const [move] = await student.predict([view]);
+      assert.ok(view.legalActionIds.includes(move.id));
+      assert.ok(Number.isFinite(move.value));
+      assert.equal(await manager.resolveRoomAIPolicy(lobbyRoom), student);
+    }
+    manager.updateSettings(lobbyRoom.roomCode, host.id, { aiProfile: 'gen4' });
+    assert.equal(await manager.resolveRoomAIPolicy(lobbyRoom), policy);
   } finally {
     manager.destroy();
     await policy.release();

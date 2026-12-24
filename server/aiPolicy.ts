@@ -61,6 +61,8 @@ export interface GameAIStatus {
 const PROFILE_MODEL_DIRS: Record<Exclude<AIProfileId, 'auto'>, string> = {
   gen4: 'models/gen4',
   'gen3.5': 'models/gen3.5',
+  'gen2.4': 'models/gen2.4',
+  'gen1.5': 'models/gen1.5',
 };
 
 /** 根据开房列表的顺序查找默认模型，保证自动选择和大厅推荐一致。 */
@@ -100,9 +102,7 @@ export function policyMatchesProfile(policy: GameAIPolicy | null, profile: AIPro
   if (profile === 'auto') return true;
   const lowerPath = (policy.modelPath ?? '').replace(/\\/g, '/').toLowerCase();
   const lowerName = policy.name.toLowerCase();
-  if (profile === 'gen4') return lowerPath.includes('/gen4/') || lowerName.includes('gen4');
-  if (profile === 'gen3.5') return lowerPath.includes('/gen3.5/') || lowerName.includes('gen3.5');
-  return false;
+  return lowerPath.includes(`/${profile}/`) || lowerName.includes(profile);
 }
 
 /** 按房间指定的 AI 类别按需加载对应 ONNX 策略；缺失文件时返回 null。 */
@@ -436,6 +436,8 @@ export function wrapNodePolicy(handle: NodePolicyHandle, name?: string): GameAIP
   if (inferredName == null) {
     if (lower.includes('gen4')) inferredName = isV4 ? 'v4-gen4-ppo' : 'v3-gen4-ppo';
     else if (lower.includes('gen3.5')) inferredName = 'v3-gen3.5-ppo';
+    else if (lower.includes('gen2.4')) inferredName = 'v4-gen2.4-distill';
+    else if (lower.includes('gen1.5')) inferredName = 'v4-gen1.5-distill';
     else if (lower.includes('gen3.4') || lower.includes('gen3.8')) inferredName = 'v3-gen3.4-ppo';
     else if (lower.includes('v2-gen3')) inferredName = 'v2-gen3-ppo';
     else if (isV4) inferredName = 'v4-ppo-onnx';

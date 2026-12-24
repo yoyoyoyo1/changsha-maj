@@ -42,8 +42,8 @@ export const RoomLobbyModal: React.FC<RoomLobbyModalProps> = ({
     aiProfiles ??
     AI_PROFILE_CATALOG.map((item) => ({
       ...item,
-      available: item.id !== 'gen4',
-      isDefault: item.id === 'gen3.5',
+      available: true,
+      isDefault: item.id === 'gen4',
     }))
   ).filter((p) => p.available);
   const currentAIProfile = room.settings.aiProfile ?? 'auto';

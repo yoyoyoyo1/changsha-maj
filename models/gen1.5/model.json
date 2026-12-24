@@ -1,0 +1,79 @@
+{
+  "featureVersion": 4,
+  "actionVersion": 1,
+  "channels": 108,
+  "tiles": 27,
+  "actionCount": 171,
+  "actionIds": {
+    "discard": 0,
+    "ting": 27,
+    "an_gang": 54,
+    "bu_gang": 81,
+    "kai_shai": 108,
+    "midway_sixi": 135,
+    "chi_low": 162,
+    "chi_middle": 163,
+    "chi_high": 164,
+    "peng": 165,
+    "gang": 166,
+    "hu": 167,
+    "pass": 168,
+    "qishou_hu": 169,
+    "haidi": 170
+  },
+  "tier": "gen1.5",
+  "arch": "v4_tiny",
+  "params": 282656,
+  "birdCounts": [
+    2
+  ],
+  "smoke": false,
+  "epoch": 45,
+  "evalVsGen0": {
+    "rounds": 512,
+    "meanNet": 0.6895,
+    "ci95": 0.6498,
+    "winRate": 0.2871,
+    "dahuRate": 0.0625,
+    "dealInRate": 0.1113,
+    "drawRate": 0.0566
+  },
+  "evalVsGen4_1v3": {
+    "rounds": 512,
+    "meanNet": -0.6191,
+    "ci95": 0.5311,
+    "winRate": 0.2344,
+    "dahuRate": 0.0469,
+    "dealInRate": 0.0996,
+    "drawRate": 0.043
+  },
+  "evalVsGen4_3v1": {
+    "rounds": 512,
+    "meanNet": -0.0221,
+    "ci95": 0.2162,
+    "winRate": 0.2572,
+    "dahuRate": 0.0677,
+    "dealInRate": 0.1139,
+    "drawRate": 0.0352
+  },
+  "mirrorVsGen4": -0.3206,
+  "source": "online_distill_from_gen4",
+  "updates": 15,
+  "teacher": "distill-from-gen4-gen1.5",
+  "embeddingSize": 128,
+  "inputs": [
+    "features",
+    "legal_action_mask"
+  ],
+  "outputs": [
+    "logits",
+    "value",
+    "embedding"
+  ],
+  "opset": 17,
+  "sha256": "2cf18ce689599e1534e4353404b332cc1cb5b3f66ec5e61f7cc580b77c776f75",
+  "verifiedBatchSizes": [
+    1,
+    16
+  ]
+}
