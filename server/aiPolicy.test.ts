@@ -339,7 +339,10 @@ test('RoomManager 默认加载 V4 Gen 4 模型可完整驱动 AI 出牌且零回
   try {
     const status = manager.getAIStatus();
     assert.equal(status.mode, 'onnx');
-    assert.equal(status.name, 'v4-gen4-ppo');
+    assert.equal(
+      status.name,
+      policy.info?.arch === 'gen41' ? 'v4-gen4.1-ppo' : 'v4-gen4-ppo',
+    );
     assert.equal(policy.info?.featureVersion, 4);
     assert.equal(policy.info?.channels, 108);
     assert.ok(typeof status.epoch === 'number' && status.epoch >= 1);
