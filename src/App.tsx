@@ -73,6 +73,7 @@ import {
   Cloud,
   Sliders,
   ScrollText,
+  Shield,
   Zap,
   X,
 } from './components/icons';
@@ -143,7 +144,7 @@ export default function App() {
 
   // 弹窗状态
   const [showWorkshop, setShowWorkshop] = useState(false);
-  const [showInviteCodes, setShowInviteCodes] = useState(false);
+  const [inviteModalTab, setInviteModalTab] = useState<'codes' | 'users' | null>(null);
   const [showPaipuModal, setShowPaipuModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showPauseModal, setShowPauseModal] = useState(false);
@@ -674,7 +675,7 @@ export default function App() {
         if (showSettingsModal) setShowSettingsModal(false);
         else if (showPaipuModal) setShowPaipuModal(false);
         else if (showWorkshop) setShowWorkshop(false);
-        else if (showInviteCodes) setShowInviteCodes(false);
+        else if (inviteModalTab) setInviteModalTab(null);
         else if (fightTarget) setFightTarget(null);
         else if (roomRef.current && roomRef.current.phase === 'playing') {
           setShowPauseModal((v) => !v);
@@ -682,7 +683,7 @@ export default function App() {
         return;
       }
 
-      if (showPauseModal || showSettingsModal || showPaipuModal || showWorkshop || showInviteCodes || fightTarget || incomingFight) {
+      if (showPauseModal || showSettingsModal || showPaipuModal || showWorkshop || inviteModalTab || fightTarget || incomingFight) {
         return;
       }
       if ((e.code === 'Enter' || e.code === 'Space') && e.repeat) return;
@@ -748,7 +749,7 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showPauseModal, showWorkshop, showPaipuModal, showInviteCodes, showSettingsModal, fightTarget, incomingFight, sendWs]);
+  }, [showPauseModal, showWorkshop, showPaipuModal, inviteModalTab, showSettingsModal, fightTarget, incomingFight, sendWs]);
 
   const handleStartSinglePlayer = async () => {
     setLobbyError(null);
@@ -1070,9 +1071,20 @@ export default function App() {
               </button>
               {user && (
                 <>
+                  {user.isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => setInviteModalTab('users')}
+                      aria-label="账号管理与重置密码"
+                      title="账号管理与重置密码"
+                      className="th-pill rounded-lg p-2 text-[#e8d4b4] hover:border-[#dfc070]"
+                    >
+                      <Shield className="h-4 w-4 text-[#79c496]" />
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={() => setShowInviteCodes(true)}
+                    onClick={() => setInviteModalTab('codes')}
                     aria-label="注册码管理"
                     title="注册码管理"
                     className="th-pill rounded-lg p-2 text-[#e8d4b4] hover:border-[#dfc070]"
@@ -1537,10 +1549,14 @@ export default function App() {
         </Suspense>
       )}
 
-      {/* ==================== 注册码管理 ==================== */}
-      {showInviteCodes && user && (
+      {/* ==================== 注册码与账号管理 ==================== */}
+      {inviteModalTab && user && (
         <Suspense fallback={null}>
-          <InviteCodeModal onClose={() => setShowInviteCodes(false)} />
+          <InviteCodeModal
+            isAdmin={Boolean(user.isAdmin)}
+            initialTab={inviteModalTab}
+            onClose={() => setInviteModalTab(null)}
+          />
         </Suspense>
       )}
     </div>

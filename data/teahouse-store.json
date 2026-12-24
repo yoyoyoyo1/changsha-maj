@@ -224,6 +224,44 @@
       "createdAt": "2026-12-23T13:57:10.395Z",
       "isAdmin": false,
       "isGuest": true
+    },
+    {
+      "id": "u_guest_2df425e7adb9",
+      "username": "岳麓茶客#6064",
+      "passwordSalt": "d4af0309fdec4336694665f2d8ea62be",
+      "passwordHash": "a232feecd92bb5283dc6e3fafcc546d3762cf83bf5f1a2cf0fc213608d6eaf0af1a3e675f0ace7de6f12f0926dc2a430e7e2e654e688f84b53d6e2677d847d2e",
+      "catConfig": {
+        "name": "茶客#6064",
+        "breed": "orange",
+        "pattern": "tabby",
+        "blush": true,
+        "isWhiteMold": false,
+        "colors": {
+          "body": "#f0a64c",
+          "belly": "#faf0de",
+          "ears": "#e08b32",
+          "innerEars": "#f4b7ae",
+          "limbs": "#f0a64c",
+          "paws": "#fcf8f0",
+          "pads": "#f0a1a7",
+          "tail": "#e8963d",
+          "eyes": "#c4842c",
+          "outfitPrimary": "#c6362b",
+          "outfitTrim": "#e4c269"
+        },
+        "paintStrokes": []
+      },
+      "stats": {
+        "gamesPlayed": 0,
+        "wins": 0,
+        "daHuWins": 0,
+        "totalScore": 0,
+        "fightsStarted": 0,
+        "parriesWon": 0
+      },
+      "createdAt": "2026-12-24T04:25:22.449Z",
+      "isAdmin": false,
+      "isGuest": true
     }
   ],
   "inviteCodes": [
@@ -387,6 +425,12 @@
       "userId": "u_guest_1e3736bf1e35",
       "createdAt": 1798034230396,
       "expiresAt": 1799243830396
+    },
+    {
+      "token": "cd1ab70ae7aaf5f922f8611d250424e04bec313ff805298d655fe332aecf942f",
+      "userId": "u_guest_2df425e7adb9",
+      "createdAt": 1798086322449,
+      "expiresAt": 1799295922449
     }
   ],
   "paipuRecords": []

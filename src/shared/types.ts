@@ -138,6 +138,17 @@ export interface InviteCodeInfo {
   isPreset?: boolean;
 }
 
+export interface AdminUserSummary {
+  id: string;
+  username: string;
+  catName: string;
+  breed: CatBreedId;
+  stats: UserStats;
+  createdAt: string;
+  isAdmin: boolean;
+  authType: 'local' | 'firebase';
+}
+
 export interface SeatSlot {
   seatIndex: number; // 0..3 (East, South, West, North)
   userId: string | null;

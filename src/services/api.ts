@@ -1,4 +1,5 @@
 import type {
+  AdminUserSummary,
   AIAdviceResult,
   AIProfileOption,
   CatConfig,
@@ -84,6 +85,15 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({}),
     }),
+  getAdminUsers: () => apiFetch<{ users: AdminUserSummary[] }>('/api/admin/users'),
+  resetUserPassword: (userId: string, newPassword: string) =>
+    apiFetch<{ ok: boolean; user: AdminUserSummary; revokedSessions: number }>(
+      `/api/admin/users/${encodeURIComponent(userId)}/reset-password`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ newPassword }),
+      },
+    ),
   getPaipuList: () => apiFetch<{ records: PaipuRecord[] }>('/api/paipu'),
   deletePaipu: (id: string) =>
     apiFetch<{ ok: boolean }>(`/api/paipu/${encodeURIComponent(id)}`, {
