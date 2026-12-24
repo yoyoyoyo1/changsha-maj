@@ -56,14 +56,18 @@ export interface GameAIStatus {
 const PROFILE_MODEL_DIRS: Record<Exclude<AIProfileId, 'auto' | 'rule'>, string> = {
   gen4: 'models/gen4',
   'gen3.5': 'models/gen3.5',
+  'gen3.4': 'models/gen3.4',
   'v2-gen3': 'models/v2-gen3',
   gen1: 'models/gen1',
 };
 
-/** 优先加载最新 V3 Gen 4 / Gen 3.5 模型，不存在时自动回落至 V2 Gen 3 / V1 Gen 1。 */
-const DEFAULT_MODEL_CANDIDATES = ['models/gen4', 'models/gen3.5', 'models/v2-gen3', 'models/gen1'];
+/** 根据开房列表的顺序查找默认模型，保证自动选择和大厅推荐一致。 */
+const DEFAULT_MODEL_CANDIDATES = AI_PROFILE_CATALOG.flatMap(({ id }) =>
+  id === 'auto' || id === 'rule' ? [] : [PROFILE_MODEL_DIRS[id]],
+);
 const ADVICE_TEMPERATURE = 1.6;
 
+/** 模型权重与描述文件齐全时才允许选择。 */
 function hasModelDirReady(dir: string): boolean {
   const { modelPath, infoPath } = resolveModelFiles(dir);
   return existsSync(modelPath) && existsSync(infoPath);
@@ -98,6 +102,7 @@ export function policyMatchesProfile(policy: GameAIPolicy | null, profile: AIPro
   const lowerName = policy.name.toLowerCase();
   if (profile === 'gen4') return lowerPath.includes('/gen4/') || lowerName.includes('gen4');
   if (profile === 'gen3.5') return lowerPath.includes('/gen3.5/') || lowerName.includes('gen3.5');
+  if (profile === 'gen3.4') return lowerPath.includes('/gen3.4/') || lowerName.includes('gen3.4');
   if (profile === 'v2-gen3') return lowerPath.includes('/v2-gen3/') || lowerName.includes('v2-gen3');
   if (profile === 'gen1') return lowerPath.includes('/gen1/') || lowerName.includes('gen1');
   return false;
@@ -336,23 +341,19 @@ export function wrapNodePolicy(handle: NodePolicyHandle, name?: string): GameAIP
   const lower = handle.modelPath.toLowerCase();
   const isV3 = handle.info.featureVersion === 3;
   const isV2 = handle.info.featureVersion === 2;
-  const inferredName =
-    name ??
-    (lower.includes('gen4')
-      ? 'v3-gen4-ppo'
-      : lower.includes('gen3.5')
-        ? 'v3-gen3.5-ppo'
-        : lower.includes('v2-gen3')
-          ? 'v2-gen3-ppo'
-          : isV3
-            ? 'v3-ppo-onnx'
-            : isV2 && lower.includes('ppo')
-              ? 'v2-ppo-onnx'
-              : isV2
-                ? 'v2-sl-onnx'
-                : lower.includes('ppo')
-                  ? 'ppo-onnx'
-                  : 'gen1-onnx');
+
+  // 指定模型优先按目录命名，手动加载的旧版 gen3.8 路径也使用新的实战名称。
+  let inferredName = name;
+  if (inferredName == null) {
+    if (lower.includes('gen4')) inferredName = 'v3-gen4-ppo';
+    else if (lower.includes('gen3.5')) inferredName = 'v3-gen3.5-ppo';
+    else if (lower.includes('gen3.4') || lower.includes('gen3.8')) inferredName = 'v3-gen3.4-ppo';
+    else if (lower.includes('v2-gen3')) inferredName = 'v2-gen3-ppo';
+    else if (isV3) inferredName = 'v3-ppo-onnx';
+    else if (isV2) inferredName = lower.includes('ppo') ? 'v2-ppo-onnx' : 'v2-sl-onnx';
+    else inferredName = lower.includes('ppo') ? 'ppo-onnx' : 'gen1-onnx';
+  }
+
   return {
     name: inferredName,
     modelPath: handle.modelPath,
@@ -366,7 +367,7 @@ export function wrapNodePolicy(handle: NodePolicyHandle, name?: string): GameAIP
   };
 }
 
-/** 按环境变量与本地权重文件自动加载默认 ONNX AI；优先 V2 Gen 3 -> V2 Gen 2 -> V1 Gen 1。 */
+/** 优先加载环境变量指定的策略，未指定时按开房列表顺序加载可用权重。 */
 export async function loadDefaultGamePolicy(): Promise<GameAIPolicy | null> {
   const mode = (process.env.MAHJONG_AI_MODE ?? 'onnx').trim().toLowerCase();
   if (mode === 'rule' || mode === 'off' || mode === 'disabled') {

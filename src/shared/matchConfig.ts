@@ -7,6 +7,7 @@ export const VALID_AI_PROFILES: readonly AIProfileId[] = [
   'auto',
   'gen4',
   'gen3.5',
+  'gen3.4',
   'v2-gen3',
   'gen1',
   'rule',
@@ -26,6 +27,13 @@ export const AI_PROFILE_CATALOG: readonly Omit<AIProfileOption, 'available' | 'i
     label: 'V3 Gen 3.5 · 雀豪',
     shortLabel: 'Gen3.5',
     description: '92通道全求人/将将胡/动态七对/筋壁 · 117万局 PPO',
+    badge: 'V3',
+  },
+  {
+    id: 'gen3.4',
+    label: 'V3 Gen 3.4',
+    shortLabel: 'Gen3.4',
+    description: '92 通道 · 约 547 万参数 · 110 万局 PPO 训练',
     badge: 'V3',
   },
   {
@@ -51,28 +59,22 @@ export const AI_PROFILE_CATALOG: readonly Omit<AIProfileOption, 'available' | 'i
   },
 ] as const;
 
+/** 将旧房间和旧客户端使用的 gen3.8 映射到同一模型的正式编号。 */
 export function normalizeAIProfile(raw: unknown): AIProfileId {
-  if (
-    raw === 'auto' ||
-    raw === 'gen4' ||
-    raw === 'gen3.5' ||
-    raw === 'v2-gen3' ||
-    raw === 'gen1' ||
-    raw === 'rule'
-  ) {
-    return raw;
-  }
-  return DEFAULT_AI_PROFILE;
+  if (raw === 'gen3.8') return 'gen3.4';
+  return VALID_AI_PROFILES.find((id) => id === raw) ?? DEFAULT_AI_PROFILE;
 }
 
+/** 获取牌桌使用的简短名称，兼容旧房间存档。 */
 export function getAIProfileShortLabel(profile?: AIProfileId): string {
-  if (!profile || profile === 'auto') return '最强AI';
-  return AI_PROFILE_CATALOG.find((item) => item.id === profile)?.shortLabel ?? '最强AI';
+  const id = normalizeAIProfile(profile);
+  return AI_PROFILE_CATALOG.find((item) => item.id === id)?.shortLabel ?? '最强AI';
 }
 
+/** 获取房间显示的完整模型名。 */
 export function getAIProfileLabel(profile?: AIProfileId): string {
-  if (!profile || profile === 'auto') return '最强神经网（自动）';
-  return AI_PROFILE_CATALOG.find((item) => item.id === profile)?.label ?? '最强神经网（自动）';
+  const id = normalizeAIProfile(profile);
+  return AI_PROFILE_CATALOG.find((item) => item.id === id)?.label ?? '最强神经网（自动）';
 }
 
 export function normalizeTotalRounds(raw: unknown): MatchRoundLimit {

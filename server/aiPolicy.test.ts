@@ -5,11 +5,13 @@ import { chooseGen0 } from '../src/mahjong-core/ai/gen0.ts';
 import { encodeBatch } from '../src/mahjong-core/features/encoder.ts';
 import { loadOrBuildSuitTable } from '../src/mahjong-core/inference/nodePolicy.ts';
 import { createDefaultCatConfig } from '../src/shared/catBreeds.ts';
+import { getAIProfileLabel, getAIProfileShortLabel, normalizeAIProfile } from '../src/shared/matchConfig.ts';
 import type { PaipuAIReview, PaipuRecord, UserProfile } from '../src/shared/types.ts';
 import {
   analyzeRoundDecisions,
   listAIProfileOptions,
   loadDefaultGamePolicy,
+  policyMatchesProfile,
   type GameAIPolicy,
   type RecordedDecisionSample,
 } from './aiPolicy.ts';
@@ -368,11 +370,17 @@ test('AI 一选提示与牌谱复盘分析可输出合法 Top-3、预期净分�
   }
 });
 
-test('开房可按房间独立切换 AI 类别（V3 Gen 3.5 / V2 Gen 3 / V1 Gen 1 / 经典规则，已剔除 Gen 2）', async () => {
+test('开房可按房间独立切换 AI 类别（Gen 3.5、Gen 3.4、Gen 3、Gen 1 和经典规则）', async () => {
   const profiles = listAIProfileOptions();
   const byId = new Map(profiles.map((p) => [p.id, p]));
   assert.equal(byId.get('gen3.5')?.available, true);
   assert.equal(byId.get('gen3.5')?.isDefault, true);
+  assert.equal(byId.get('gen3.4')?.available, true);
+  assert.equal(byId.get('gen3.4')?.isDefault, false);
+  assert.equal(normalizeAIProfile('gen3.8'), 'gen3.4');
+  assert.equal(getAIProfileLabel('gen3.4'), 'V3 Gen 3.4');
+  assert.equal(getAIProfileShortLabel('gen3.4'), 'Gen3.4');
+  assert.ok(!profiles.some((p) => p.label.includes('3.8')));
   assert.equal(byId.get('v2-gen3')?.available, true);
   assert.equal(byId.get('gen1')?.available, true);
   assert.equal(byId.get('rule')?.available, true);
@@ -386,6 +394,23 @@ test('开房可按房间独立切换 AI 类别（V3 Gen 3.5 / V2 Gen 3 / V1 Gen 
       settings: { totalRounds: 1, birdCount: 2, aiProfile: 'gen3.5' },
     });
     assert.equal(await manager.resolveRoomAIPolicy(lobbyRoom), policy, '同档位应直接复用默认策略实例');
+
+    // 切换到改名后的实战权重，确认不会复用同为 92 通道的 Gen 3.5。
+    manager.updateSettings(lobbyRoom.roomCode, host.id, { aiProfile: 'gen3.4' });
+    assert.equal(lobbyRoom.settings.aiProfile, 'gen3.4');
+    const gen34Policy = await manager.resolveRoomAIPolicy(lobbyRoom);
+    assert.ok(gen34Policy);
+    assert.equal(gen34Policy.name, 'v3-gen3.4-ppo');
+    assert.equal(gen34Policy.info?.channels, 92);
+    assert.equal(policyMatchesProfile(gen34Policy, 'gen3.4'), true);
+    assert.equal(policyMatchesProfile(gen34Policy, 'gen3.5'), false);
+    assert.equal(await manager.resolveRoomAIPolicy(lobbyRoom), gen34Policy);
+
+    // 用一副真实起手牌验证当前策略能返回合法动作。
+    const engine = new RuleAdapter(885000000, { birdCount: 2, dealerSeat: 0, kamoMode: true }, gen34Policy.table);
+    const view = engine.getPublicState(engine.getDecisionSeat());
+    const [prediction] = await gen34Policy.predict([view]);
+    assert.ok(view.legalActionIds.includes(prediction.id));
 
     // 大厅切换为 V2 Gen 3，按需加载 models/v2-gen3 (80ch) 并缓存
     manager.updateSettings(lobbyRoom.roomCode, host.id, { aiProfile: 'v2-gen3' });
