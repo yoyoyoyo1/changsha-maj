@@ -942,7 +942,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                 <span className="hidden text-[#6f5840] sm:inline">·</span>
                 <span className="hidden font-semibold text-[#8ee6bd] whitespace-nowrap sm:inline">
                   {getAIProfileShortLabel(room.settings.aiProfile)}
-                  {room.settings.aiThinkingMode && room.settings.aiProfile !== 'rule' ? ' · MC' : ''}
+                  {room.settings.aiThinkingMode ? ' · MC' : ''}
                 </span>
               </>
             )}

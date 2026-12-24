@@ -455,32 +455,48 @@ test('AI 一选提示与牌谱复盘分析可输出合法 Top-3、预期净分�
   }
 });
 
-test('开房可按房间独立切换 AI 类别（Gen 3.5、Gen 3.4、Gen 3、Gen 1 和经典规则）', async () => {
+test('开房可按房间独立切换 AI 类别（Gen 4、Gen 3.5、Gen 3.4）并兼容下线旧编号', async () => {
   const profiles = listAIProfileOptions();
   const byId = new Map(profiles.map((p) => [p.id, p]));
+  assert.equal(byId.get('gen4')?.available, true);
+  assert.equal(byId.get('gen4')?.isDefault, true);
   assert.equal(byId.get('gen3.5')?.available, true);
-  assert.equal(byId.get('gen3.5')?.isDefault, true);
+  assert.equal(byId.get('gen3.5')?.isDefault, false);
   assert.equal(byId.get('gen3.4')?.available, true);
   assert.equal(byId.get('gen3.4')?.isDefault, false);
   assert.equal(normalizeAIProfile('gen3.8'), 'gen3.4');
-  assert.equal(getAIProfileLabel('gen3.4'), 'V3 Gen 3.4');
-  assert.equal(getAIProfileShortLabel('gen3.4'), 'Gen3.4');
+  assert.equal(normalizeAIProfile('v2-gen3'), 'auto');
+  assert.equal(normalizeAIProfile('gen1'), 'auto');
+  assert.equal(normalizeAIProfile('rule'), 'auto');
+  assert.equal(getAIProfileLabel('gen4'), 'V4 Gen 4 · 雀圣');
+  assert.equal(getAIProfileShortLabel('gen4'), 'Gen4');
   assert.ok(!profiles.some((p) => p.label.includes('3.8')));
-  assert.equal(byId.get('v2-gen3')?.available, true);
-  assert.equal(byId.get('gen1')?.available, true);
-  assert.equal(byId.get('rule')?.available, true);
+  assert.ok(!byId.has('v2-gen3' as never));
+  assert.ok(!byId.has('gen1' as never));
+  assert.ok(!byId.has('rule' as never));
 
   const policy = await loadDefaultGamePolicy();
-  assert.ok(policy, '应加载默认 V3 Gen 3.5 模型');
+  assert.ok(policy, '应加载默认 V4 Gen 4 模型');
   const manager = new RoomManager(noopStore, policy);
   try {
     const lobbyRoom = manager.createRoom(host, {
       isSinglePlayer: false,
-      settings: { totalRounds: 1, birdCount: 2, aiProfile: 'gen3.5' },
+      settings: { totalRounds: 1, birdCount: 2, aiProfile: 'gen4' },
     });
     assert.equal(await manager.resolveRoomAIPolicy(lobbyRoom), policy, '同档位应直接复用默认策略实例');
 
-    // 切换到改名后的实战权重，确认不会复用同为 92 通道的 Gen 3.5。
+    // 切换到 Gen 3.5，按需加载 models/gen3.5 (92ch) 并缓存
+    manager.updateSettings(lobbyRoom.roomCode, host.id, { aiProfile: 'gen3.5' });
+    assert.equal(lobbyRoom.settings.aiProfile, 'gen3.5');
+    const gen35Policy = await manager.resolveRoomAIPolicy(lobbyRoom);
+    assert.ok(gen35Policy);
+    assert.equal(gen35Policy.name, 'v3-gen3.5-ppo');
+    assert.equal(gen35Policy.info?.channels, 92);
+    assert.equal(policyMatchesProfile(gen35Policy, 'gen3.5'), true);
+    assert.equal(policyMatchesProfile(gen35Policy, 'gen4'), false);
+    assert.equal(await manager.resolveRoomAIPolicy(lobbyRoom), gen35Policy);
+
+    // 切换到改名后的实战权重 Gen 3.4，确认不会复用同为 92 通道的 Gen 3.5。
     manager.updateSettings(lobbyRoom.roomCode, host.id, { aiProfile: 'gen3.4' });
     assert.equal(lobbyRoom.settings.aiProfile, 'gen3.4');
     const gen34Policy = await manager.resolveRoomAIPolicy(lobbyRoom);
@@ -491,48 +507,11 @@ test('开房可按房间独立切换 AI 类别（Gen 3.5、Gen 3.4、Gen 3、Gen
     assert.equal(policyMatchesProfile(gen34Policy, 'gen3.5'), false);
     assert.equal(await manager.resolveRoomAIPolicy(lobbyRoom), gen34Policy);
 
-    // 用一副真实起手牌验证当前策略能返回合法动作。
-    const engine = new RuleAdapter(885000000, { birdCount: 2, dealerSeat: 0, kamoMode: true }, gen34Policy.table);
+    // 用一副真实起手牌验证当前 Gen 4 策略能返回合法动作。
+    const engine = new RuleAdapter(885000000, { birdCount: 2, dealerSeat: 0, kamoMode: true }, policy.table);
     const view = engine.getPublicState(engine.getDecisionSeat());
-    const [prediction] = await gen34Policy.predict([view]);
+    const [prediction] = await policy.predict([view]);
     assert.ok(view.legalActionIds.includes(prediction.id));
-
-    // 大厅切换为 V2 Gen 3，按需加载 models/v2-gen3 (80ch) 并缓存
-    manager.updateSettings(lobbyRoom.roomCode, host.id, { aiProfile: 'v2-gen3' });
-    assert.equal(lobbyRoom.settings.aiProfile, 'v2-gen3');
-    const gen3Policy = await manager.resolveRoomAIPolicy(lobbyRoom);
-    assert.ok(gen3Policy, '选择 v2-gen3 应按需加载 models/v2-gen3 权重');
-    assert.equal(gen3Policy.name, 'v2-gen3-ppo');
-    assert.equal(gen3Policy.info?.featureVersion, 2);
-    assert.equal(await manager.resolveRoomAIPolicy(lobbyRoom), gen3Policy, '二次解析应复用已缓存的 v2-gen3 策略');
-
-    // 大厅修改房间设置切换为 V1 Gen 1，按需加载 models/gen1 权重并缓存
-    manager.updateSettings(lobbyRoom.roomCode, host.id, { aiProfile: 'gen1' });
-    assert.equal(lobbyRoom.settings.aiProfile, 'gen1');
-    const gen1Policy = await manager.resolveRoomAIPolicy(lobbyRoom);
-    assert.ok(gen1Policy, '选择 gen1 应按需加载 models/gen1 权重');
-    assert.equal(gen1Policy.name, 'gen1-onnx');
-    assert.equal(gen1Policy.info?.featureVersion, 1);
-    assert.equal(await manager.resolveRoomAIPolicy(lobbyRoom), gen1Policy, '二次解析应复用已缓存的 gen1 策略');
-
-    // 大厅切换为经典规则 AI，解析结果应为 null
-    manager.updateSettings(lobbyRoom.roomCode, host.id, { aiProfile: 'rule' });
-    assert.equal(lobbyRoom.settings.aiProfile, 'rule');
-    assert.equal(await manager.resolveRoomAIPolicy(lobbyRoom), null, '选择 rule 应走经典规则而非神经网');
-
-    // 规则 AI 房开局推进不应消耗 ONNX 预测次数或触发回退
-    const beforePreds = manager.getAIStatus().predictions;
-    const ruleRoom = manager.createRoom(host, {
-      isWatchAIOnly: true,
-      settings: { totalRounds: 1, birdCount: 2, aiProfile: 'rule' },
-    });
-    const deadline = Date.now() + 4500;
-    while (Date.now() < deadline && ruleRoom.roundActions.length < 2 && ruleRoom.phase === 'playing') {
-      await new Promise((r) => setTimeout(r, 80));
-    }
-    assert.ok(ruleRoom.roundActions.length >= 2, '规则 AI 房应正常行牌');
-    assert.equal(manager.getAIStatus().predictions, beforePreds, '规则 AI 房不应调用 ONNX 推理');
-    assert.equal(manager.getAIStatus().fallbacks, 0);
   } finally {
     manager.destroy();
     await policy.release();

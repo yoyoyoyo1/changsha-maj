@@ -339,10 +339,9 @@ export class RoomManager {
     this.profilePolicies.clear();
   }
 
-  /** 快速判断该房间当前 AI 类别是否应走神经网络推理（rule 明确走本地启发式规则）。 */
+  /** 快速判断该房间当前 AI 类别是否应走神经网络推理。 */
   private shouldUseNeuralPolicyForRoom(room: InternalRoom): boolean {
     const profile = normalizeAIProfile(room.settings.aiProfile);
-    if (profile === 'rule') return false;
     if (profile === 'auto') return Boolean(this.aiPolicy);
     return true;
   }
@@ -350,7 +349,6 @@ export class RoomManager {
   /** 按房间配置的 aiProfile 解析对应实战 AI 策略（按需加载并复用缓存）。 */
   async resolveRoomAIPolicy(room: InternalRoom): Promise<GameAIPolicy | null> {
     const profile = normalizeAIProfile(room.settings.aiProfile);
-    if (profile === 'rule') return null;
     if (profile === 'auto') return this.aiPolicy;
     if (policyMatchesProfile(this.aiPolicy, profile)) return this.aiPolicy;
 

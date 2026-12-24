@@ -58,17 +58,15 @@ export interface GameAIStatus {
 }
 
 /** 各可选 AI 类别对应的模型目录映射。 */
-const PROFILE_MODEL_DIRS: Record<Exclude<AIProfileId, 'auto' | 'rule'>, string> = {
+const PROFILE_MODEL_DIRS: Record<Exclude<AIProfileId, 'auto'>, string> = {
   gen4: 'models/gen4',
   'gen3.5': 'models/gen3.5',
   'gen3.4': 'models/gen3.4',
-  'v2-gen3': 'models/v2-gen3',
-  gen1: 'models/gen1',
 };
 
 /** 根据开房列表的顺序查找默认模型，保证自动选择和大厅推荐一致。 */
 const DEFAULT_MODEL_CANDIDATES = AI_PROFILE_CATALOG.flatMap(({ id }) =>
-  id === 'auto' || id === 'rule' ? [] : [PROFILE_MODEL_DIRS[id]],
+  id === 'auto' ? [] : [PROFILE_MODEL_DIRS[id]],
 );
 const ADVICE_TEMPERATURE = 1.6;
 
@@ -86,9 +84,7 @@ export function listAIProfileOptions(): AIProfileOption[] {
 
   return AI_PROFILE_CATALOG.map((item) => {
     const available =
-      item.id === 'rule'
-        ? true
-        : neuralEnabled && hasModelDirReady(PROFILE_MODEL_DIRS[item.id as Exclude<AIProfileId, 'auto' | 'rule'>]);
+      neuralEnabled && hasModelDirReady(PROFILE_MODEL_DIRS[item.id as Exclude<AIProfileId, 'auto'>]);
     const isDefault = available && !defaultAssigned;
     if (isDefault) defaultAssigned = true;
     return {
@@ -101,21 +97,18 @@ export function listAIProfileOptions(): AIProfileOption[] {
 
 /** 判断已加载的策略是否对应指定 AI 类别（避免重复加载同一份 ONNX 权重）。 */
 export function policyMatchesProfile(policy: GameAIPolicy | null, profile: AIProfileId): boolean {
-  if (!policy || profile === 'rule') return false;
+  if (!policy) return false;
   if (profile === 'auto') return true;
   const lowerPath = (policy.modelPath ?? '').replace(/\\/g, '/').toLowerCase();
   const lowerName = policy.name.toLowerCase();
   if (profile === 'gen4') return lowerPath.includes('/gen4/') || lowerName.includes('gen4');
   if (profile === 'gen3.5') return lowerPath.includes('/gen3.5/') || lowerName.includes('gen3.5');
   if (profile === 'gen3.4') return lowerPath.includes('/gen3.4/') || lowerName.includes('gen3.4');
-  if (profile === 'v2-gen3') return lowerPath.includes('/v2-gen3/') || lowerName.includes('v2-gen3');
-  if (profile === 'gen1') return lowerPath.includes('/gen1/') || lowerName.includes('gen1');
   return false;
 }
 
-/** 按房间指定的 AI 类别按需加载对应 ONNX 策略；rule 返回 null，缺失文件时返回 null。 */
+/** 按房间指定的 AI 类别按需加载对应 ONNX 策略；缺失文件时返回 null。 */
 export async function loadGamePolicyByProfile(profile: AIProfileId): Promise<GameAIPolicy | null> {
-  if (profile === 'rule') return null;
   if (profile === 'auto') return loadDefaultGamePolicy();
   const dir = PROFILE_MODEL_DIRS[profile];
   if (!dir || !hasModelDirReady(dir)) return null;

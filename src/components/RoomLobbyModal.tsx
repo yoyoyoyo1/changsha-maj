@@ -225,21 +225,17 @@ export const RoomLobbyModal: React.FC<RoomLobbyModalProps> = ({
               </div>
               <button
                 type="button"
-                disabled={!isHost || currentAIProfile === 'rule'}
+                disabled={!isHost}
                 onClick={() =>
                   onUpdateSettings({ aiThinkingMode: !room.settings.aiThinkingMode })
                 }
                 className={`rounded px-2.5 py-1 text-xs font-bold transition-colors disabled:cursor-not-allowed disabled:opacity-55 ${
-                  room.settings.aiThinkingMode && currentAIProfile !== 'rule'
+                  room.settings.aiThinkingMode
                     ? 'bg-[#c99b44] text-[#1a1008]'
                     : 'bg-[#26180f] text-[#bca585] hover:bg-[#382417]'
                 }`}
               >
-                {currentAIProfile === 'rule'
-                  ? '仅神经网 AI 可用'
-                  : room.settings.aiThinkingMode
-                    ? '蒙特卡洛长考 · 开启'
-                    : '极速直觉 · 关闭'}
+                {room.settings.aiThinkingMode ? '蒙特卡洛长考 · 开启' : '极速直觉 · 关闭'}
               </button>
             </div>
           </div>

@@ -106,8 +106,8 @@ export default function App() {
   const [aiProfiles, setAIProfiles] = useState<AIProfileOption[]>(() =>
     AI_PROFILE_CATALOG.map((item) => ({
       ...item,
-      available: item.id !== 'gen4',
-      isDefault: item.id === 'gen3.5',
+      available: true,
+      isDefault: item.id === 'gen4',
     })),
   );
   const [quickAIProfile, setQuickAIProfile] = useState<AIProfileId>(DEFAULT_AI_PROFILE);
@@ -763,7 +763,7 @@ export default function App() {
           kamoMode: quickKamoMode,
           totalRounds: quickTotalRounds,
           aiProfile: quickAIProfile,
-          aiThinkingMode: quickAIProfile !== 'rule' && quickAIThinkingMode,
+          aiThinkingMode: quickAIThinkingMode,
         },
       });
       connectAndJoinRoom(res.roomCode, false);
@@ -785,7 +785,7 @@ export default function App() {
           spectatorCanPeek: true,
           totalRounds: quickTotalRounds,
           aiProfile: quickAIProfile,
-          aiThinkingMode: quickAIProfile !== 'rule' && quickAIThinkingMode,
+          aiThinkingMode: quickAIThinkingMode,
         },
       });
       connectAndJoinRoom(res.roomCode, true);
@@ -805,7 +805,7 @@ export default function App() {
           spectatorCanPeek: false,
           totalRounds: quickTotalRounds,
           aiProfile: quickAIProfile,
-          aiThinkingMode: quickAIProfile !== 'rule' && quickAIThinkingMode,
+          aiThinkingMode: quickAIThinkingMode,
         },
       });
       connectAndJoinRoom(res.roomCode, false);
@@ -1279,20 +1279,15 @@ export default function App() {
                       <span className="text-[11px] text-[#b49c7c]">AI 深度思考</span>
                       <button
                         type="button"
-                        disabled={quickAIProfile === 'rule'}
                         onClick={() => setQuickAIThinkingMode((v) => !v)}
                         title="关键局面自动进行多世界蒙特卡洛推演，常规巡目仍保持秒出"
-                        className={`rounded px-2.5 py-1 text-xs font-bold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
-                          quickAIThinkingMode && quickAIProfile !== 'rule'
+                        className={`rounded px-2.5 py-1 text-xs font-bold transition-colors ${
+                          quickAIThinkingMode
                             ? 'border border-[#e6b75e]/80 bg-[#462f12] text-[#ffe8ad]'
                             : 'bg-[#261810] text-[#baa282] hover:bg-[#362216]'
                         }`}
                       >
-                        {quickAIProfile === 'rule'
-                          ? '仅神经网 AI 可用'
-                          : quickAIThinkingMode
-                            ? '蒙特卡洛长考 · 开启'
-                            : '极速直觉 · 关闭'}
+                        {quickAIThinkingMode ? '蒙特卡洛长考 · 开启' : '极速直觉 · 关闭'}
                       </button>
                     </div>
 

@@ -8,9 +8,6 @@ export const VALID_AI_PROFILES: readonly AIProfileId[] = [
   'gen4',
   'gen3.5',
   'gen3.4',
-  'v2-gen3',
-  'gen1',
-  'rule',
 ] as const;
 export const DEFAULT_AI_PROFILE: AIProfileId = 'auto';
 
@@ -19,7 +16,7 @@ export const AI_PROFILE_CATALOG: readonly Omit<AIProfileOption, 'available' | 'i
     id: 'gen4',
     label: 'V4 Gen 4 · 雀圣',
     shortLabel: 'Gen4',
-    description: '108通道读河猜牌+分布价值 · 强敌半换混训终极版 PPO',
+    description: '108通道读河猜牌+分布价值 · 2鸟专精终极版 PPO',
     badge: 'V4',
   },
   {
@@ -35,27 +32,6 @@ export const AI_PROFILE_CATALOG: readonly Omit<AIProfileOption, 'available' | 'i
     shortLabel: 'Gen3.4',
     description: '92 通道 · 约 547 万参数 · 110 万局 PPO 训练',
     badge: 'V3',
-  },
-  {
-    id: 'v2-gen3',
-    label: 'V2 Gen 3 · 大师',
-    shortLabel: 'Gen3',
-    description: '80通道 · 120万局 PPO 铁壁防守派',
-    badge: '防守',
-  },
-  {
-    id: 'gen1',
-    label: 'V1 Gen 1 · 进阶',
-    shortLabel: 'Gen1',
-    description: '64通道 ResNet · 监督学习棋手',
-    badge: '神经网',
-  },
-  {
-    id: 'rule',
-    label: '经典规则 · 休闲',
-    shortLabel: '规则AI',
-    description: '茶馆启发式传统算法（Gen 0 陪练）',
-    badge: '休闲',
   },
 ] as const;
 
