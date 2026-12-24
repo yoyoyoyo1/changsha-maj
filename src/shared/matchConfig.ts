@@ -7,7 +7,6 @@ export const VALID_AI_PROFILES: readonly AIProfileId[] = [
   'auto',
   'gen4',
   'gen3.5',
-  'gen3.4',
 ] as const;
 export const DEFAULT_AI_PROFILE: AIProfileId = 'auto';
 
@@ -26,18 +25,10 @@ export const AI_PROFILE_CATALOG: readonly Omit<AIProfileOption, 'available' | 'i
     description: '92通道全求人/将将胡/动态七对/筋壁 · 117万局 PPO',
     badge: 'V3',
   },
-  {
-    id: 'gen3.4',
-    label: 'V3 Gen 3.4',
-    shortLabel: 'Gen3.4',
-    description: '92 通道 · 约 547 万参数 · 110 万局 PPO 训练',
-    badge: 'V3',
-  },
 ] as const;
 
-/** 将旧房间和旧客户端使用的 gen3.8 映射到同一模型的正式编号。 */
+/** 兼容旧房间存档编号，统一映射到当前保留的模型档位。 */
 export function normalizeAIProfile(raw: unknown): AIProfileId {
-  if (raw === 'gen3.8') return 'gen3.4';
   return VALID_AI_PROFILES.find((id) => id === raw) ?? DEFAULT_AI_PROFILE;
 }
 

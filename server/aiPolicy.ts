@@ -61,7 +61,6 @@ export interface GameAIStatus {
 const PROFILE_MODEL_DIRS: Record<Exclude<AIProfileId, 'auto'>, string> = {
   gen4: 'models/gen4',
   'gen3.5': 'models/gen3.5',
-  'gen3.4': 'models/gen3.4',
 };
 
 /** 根据开房列表的顺序查找默认模型，保证自动选择和大厅推荐一致。 */
@@ -103,7 +102,6 @@ export function policyMatchesProfile(policy: GameAIPolicy | null, profile: AIPro
   const lowerName = policy.name.toLowerCase();
   if (profile === 'gen4') return lowerPath.includes('/gen4/') || lowerName.includes('gen4');
   if (profile === 'gen3.5') return lowerPath.includes('/gen3.5/') || lowerName.includes('gen3.5');
-  if (profile === 'gen3.4') return lowerPath.includes('/gen3.4/') || lowerName.includes('gen3.4');
   return false;
 }
 

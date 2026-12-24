@@ -455,22 +455,21 @@ test('AI 一选提示与牌谱复盘分析可输出合法 Top-3、预期净分�
   }
 });
 
-test('开房可按房间独立切换 AI 类别（Gen 4、Gen 3.5、Gen 3.4）并兼容下线旧编号', async () => {
+test('开房可按房间独立切换 AI 类别（Gen 4、Gen 3.5）并兼容下线旧编号', async () => {
   const profiles = listAIProfileOptions();
   const byId = new Map(profiles.map((p) => [p.id, p]));
   assert.equal(byId.get('gen4')?.available, true);
   assert.equal(byId.get('gen4')?.isDefault, true);
   assert.equal(byId.get('gen3.5')?.available, true);
   assert.equal(byId.get('gen3.5')?.isDefault, false);
-  assert.equal(byId.get('gen3.4')?.available, true);
-  assert.equal(byId.get('gen3.4')?.isDefault, false);
-  assert.equal(normalizeAIProfile('gen3.8'), 'gen3.4');
+  assert.equal(normalizeAIProfile('gen3.8'), 'auto');
+  assert.equal(normalizeAIProfile('gen3.4'), 'auto');
   assert.equal(normalizeAIProfile('v2-gen3'), 'auto');
   assert.equal(normalizeAIProfile('gen1'), 'auto');
   assert.equal(normalizeAIProfile('rule'), 'auto');
   assert.equal(getAIProfileLabel('gen4'), 'V4 Gen 4 · 雀圣');
   assert.equal(getAIProfileShortLabel('gen4'), 'Gen4');
-  assert.ok(!profiles.some((p) => p.label.includes('3.8')));
+  assert.ok(!byId.has('gen3.4' as never));
   assert.ok(!byId.has('v2-gen3' as never));
   assert.ok(!byId.has('gen1' as never));
   assert.ok(!byId.has('rule' as never));
@@ -495,17 +494,6 @@ test('开房可按房间独立切换 AI 类别（Gen 4、Gen 3.5、Gen 3.4）并
     assert.equal(policyMatchesProfile(gen35Policy, 'gen3.5'), true);
     assert.equal(policyMatchesProfile(gen35Policy, 'gen4'), false);
     assert.equal(await manager.resolveRoomAIPolicy(lobbyRoom), gen35Policy);
-
-    // 切换到改名后的实战权重 Gen 3.4，确认不会复用同为 92 通道的 Gen 3.5。
-    manager.updateSettings(lobbyRoom.roomCode, host.id, { aiProfile: 'gen3.4' });
-    assert.equal(lobbyRoom.settings.aiProfile, 'gen3.4');
-    const gen34Policy = await manager.resolveRoomAIPolicy(lobbyRoom);
-    assert.ok(gen34Policy);
-    assert.equal(gen34Policy.name, 'v3-gen3.4-ppo');
-    assert.equal(gen34Policy.info?.channels, 92);
-    assert.equal(policyMatchesProfile(gen34Policy, 'gen3.4'), true);
-    assert.equal(policyMatchesProfile(gen34Policy, 'gen3.5'), false);
-    assert.equal(await manager.resolveRoomAIPolicy(lobbyRoom), gen34Policy);
 
     // 用一副真实起手牌验证当前 Gen 4 策略能返回合法动作。
     const engine = new RuleAdapter(885000000, { birdCount: 2, dealerSeat: 0, kamoMode: true }, policy.table);
