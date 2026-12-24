@@ -17,10 +17,10 @@ export const DEFAULT_AI_PROFILE: AIProfileId = 'auto';
 export const AI_PROFILE_CATALOG: readonly Omit<AIProfileOption, 'available' | 'isDefault'>[] = [
   {
     id: 'gen4',
-    label: 'V3 Gen 4 · 雀圣',
+    label: 'V4 Gen 4 · 雀圣',
     shortLabel: 'Gen4',
-    description: '92通道 · 300万局跨代联赛终极版 PPO',
-    badge: '终极',
+    description: '108通道读河猜牌+分布价值 · 强敌半换混训终极版 PPO',
+    badge: 'V4',
   },
   {
     id: 'gen3.5',

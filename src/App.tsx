@@ -111,6 +111,7 @@ export default function App() {
     })),
   );
   const [quickAIProfile, setQuickAIProfile] = useState<AIProfileId>(DEFAULT_AI_PROFILE);
+  const [quickAIThinkingMode, setQuickAIThinkingMode] = useState<boolean>(false);
   const [joinCodeInput, setJoinCodeInput] = useState('');
   const [lobbyError, setLobbyError] = useState<string | null>(null);
 
@@ -762,6 +763,7 @@ export default function App() {
           kamoMode: quickKamoMode,
           totalRounds: quickTotalRounds,
           aiProfile: quickAIProfile,
+          aiThinkingMode: quickAIProfile !== 'rule' && quickAIThinkingMode,
         },
       });
       connectAndJoinRoom(res.roomCode, false);
@@ -783,6 +785,7 @@ export default function App() {
           spectatorCanPeek: true,
           totalRounds: quickTotalRounds,
           aiProfile: quickAIProfile,
+          aiThinkingMode: quickAIProfile !== 'rule' && quickAIThinkingMode,
         },
       });
       connectAndJoinRoom(res.roomCode, true);
@@ -802,6 +805,7 @@ export default function App() {
           spectatorCanPeek: false,
           totalRounds: quickTotalRounds,
           aiProfile: quickAIProfile,
+          aiThinkingMode: quickAIProfile !== 'rule' && quickAIThinkingMode,
         },
       });
       connectAndJoinRoom(res.roomCode, false);
@@ -1269,6 +1273,27 @@ export default function App() {
                             );
                           })}
                       </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 pt-0.5">
+                      <span className="text-[11px] text-[#b49c7c]">AI 深度思考</span>
+                      <button
+                        type="button"
+                        disabled={quickAIProfile === 'rule'}
+                        onClick={() => setQuickAIThinkingMode((v) => !v)}
+                        title="关键局面自动进行多世界蒙特卡洛推演，常规巡目仍保持秒出"
+                        className={`rounded px-2.5 py-1 text-xs font-bold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                          quickAIThinkingMode && quickAIProfile !== 'rule'
+                            ? 'border border-[#e6b75e]/80 bg-[#462f12] text-[#ffe8ad]'
+                            : 'bg-[#261810] text-[#baa282] hover:bg-[#362216]'
+                        }`}
+                      >
+                        {quickAIProfile === 'rule'
+                          ? '仅神经网 AI 可用'
+                          : quickAIThinkingMode
+                            ? '蒙特卡洛长考 · 开启'
+                            : '极速直觉 · 关闭'}
+                      </button>
                     </div>
 
                     <div className="flex items-center justify-between gap-2 pt-0.5">

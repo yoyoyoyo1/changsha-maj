@@ -3,17 +3,20 @@ import { chooseGen0 } from '../../src/mahjong-core/ai/gen0.ts';
 import { ACTION_COUNT, RuleAdapter, decodeAction } from '../../src/mahjong-core/engine/RuleAdapter.ts';
 import { auditState, type OracleState } from '../../src/mahjong-core/engine/state.ts';
 import {
-  CHANNELS, CHANNELS_V2, CHANNELS_V3,
-  PUBLIC_BYTES, PUBLIC_BYTES_V2, PUBLIC_BYTES_V3,
-  packPublic, packPublicV2, packPublicV3,
-  unpackPublic, unpackPublicV2, unpackPublicV3,
+  CHANNELS, CHANNELS_V2, CHANNELS_V3, CHANNELS_V4,
+  ORACLE_BYTES, ORACLE_BYTES_V4,
+  PUBLIC_BYTES, PUBLIC_BYTES_V2, PUBLIC_BYTES_V3, PUBLIC_BYTES_V4,
+  packOracleRow, packPublic, packPublicV2, packPublicV3, packPublicV4,
+  unpackPublic, unpackPublicV2, unpackPublicV3, unpackPublicV4,
   type PlayerView,
 } from '../../src/mahjong-core/features/encoder.ts';
 import { loadOrBuildSuitTable } from '../../src/mahjong-core/inference/nodePolicy.ts';
+import { FastHand } from '../../src/mahjong-core/lookup/fastHand.ts';
 import type { SuitTable } from '../../src/mahjong-core/lookup/suitTable.ts';
-import { tileRank } from '../../src/shared/mahjongRules.ts';
+import { scoreQishouDice, tileRank } from '../../src/shared/mahjongRules.ts';
 
 const ORACLE_CHANNELS = 16;
+const ORACLE_CHANNELS_V4 = 19;
 const OP_RESET = 1;
 const OP_STEP = 2;
 const OP_SHUTDOWN = 3;
@@ -24,10 +27,11 @@ type BirdOption = 0 | 2 | 4 | 6;
 interface ResetConfig {
   numEnvs: number;
   seed: number;
-  featureVersion?: 1 | 2 | 3;
+  featureVersion?: 1 | 2 | 3 | 4;
   birdCount?: BirdOption;
   birdCounts?: BirdOption[];
   autoReset?: boolean;
+  includeRaw?: boolean;
   modes?: AgentRole[][];
   seeds?: number[];
   dealers?: number[];
@@ -88,17 +92,37 @@ export function expectedBirdMultiplier(n: number, h: number, k: number): number 
   return expected;
 }
 
+/** 起手胡/中途四喜 36 种双骰组合的精确解析期望（按相对庄家的偏移 0..3，严格零和无偏）。 */
+const EXPECTED_QISHOU_BY_OFFSET: readonly [number, number, number, number] = (() => {
+  const sums = [0, 0, 0, 0];
+  for (let d1 = 1; d1 <= 6; d1++) {
+    for (let d2 = 1; d2 <= 6; d2++) {
+      const { deltas } = scoreQishouDice(0, [d1, d2], 1);
+      for (let i = 0; i < 4; i++) sums[i] += deltas[i];
+    }
+  }
+  return [sums[0] / 36, sums[1] / 36, sums[2] / 36, sums[3] / 36];
+})();
+
 /**
- * Rao-Blackwell 期望抓鸟去噪净分（严格无偏且保持零和）：
+ * Rao-Blackwell 期望抓鸟 + 骰子去噪净分（严格无偏且保持零和）：
+ * - 起手胡 / 中途四喜即时奖将随机骰子替换为 36 组合精确解析期望；
  * - 海底胡鸟牌已确定，沿用实际分；
- * - 普通胡牌将随机抓鸟倍率替换为余墙超几何期望倍率，保留即时奖 bonusScoreDeltas。
+ * - 普通胡牌将随机抓鸟倍率替换为余墙超几何期望倍率。
  */
 export function computeDenoisedScoreDeltas(end: OracleState): [number, number, number, number] {
   const res = end.result!;
-  if (res.wins.length === 0 || end.seaTile !== undefined) {
-    return [...res.scoreDeltas];
+  const out: [number, number, number, number] = [0, 0, 0, 0];
+  for (const rec of end.qishouRecords) {
+    const units = Math.max(1, rec.types.length);
+    for (let s = 0; s < 4; s++) {
+      out[s] += units * EXPECTED_QISHOU_BY_OFFSET[(s - rec.seat + 4) % 4];
+    }
   }
-  const out: [number, number, number, number] = [...res.bonusScoreDeltas];
+  if (res.wins.length === 0 || end.seaTile !== undefined) {
+    for (let s = 0; s < 4; s++) out[s] += res.winScoreDeltas[s];
+    return out;
+  }
   const wall = end.wall;
   const birdCount = end.settings.birdCount;
   for (const w of res.wins) {
@@ -119,20 +143,24 @@ export function computeDenoisedScoreDeltas(end: OracleState): [number, number, n
 }
 
 const ORACLE_SCRATCH_COUNTS = new Uint8Array(27);
+const ORACLE_SCRATCH_NUM = new Array<number>(27).fill(0);
 const ORACLE_SCRATCH_ANGANG = new Uint8Array(27);
 const ORACLE_SCRATCH_WALL = new Uint8Array(27);
 const ENABLE_AUDIT = process.env.PPO_AUDIT === '1';
 
-/** 与 training/colab/dataset.py:unpack_oracle 逐位一致的 16 通道 Oracle 编码（零拷贝，仅训练期 Critic 使用）。 */
+/** 与 training/colab/dataset.py:unpack_oracle 逐位一致的 16/19 通道 Oracle 编码（零拷贝，仅训练期 Critic/辅助头使用）。 */
 export function encodeOracleFeatures(
   game: RuleAdapter,
   seat: number,
   out: Float32Array,
   offset: number,
+  table?: SuitTable,
+  includeWaits = false,
 ): void {
   const state = game.peekOracleState();
-  const base = offset * ORACLE_CHANNELS * 27;
-  out.fill(0, base, base + ORACLE_CHANNELS * 27);
+  const oracleCh = includeWaits ? ORACLE_CHANNELS_V4 : ORACLE_CHANNELS;
+  const base = offset * oracleCh * 27;
+  out.fill(0, base, base + oracleCh * 27);
 
   for (let k = 1; k < 4; k++) {
     const p = state.seats[(seat + k) % 4];
@@ -150,6 +178,20 @@ export function encodeOracleFeatures(
       out[chBase + 27 + t] = c >= 2 ? 1 : 0;
       out[chBase + 54 + t] = c >= 3 ? 1 : 0;
       out[chBase + 81 + t] = ORACLE_SCRATCH_ANGANG[t];
+    }
+    if (includeWaits && table) {
+      const handLen = p.hand.length + (p.drawnTile !== null ? 1 : 0);
+      if (handLen % 3 === 1) {
+        for (let t = 0; t < 27; t++) ORACLE_SCRATCH_NUM[t] = ORACLE_SCRATCH_COUNTS[t];
+        const ev = new FastHand(table, p.melds).evaluate(ORACLE_SCRATCH_NUM);
+        if (ev.shanten === 0) {
+          const waitMask = (ev.mask & 0x7ffffff) >>> 0;
+          const wBase = base + (15 + k) * 27;
+          for (let t = 0; t < 27; t++) {
+            if ((waitMask >>> t) & 1) out[wBase + t] = 1;
+          }
+        }
+      }
     }
   }
 
@@ -170,13 +212,15 @@ class BridgeSession {
   private envs: EnvSlot[] = [];
   private pending: PendingQuery[] = [];
   private autoReset = true;
-  private featureVersion: 1 | 2 | 3 = 1;
+  private includeRaw = false;
+  private featureVersion: 1 | 2 | 3 | 4 = 1;
   private birdCounts: BirdOption[] = [4];
   private nextSeed = 20261223;
   private nextDealIndex = 0;
   private readonly rowScratchV1 = new Uint8Array(PUBLIC_BYTES);
   private readonly rowScratchV2 = new Uint8Array(PUBLIC_BYTES_V2);
   private readonly rowScratchV3 = new Uint8Array(PUBLIC_BYTES_V3);
+  private readonly rowScratchV4 = new Uint8Array(PUBLIC_BYTES_V4);
 
   constructor(table: SuitTable) {
     this.table = table;
@@ -189,7 +233,11 @@ class BridgeSession {
   reset(cfg: ResetConfig): Buffer {
     assert.ok(Number.isInteger(cfg.numEnvs) && cfg.numEnvs >= 1 && cfg.numEnvs <= 1024, 'numEnvs 越界');
     this.autoReset = cfg.autoReset ?? true;
-    this.featureVersion = cfg.featureVersion === 3 ? 3 : cfg.featureVersion === 2 ? 2 : 1;
+    this.includeRaw = cfg.includeRaw ?? false;
+    this.featureVersion =
+      cfg.featureVersion === 4 ? 4 :
+      cfg.featureVersion === 3 ? 3 :
+      cfg.featureVersion === 2 ? 2 : 1;
     this.birdCounts = cfg.birdCounts?.length ? cfg.birdCounts : [cfg.birdCount ?? 4];
     this.nextSeed = cfg.seed >>> 0;
     this.nextDealIndex = 0;
@@ -314,14 +362,22 @@ class BridgeSession {
   private packResponse(queries: PendingQuery[], finished: FinishedRound[], stepTotal: number): Buffer {
     const M = queries.length;
     const F = finished.length;
-    const ch = this.featureVersion === 3 ? CHANNELS_V3 : this.featureVersion === 2 ? CHANNELS_V2 : CHANNELS;
+    const isV4 = this.featureVersion === 4;
+    const ch =
+      isV4 ? CHANNELS_V4 :
+      this.featureVersion === 3 ? CHANNELS_V3 :
+      this.featureVersion === 2 ? CHANNELS_V2 : CHANNELS;
+    const oracleCh = isV4 ? ORACLE_CHANNELS_V4 : ORACLE_CHANNELS;
     const headerBytes = 16;
     const finishedBytes = F * 64; // 16 int32 per finished round
     const metaBytes = M * 16;
     const featBytes = M * ch * 27 * 4;
     const maskBytes = M * ACTION_COUNT * 4;
-    const oracleBytes = M * ORACLE_CHANNELS * 27 * 4;
-    const total = headerBytes + finishedBytes + metaBytes + featBytes + maskBytes + oracleBytes;
+    const oracleBytes = M * oracleCh * 27 * 4;
+    const rawRowWidth = isV4 ? PUBLIC_BYTES_V4 : this.featureVersion === 3 ? PUBLIC_BYTES_V3 : this.featureVersion === 2 ? PUBLIC_BYTES_V2 : PUBLIC_BYTES;
+    const rawOracleWidth = isV4 ? ORACLE_BYTES_V4 : ORACLE_BYTES;
+    const rawBytes = this.includeRaw ? M * (rawRowWidth + rawOracleWidth) : 0;
+    const total = headerBytes + finishedBytes + metaBytes + featBytes + maskBytes + oracleBytes + rawBytes;
     const buf = Buffer.allocUnsafe(total);
 
     buf.writeUInt32LE(M, 0);
@@ -362,27 +418,53 @@ class BridgeSession {
     off += featBytes;
     const masks = new Float32Array(buf.buffer, buf.byteOffset + off, M * ACTION_COUNT);
     off += maskBytes;
-    const oracle = new Float32Array(buf.buffer, buf.byteOffset + off, M * ORACLE_CHANNELS * 27);
+    const oracle = new Float32Array(buf.buffer, buf.byteOffset + off, M * oracleCh * 27);
+    off += oracleBytes;
+    const rawRows = this.includeRaw ? buf.subarray(off, off + M * rawRowWidth) : null;
+    const rawOracles = this.includeRaw ? buf.subarray(off + M * rawRowWidth, off + rawBytes) : null;
 
     for (let i = 0; i < M; i++) {
       const q = queries[i];
-      if (this.featureVersion === 3) {
+      let rowRef: Uint8Array;
+      if (isV4) {
+        packPublicV4(q.view, this.table, this.rowScratchV4);
+        const unpacked = unpackPublicV4(this.rowScratchV4);
+        features.set(unpacked.features, i * ch * 27);
+        masks.set(unpacked.legal_action_mask, i * ACTION_COUNT);
+        rowRef = this.rowScratchV4;
+      } else if (this.featureVersion === 3) {
         packPublicV3(q.view, this.table, this.rowScratchV3);
         const unpacked = unpackPublicV3(this.rowScratchV3);
         features.set(unpacked.features, i * ch * 27);
         masks.set(unpacked.legal_action_mask, i * ACTION_COUNT);
+        rowRef = this.rowScratchV3;
       } else if (this.featureVersion === 2) {
         packPublicV2(q.view, this.table, this.rowScratchV2);
         const unpacked = unpackPublicV2(this.rowScratchV2);
         features.set(unpacked.features, i * ch * 27);
         masks.set(unpacked.legal_action_mask, i * ACTION_COUNT);
+        rowRef = this.rowScratchV2;
       } else {
         packPublic(q.view, this.table, this.rowScratchV1);
         const unpacked = unpackPublic(this.rowScratchV1);
         features.set(unpacked.features, i * ch * 27);
         masks.set(unpacked.legal_action_mask, i * ACTION_COUNT);
+        rowRef = this.rowScratchV1;
       }
-      encodeOracleFeatures(q.slot.game, q.seat, oracle, i);
+      encodeOracleFeatures(q.slot.game, q.seat, oracle, i, this.table, isV4);
+      if (rawRows && rawOracles) {
+        const dstRow = rawRows.subarray(i * rawRowWidth, (i + 1) * rawRowWidth);
+        dstRow.set(rowRef);
+        dstRow[0] = q.slot.seed & 0xff;
+        dstRow[1] = (q.slot.seed >>> 8) & 0xff;
+        dstRow[2] = (q.slot.seed >>> 16) & 0xff;
+        dstRow[3] = (q.slot.seed >>> 24) & 0xff;
+        dstRow[4] = q.slot.steps & 0xff;
+        dstRow[5] = q.seat & 0xff;
+        const dstOr = rawOracles.subarray(i * rawOracleWidth, (i + 1) * rawOracleWidth);
+        dstOr.set(dstRow.subarray(0, 6), 0);
+        packOracleRow(q.slot.game.peekOracleState(), q.seat, dstOr, this.table, isV4);
+      }
     }
 
     return buf;

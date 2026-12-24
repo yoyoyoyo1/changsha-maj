@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT_DIR / "ppo"))
 
 from dataset import ACTION_IDS, require  # noqa: E402
 from env_client import ACTION_COUNT, MultiProcessVecEnv, TILES  # noqa: E402
-from model import SCORE_SCALE, build_actor, build_critic, export_checked  # noqa: E402
+from model import SCORE_SCALE, build_actor, build_critic, export_checked, two_hot_value_loss  # noqa: E402
 
 
 def masked_log_probs(logits: torch.Tensor, mask: torch.Tensor):
@@ -351,13 +351,15 @@ def save_atomic(path: Path, data):
 
 
 def channels_for_version(feature_version: int) -> int:
+    if feature_version == 4:
+        return 108
     if feature_version == 3:
         return 92
     return 80 if feature_version == 2 else 64
 
 
 def export_ppo_onnx(actor, out: Path, feature_version: int, info: dict, sample_obs, sample_mask):
-    """按 V1/V2/V3 协议导出 Model_PPO.onnx + model.json，确保服务端与本地 arena.ts 无缝加载。"""
+    """按 V1/V2/V3/V4 协议导出 Model_PPO.onnx + model.json，确保服务端与本地 arena.ts 无缝加载。"""
     channels = channels_for_version(feature_version)
     meta = dict(
         featureVersion=feature_version,
@@ -387,8 +389,8 @@ def main():
     parser.add_argument("--benchmark-opponent", type=Path, default=None, help="可选强基准对手（如 Gen3 best_ppo.pt），每次评估自动执行 1v3/3v1 镜像对抗")
     parser.add_argument("--out", type=Path, default=Path("runs/ppo"))
     parser.add_argument("--table", type=Path, default=None, help="可选 suit-v1.bin 缓存路径")
-    parser.add_argument("--arch", choices=("auto", "v1", "v2", "v3"), default="auto")
-    parser.add_argument("--feature-version", type=int, choices=(0, 1, 2, 3), default=0, help="0=从初始权重自动检测")
+    parser.add_argument("--arch", choices=("auto", "v1", "v2", "v3", "v4"), default="auto")
+    parser.add_argument("--feature-version", type=int, choices=(0, 1, 2, 3, 4), default=0, help="0=从初始权重自动检测")
     parser.add_argument("--env-workers", type=int, default=0, help="并发 Node.js 进程数（0=自动按 CPU 核心数分配）")
     parser.add_argument("--updates", type=int, default=400)
     parser.add_argument("--critic-warmup", type=int, default=8, help="前 N 轮冻结 Actor 仅预热 Oracle Critic")
@@ -407,6 +409,9 @@ def main():
     parser.add_argument("--kl-coef", type=float, default=0.03, help="初始 KL 锚定系数")
     parser.add_argument("--kl-min-coef", type=float, default=0.01, help="后期衰减后的 KL 锚定系数")
     parser.add_argument("--vf-coef", type=float, default=0.5)
+    parser.add_argument("--aux-hand-coef", type=float, default=0.5, help="V4 PPO 阶段三家暗手预测辅助头权重")
+    parser.add_argument("--aux-wait-coef", type=float, default=0.15, help="V4 PPO 阶段三家听口预测辅助头权重")
+    parser.add_argument("--aux-wait-pos-weight", type=float, default=8.0, help="V4 PPO 听口正样本加权")
     parser.add_argument("--gamma", type=float, default=0.995)
     parser.add_argument("--gae-lambda", type=float, default=0.95)
     parser.add_argument("--temperature", type=float, default=1.0)
@@ -459,14 +464,19 @@ def main():
     init_ckpt = torch.load(args.init_from, map_location="cpu", weights_only=True)
     require("model" in init_ckpt, "初始权重缺少 model 键")
 
-    # 自动识别 V1 (64ch)、V2 (80ch, W=192) 或 V3 Pro (92ch, W=256)
+    # 自动识别 V1 (64ch)、V2 (80ch, W=192)、V3 Pro (92ch, W=256) 或 V4 (108ch, 读河辅助头+分布价值)
     in_ch = int(init_ckpt["model"]["body.0.weight"].shape[1])
     out_w = int(init_ckpt["model"]["body.0.weight"].shape[0])
-    inferred_fv = 3 if in_ch == 92 else (2 if in_ch == 80 else 1)
-    inferred_arch = "v3" if out_w >= 256 else ("v2" if out_w >= 192 or any(k.startswith("transformer.") for k in init_ckpt["model"]) else "v1")
+    inferred_fv = 4 if in_ch == 108 else (3 if in_ch == 92 else (2 if in_ch == 80 else 1))
+    has_v4_heads = "aux_hand.weight" in init_ckpt["model"] or in_ch == 108
+    inferred_arch = (
+        "v4" if has_v4_heads else
+        ("v3" if out_w >= 256 else ("v2" if out_w >= 192 or any(k.startswith("transformer.") for k in init_ckpt["model"]) else "v1"))
+    )
     feature_version = args.feature_version if args.feature_version > 0 else init_ckpt.get("featureVersion", inferred_fv)
     arch = init_ckpt.get("arch", inferred_arch) if args.arch == "auto" else args.arch
     channels = channels_for_version(feature_version)
+    oracle_ch = 19 if feature_version == 4 else 16
     require(in_ch == channels, f"初始权重通道数({in_ch})与 featureVersion={feature_version}({channels})不符")
 
     actor = build_actor(arch, in_channels=channels).to(device)
@@ -478,10 +488,10 @@ def main():
     critic = build_critic(arch, in_channels=channels).to(device)
     if "critic" in init_ckpt:
         critic.load_state_dict(init_ckpt["critic"])
-        print(f"[PPO] 已加载预训练 OracleCritic ({arch}, {channels}+16ch)", flush=True)
+        print(f"[PPO] 已加载预训练 OracleCritic ({arch}, {channels}+{oracle_ch}ch)", flush=True)
     else:
         critic.init_from_actor(actor)
-        print(f"[PPO] 从初始策略热启动 OracleCritic ({arch}, {channels}+16ch，Oracle 通道零初始化)", flush=True)
+        print(f"[PPO] 从初始策略热启动 OracleCritic ({arch}, {channels}+{oracle_ch}ch，Oracle 通道零初始化)", flush=True)
 
     print(
         f"[PPO] 设备={device} arch={arch} featureV={feature_version} workers={args.env_workers} "
@@ -498,8 +508,17 @@ def main():
         sd = ckpt_dict["model"]
         ch = int(sd["body.0.weight"].shape[1])
         width = int(sd["body.0.weight"].shape[0])
-        if ckpt_dict.get("arch") in ("v1", "v2", "v3"):
+        if ckpt_dict.get("arch") in ("v1", "v2", "v3", "v4", "v4_lite", "v4_small", "v4_tiny"):
             inferred_arch = ckpt_dict["arch"]
+        elif ch == 108 or "aux_hand.weight" in sd:
+            if width <= 96:
+                inferred_arch = "v4_tiny"
+            elif width <= 128:
+                inferred_arch = "v4_small"
+            elif width <= 192:
+                inferred_arch = "v4_lite"
+            else:
+                inferred_arch = "v4"
         elif width >= 256:
             inferred_arch = "v3"
         elif width >= 192 or any(k.startswith("transformer.") for k in sd):
@@ -707,7 +726,11 @@ def main():
 
             t_opt = perf_counter()
             p_loss_sum = v_loss_sum = ent_sum = kl_sum = clip_frac_sum = oracle_mae_sum = 0.0
+            aux_hand_sum = aux_wait_sum = 0.0
             mb_count = 0
+            is_v4_actor = hasattr(actor, "forward_train")
+            is_v4_critic = hasattr(critic, "forward_dist")
+            aux_wait_pw = torch.tensor(args.aux_wait_pos_weight, device=device, dtype=torch.float32)
 
             for _ in range(args.ppo_epochs):
                 perm = torch.randperm(n_samples, device=device)
@@ -720,8 +743,16 @@ def main():
                     critic_opt.zero_grad(set_to_none=True)
                     if is_warmup:
                         with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
-                            c_val = critic(bx, bo)[:, 0] / SCORE_SCALE
-                        v_loss = 0.5 * (c_val - bret).square().mean()
+                            if is_v4_critic:
+                                c_exp, c_val_logits = critic.forward_dist(bx, bo)
+                                c_val = c_exp[:, 0] / SCORE_SCALE
+                            else:
+                                c_val = critic(bx, bo)[:, 0] / SCORE_SCALE
+                                c_val_logits = None
+                        if is_v4_critic:
+                            v_loss = 0.35 * two_hot_value_loss(c_val_logits, bret * SCORE_SCALE) + 0.25 * (c_val - bret).square().mean()
+                        else:
+                            v_loss = 0.5 * (c_val - bret).square().mean()
                         scaler.scale(v_loss).backward()
                         scaler.unscale_(critic_opt)
                         torch.nn.utils.clip_grad_norm_(critic.parameters(), 0.5)
@@ -736,8 +767,17 @@ def main():
                     bref_lp = ref_logp_all[idx]
                     actor_opt.zero_grad(set_to_none=True)
                     with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
-                        logits, pub_val, _ = actor(bx, bm)
-                        c_val = critic(bx, bo)[:, 0] / SCORE_SCALE
+                        if is_v4_actor:
+                            logits, pub_val, _, pub_val_logits, aux_hand_pred, aux_wait_logits = actor.forward_train(bx, bm)
+                        else:
+                            logits, pub_val, _ = actor(bx, bm)
+                            pub_val_logits = aux_hand_pred = aux_wait_logits = None
+                        if is_v4_critic:
+                            c_exp, c_val_logits = critic.forward_dist(bx, bo)
+                            c_val = c_exp[:, 0] / SCORE_SCALE
+                        else:
+                            c_val = critic(bx, bo)[:, 0] / SCORE_SCALE
+                            c_val_logits = None
 
                     logp, probs = masked_log_probs(logits, bm)
                     new_lp = logp.gather(1, ba.unsqueeze(1)).squeeze(1)
@@ -760,11 +800,30 @@ def main():
                     kl_sl = (probs * (logp - bref_lp).clamp(-30.0, 30.0) * bm).sum(dim=-1)
                     kl_mean = (kl_sl * free_f).sum() / free_denom
 
-                    pub_v_loss = ((pub_val[:, 0] - btscore) / SCORE_SCALE).square().mean()
-                    actor_loss = policy_loss - cur_ent_coef * ent_obj + cur_kl_coef * kl_mean + 0.1 * pub_v_loss
+                    if is_v4_actor:
+                        pub_v_loss = 0.3 * two_hot_value_loss(pub_val_logits, btscore)
+                        aux_hand_l = F.smooth_l1_loss(aux_hand_pred, bo[:, [0, 4, 8], :], beta=0.1)
+                        aux_wait_l = (
+                            F.binary_cross_entropy_with_logits(aux_wait_logits, bo[:, 16:19, :], pos_weight=aux_wait_pw)
+                            if bo.shape[1] >= 19
+                            else torch.zeros((), device=device)
+                        )
+                        actor_loss = (
+                            policy_loss
+                            - cur_ent_coef * ent_obj
+                            + cur_kl_coef * kl_mean
+                            + 0.1 * pub_v_loss
+                            + args.aux_hand_coef * aux_hand_l
+                            + args.aux_wait_coef * aux_wait_l
+                        )
+                    else:
+                        pub_v_loss = ((pub_val[:, 0] - btscore) / SCORE_SCALE).square().mean()
+                        aux_hand_l = aux_wait_l = None
+                        actor_loss = policy_loss - cur_ent_coef * ent_obj + cur_kl_coef * kl_mean + 0.1 * pub_v_loss
 
                     v_clipped = bold_v + (c_val - bold_v).clamp(-args.clip_eps, args.clip_eps)
-                    v_loss = 0.5 * torch.maximum((c_val - bret).square(), (v_clipped - bret).square()).mean()
+                    v_mse = 0.5 * torch.maximum((c_val - bret).square(), (v_clipped - bret).square()).mean()
+                    v_loss = 0.35 * two_hot_value_loss(c_val_logits, bret * SCORE_SCALE) + 0.5 * v_mse if is_v4_critic else v_mse
                     total_loss = actor_loss + args.vf_coef * v_loss
 
                     scaler.scale(total_loss).backward()
@@ -783,6 +842,10 @@ def main():
                         ent_sum += float(ent_mean.item())
                         kl_sum += float(kl_mean.item())
                         clip_frac_sum += float((((ratio - 1.0).abs() > args.clip_eps).float() * free_f).sum().item() / free_denom.item())
+                        if aux_hand_l is not None:
+                            aux_hand_sum += float(aux_hand_l.item())
+                        if aux_wait_l is not None:
+                            aux_wait_sum += float(aux_wait_l.item())
                         mb_count += 1
 
             opt_sec = perf_counter() - t_opt
@@ -817,6 +880,9 @@ def main():
                 pengRate=round(rstats["peng"] / free_tot, 4),
                 haidiDrawRate=round(rstats["haidi_draw"] / max(1, rstats["haidi_opps"]), 4) if rstats["haidi_opps"] else 0.0,
             )
+            if is_v4_actor and not is_warmup:
+                rec["auxHandLoss"] = round(aux_hand_sum / max(1, mb_count), 5)
+                rec["auxWaitLoss"] = round(aux_wait_sum / max(1, mb_count), 5)
 
             should_eval = (not is_warmup) and (
                 (update - args.critic_warmup) % args.eval_interval == 0 or update == args.updates

@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
 from dataset import batches, read_manifest, require, verify_dataset
-from model import SCORE_SCALE, build_actor, build_critic, export_checked
+from model import SCORE_SCALE, build_actor, build_critic, export_checked, two_hot_value_loss
 
 
 class ShardBatches(IterableDataset):
@@ -24,7 +24,8 @@ class ShardBatches(IterableDataset):
     def __iter__(self):
         """所有进程先得到同一片序，再按照进程编号分工。"""
         worker = get_worker_info()
-        yield from batches(self.args.data, self.meta, self.split, self.args.batch_size, self.epoch,
+        data_root = self.args.data[0] if isinstance(self.args.data, list) else self.args.data
+        yield from batches(data_root, self.meta, self.split, self.args.batch_size, self.epoch,
                            worker.id if worker else 0, worker.num_workers if worker else 1,
                            include_oracle=self.args.oracle)
 
@@ -52,7 +53,10 @@ def run_epoch(args, meta, epoch, model, critic, device, optimizer, critic_opt, s
     if args.workers > 0:
         loader_kwargs["prefetch_factor"] = 4
     loader = DataLoader(ShardBatches(args, meta, split, epoch), **loader_kwargs)
-    sums = torch.zeros(10, dtype=torch.float64, device=device)
+    sums = torch.zeros(12, dtype=torch.float64, device=device)
+    is_v4_model = hasattr(model, "forward_train")
+    is_v4_critic = critic is not None and hasattr(critic, "forward_dist")
+    aux_wait_pw = torch.tensor(args.aux_wait_pos_weight, device=device, dtype=torch.float32)
     start = perf_counter()
     count = 0
     for step, batch in enumerate(loader, start=1):
@@ -73,16 +77,34 @@ def run_epoch(args, meta, epoch, model, critic, device, optimizer, critic_opt, s
                 critic_opt.zero_grad(set_to_none=True)
             global_step += 1
 
-        # 半精度仅用于 CUDA 前向。策略损失忽略唯一动作，价值头学习全部决策。
+        # 半精度仅用于 CUDA 前向。策略损失忽略唯一动作，价值头学习全部决策；V4 额外挂载读河猜牌双辅助头与分布价值。
         with torch.set_grad_enabled(train):
             with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=gpu):
-                logits, value, _ = model(x, mask)
+                if is_v4_model:
+                    logits, value, _, val_logits, aux_hand_pred, aux_wait_logits = model.forward_train(x, mask)
+                else:
+                    logits, value, _ = model(x, mask)
+                    val_logits = aux_hand_pred = aux_wait_logits = None
             free = mask.sum(1) > 1
             discards = (action < 54) & (mask[:, :54].sum(1) > 1)
             ce = F.cross_entropy(logits, action, reduction="none", label_smoothing=args.label_smoothing if train else 0.0)
             error = value[:, 0] - delta
             mse = (error / SCORE_SCALE).square()
-            loss = ce.sum() / free.sum().clamp(min=1) + args.value_weight * mse.mean()
+            aux_hand_l = torch.zeros((), device=device)
+            aux_wait_l = torch.zeros((), device=device)
+            if is_v4_model:
+                v_term = 0.4 * two_hot_value_loss(val_logits, delta)
+                loss = ce.sum() / free.sum().clamp(min=1) + args.value_weight * v_term
+                if ox is not None:
+                    aux_hand_l = F.smooth_l1_loss(aux_hand_pred, ox[:, [0, 4, 8], :], beta=0.1)
+                    loss = loss + args.aux_hand_coef * aux_hand_l
+                    if ox.shape[1] >= 19:
+                        aux_wait_l = F.binary_cross_entropy_with_logits(
+                            aux_wait_logits, ox[:, 16:19, :], pos_weight=aux_wait_pw
+                        )
+                        loss = loss + args.aux_wait_coef * aux_wait_l
+            else:
+                loss = ce.sum() / free.sum().clamp(min=1) + args.value_weight * mse.mean()
             if train:
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
@@ -91,11 +113,16 @@ def run_epoch(args, meta, epoch, model, critic, device, optimizer, critic_opt, s
 
             if critic is not None and ox is not None:
                 with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=gpu):
-                    oval = critic(x, ox)
+                    if is_v4_critic:
+                        oval, oval_logits = critic.forward_dist(x, ox)
+                    else:
+                        oval = critic(x, ox)
+                        oval_logits = None
                 oerr = oval[:, 0] - delta
                 omse = (oerr / SCORE_SCALE).square()
+                o_loss = two_hot_value_loss(oval_logits, delta) if is_v4_critic else omse.mean()
                 if train:
-                    scaler.scale(omse.mean()).backward()
+                    scaler.scale(o_loss).backward()
                     scaler.unscale_(critic_opt)
                     torch.nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
                     scaler.step(critic_opt)
@@ -108,9 +135,10 @@ def run_epoch(args, meta, epoch, model, critic, device, optimizer, critic_opt, s
 
         with torch.no_grad():
             right = logits.argmax(1) == action
+            bsz = float(len(action))
             sums += torch.stack([ce.sum(), mse.sum(), error.abs().sum(), free.sum(), (right & free).sum(),
                                  discards.sum(), (right & discards).sum(), right.sum(),
-                                 omse.sum(), oerr.abs().sum()])
+                                 omse.sum(), oerr.abs().sum(), aux_hand_l * bsz, aux_wait_l * bsz])
             count += len(action)
         if step % 500 == 0:
             print(f"第 {epoch} 轮 {split} 已处理 {count:,} 条", flush=True)
@@ -118,8 +146,8 @@ def run_epoch(args, meta, epoch, model, critic, device, optimizer, critic_opt, s
             break
 
     require(count > 0 and (args.smoke or count == meta["stats"][split]), "样本重复或缺失")
-    ce, mse, mae, free, hits, discards, correct, all_hits, omse_s, omae_s = sums.tolist()
-    require(all(math.isfinite(i) for i in (ce, mse, mae, omse_s, omae_s)), "损失异常，请检查精度设置或学习率")
+    ce, mse, mae, free, hits, discards, correct, all_hits, omse_s, omae_s, ah_s, aw_s = sums.tolist()
+    require(all(math.isfinite(i) for i in (ce, mse, mae, omse_s, omae_s, ah_s, aw_s)), "损失异常，请检查精度设置或学习率")
     metrics = dict(samples=count, policyCE=ce / max(1, free), valueMSE=mse * SCORE_SCALE**2 / count,
                    scoreMAE=mae / count, top1=all_hits / count, freeTop1=hits / max(1, free),
                    discardTop1=correct / max(1, discards), freeCount=int(free), discardCount=int(discards),
@@ -127,6 +155,9 @@ def run_epoch(args, meta, epoch, model, critic, device, optimizer, critic_opt, s
     if critic is not None:
         metrics["oracleMSE"] = omse_s * SCORE_SCALE**2 / count
         metrics["oracleMAE"] = omae_s / count
+    if is_v4_model and args.oracle:
+        metrics["auxHandLoss"] = round(ah_s / count, 5)
+        metrics["auxWaitLoss"] = round(aw_s / count, 5)
     return metrics, global_step
 
 
@@ -137,10 +168,51 @@ def save_checkpoint(path, data):
     temp.replace(path)
 
 
+def load_multi_meta(data_dirs, include_oracle=False):
+    """合并一个或多个同协议版本的数据集清单（支持 Gen0 与强敌对打数据集按 50/50 混合冷启动）。"""
+    metas = []
+    oracle_map = {}
+    oracle_row_bytes = 116
+    base_keys = ("featureVersion", "actionVersion", "channels", "tiles", "actionCount", "actionIds", "rowBytes")
+    for d in data_dirs:
+        m = read_manifest(d)
+        if metas:
+            for k in base_keys:
+                require(m[k] == metas[0][k], f"多数据集混训协议不一致 {k}: {m[k]} != {metas[0][k]}")
+        for sh in m["shards"]:
+            sh["_root"] = str(d)
+        if include_oracle:
+            opath = Path(d) / "oracle.json"
+            require(opath.exists(), f"开启 --oracle 需要目录内包含 oracle.json: {d}")
+            oj = json.loads(opath.read_text(encoding="utf-8"))
+            oracle_row_bytes = int(oj.get("rowBytes", 116))
+            for item in oj["shards"]:
+                item["_rowBytes"] = oracle_row_bytes
+                oracle_map[(str(d), item["file"].replace("oracle/", "actor/"))] = item
+        metas.append(m)
+
+    merged = dict(metas[0])
+    merged["teacher"] = "+".join(dict.fromkeys(m["teacher"] for m in metas))
+    merged["shards"] = [sh for m in metas for sh in m["shards"]]
+    merged["stats"] = {
+        "train": sum(m["stats"]["train"] for m in metas),
+        "valid": sum(m["stats"]["valid"] for m in metas),
+        "forced": sum(m["stats"]["forced"] for m in metas),
+        "actions": [sum(m["stats"]["actions"][i] for m in metas) for i in range(merged["actionCount"])],
+    }
+    if include_oracle:
+        merged["oracleRowBytes"] = oracle_row_bytes
+        merged["_oracle_map"] = oracle_map
+    manifest_hashes = "+".join(
+        hashlib.sha256((Path(d) / "manifest.json").read_bytes()).hexdigest() for d in data_dirs
+    )
+    return merged, manifest_hashes
+
+
 def main():
     """解析训练参数，恢复同一批数据的权重与优化器，在训练结束或恢复后执行导出。"""
     parser = argparse.ArgumentParser()
-    parser.add_argument("--data", type=Path, default=Path("."))
+    parser.add_argument("--data", type=Path, nargs="+", default=[Path(".")], help="支持传入多个同版本数据集混合冷启动")
     parser.add_argument("--out", type=Path, default=Path("runs/gen1"))
     parser.add_argument("--epochs", type=int, default=6)
     parser.add_argument("--batch-size", type=int, default=512)
@@ -150,8 +222,16 @@ def main():
     parser.add_argument("--schedule", choices=("cosine", "constant"), default="cosine")
     parser.add_argument("--label-smoothing", type=float, default=0.0)
     parser.add_argument("--value-weight", type=float, default=0.25)
+    parser.add_argument("--aux-hand-coef", type=float, default=1.0, help="V4 读河猜三家暗手辅助头损失权重")
+    parser.add_argument("--aux-wait-coef", type=float, default=0.25, help="V4 读河猜三家听口辅助头损失权重")
+    parser.add_argument("--aux-wait-pos-weight", type=float, default=8.0, help="V4 听口稀疏正样本加权")
     parser.add_argument("--init-from", type=Path, default=None)
-    parser.add_argument("--arch", choices=("auto", "v1", "v2", "v3"), default="auto", help="网络骨干：auto 按数据版本自动选 V1/V2/V3")
+    parser.add_argument(
+        "--arch",
+        choices=("auto", "v1", "v2", "v3", "v4", "v4_lite", "v4_small", "v4_tiny"),
+        default="auto",
+        help="网络骨干：auto 按数据版本自动选，或显式指定 v4_lite/v4_small/v4_tiny",
+    )
     parser.add_argument("--oracle", action="store_true", help="同时训练非对称 Oracle Critic，供 PPO 热启动")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--smoke", action="store_true")
@@ -161,19 +241,20 @@ def main():
     if args.smoke:
         require(not args.resume and not args.export_only, "冒烟测试请独立运行")
         args.epochs, args.workers, args.out = 1, 0, args.out / "smoke"
-    root, out = args.data, args.out
+    data_dirs = args.data if isinstance(args.data, list) else [args.data]
+    root, out = data_dirs[0], args.out
     out.mkdir(parents=True, exist_ok=True)
     last, best = out / "last.pt", out / "best.pt"
     require(args.resume or args.export_only or args.smoke or not (last.exists() or best.exists()),
             "输出目录已有权重，使用 --resume 或选择新目录")
-    meta = read_manifest(root)
-    arch = ("v3" if meta["featureVersion"] == 3 else ("v2" if meta["featureVersion"] == 2 else "v1")) if args.arch == "auto" else args.arch
-    if args.oracle:
-        require((root / "oracle.json").exists(), "开启 --oracle 需要目录内包含 oracle.json 与 oracle 分片")
-    identity = dict(manifestSHA256=hashlib.sha256((root / "manifest.json").read_bytes()).hexdigest(),
-                    teacher=meta["teacher"], smoke=args.smoke, arch=arch, featureVersion=meta["featureVersion"])
     if not args.export_only:
-        verify_dataset(root, oracle=args.oracle)
+        for d in data_dirs:
+            verify_dataset(d, oracle=args.oracle)
+    meta, manifest_hashes = load_multi_meta(data_dirs, include_oracle=args.oracle)
+    fv = meta["featureVersion"]
+    arch = ("v4" if fv == 4 else ("v3" if fv == 3 else ("v2" if fv == 2 else "v1"))) if args.arch == "auto" else args.arch
+    identity = dict(manifestSHA256=manifest_hashes,
+                    teacher=meta["teacher"], smoke=args.smoke, arch=arch, featureVersion=meta["featureVersion"])
     torch.manual_seed(20261223)
     device = torch.device("cuda" if torch.cuda.is_available() and not args.export_only else "cpu")
     if device.type == "cuda":
@@ -253,7 +334,8 @@ def main():
     model.load_state_dict(saved["model"])
     export_checked(model, root, meta, out, dict(**identity, epoch=saved["epoch"], valid=saved["valid"],
                                                 hasOracleCritic="critic" in saved),
-                   filename="Model_V3_SL.onnx" if meta["featureVersion"] == 3 else ("Model_V2_SL.onnx" if arch == "v2" else "Model_Weak.onnx"))
+                   filename="Model_V4_SL.onnx" if meta["featureVersion"] == 4 else (
+                       "Model_V3_SL.onnx" if meta["featureVersion"] == 3 else ("Model_V2_SL.onnx" if arch == "v2" else "Model_Weak.onnx")))
 
 
 if __name__ == "__main__":

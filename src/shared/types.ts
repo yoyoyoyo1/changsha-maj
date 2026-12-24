@@ -110,6 +110,7 @@ export interface RoomSettings {
   spectatorCanPeek: boolean;
   totalRounds: MatchRoundLimit;
   aiProfile?: AIProfileId;
+  aiThinkingMode?: boolean;
 }
 
 export interface UserStats {
@@ -401,6 +402,44 @@ export interface AIActionCandidate {
   isTing?: boolean;
   prob: number;
   logit: number;
+  mcValue?: number;
+  mcDealInRate?: number;
+  mcWinRate?: number;
+}
+
+export interface OpponentRadarWait {
+  tile: TileCode;
+  label: string;
+  prob: number;
+  isDaHu: boolean;
+}
+
+export interface OpponentRadarEntry {
+  seatIndex: number;
+  relSeat: 1 | 2 | 3;
+  relLabel: '下家' | '对家' | '上家';
+  handCount: number;
+  meldCount: number;
+  isKaiShaiLocked: boolean;
+  styleTag: string;
+  tenpaiProb: number;
+  threatLevel: 'high' | 'medium' | 'low';
+  topWaits: OpponentRadarWait[];
+}
+
+export interface HandTileRiskEntry {
+  tile: TileCode;
+  label: string;
+  risk: number;
+  level: 'danger' | 'warn' | 'safe';
+}
+
+export interface TileReadingRadar {
+  turnId: number;
+  worlds: number;
+  radarMs: number;
+  opponents: OpponentRadarEntry[];
+  dangerHandTiles: HandTileRiskEntry[];
 }
 
 export interface AIAdviceResult {
@@ -410,6 +449,10 @@ export interface AIAdviceResult {
   modelName: string;
   expectedValue: number;
   candidates: AIActionCandidate[];
+  mode?: 'fast' | 'mc';
+  simulations?: number;
+  searchMs?: number;
+  radar?: TileReadingRadar;
 }
 
 export type AIDecisionRating = 'match' | 'good' | 'inaccuracy' | 'blunder';

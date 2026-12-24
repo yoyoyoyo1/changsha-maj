@@ -7,7 +7,12 @@ import {
 } from '../src/mahjong-core/engine/RuleAdapter.ts';
 import type { PlayerView } from '../src/mahjong-core/features/encoder.ts';
 import {
+  runMonteCarloSearch,
+  shouldTriggerMonteCarlo,
+} from '../src/mahjong-core/ai/monteCarlo.ts';
+import {
   loadNodePolicy,
+  loadOrBuildSuitTable,
   resolveModelFiles,
   type ExtendedModelInfo,
   type NodePolicyHandle,
@@ -224,21 +229,113 @@ export function extractTopCandidates(
   return { candidates, probs };
 }
 
-/** 对当前玩家视角生成单步「AI 一选 + Top-3 推荐 + 预期净分」。 */
+/** 对当前玩家视角生成单步「AI 一选 + Top-3 推荐 + 预期净分」，支持可选蒙特卡洛深度推演。 */
 export async function buildAIAdvice(
   policy: GameAIPolicy,
   view: PlayerView,
   turnId: number,
+  options: { deep?: boolean } = {},
 ): Promise<AIAdviceResult> {
   const [pred] = await policy.predict([view]);
   const { candidates } = extractTopCandidates(view, pred.logits, pred.id, 3);
+  if (!options.deep || candidates.length < 2) {
+    return {
+      turnId,
+      turnPhase: view.turnPhase as AIAdviceResult['turnPhase'],
+      seatIndex: view.seatIndex,
+      modelName: policy.name,
+      mode: 'fast',
+      expectedValue: Number(pred.value.toFixed(2)),
+      candidates,
+    };
+  }
+
+  const table = policy.table ?? loadOrBuildSuitTable();
+  const mc = await runMonteCarloSearch(policy, view, table, candidates, pred.value, {
+    worlds: 8,
+    topK: 3,
+  });
+  if (!mc.used) {
+    return {
+      turnId,
+      turnPhase: view.turnPhase as AIAdviceResult['turnPhase'],
+      seatIndex: view.seatIndex,
+      modelName: policy.name,
+      mode: 'fast',
+      simulations: 0,
+      searchMs: mc.searchMs,
+      expectedValue: Number(pred.value.toFixed(2)),
+      candidates,
+    };
+  }
+
+  const scored = candidates
+    .map((c) => {
+      const st = mc.stats.get(c.id);
+      return {
+        cand: {
+          ...c,
+          mcValue: st?.mcValue,
+          mcDealInRate: st?.mcDealInRate,
+          mcWinRate: st?.mcWinRate,
+        },
+        score: st ? st.combinedScore : c.logit,
+      };
+    })
+    .sort((a, b) => b.score - a.score || a.cand.id - b.cand.id);
+
+  const invT = 1 / ADVICE_TEMPERATURE;
+  let maxScore = -Infinity;
+  for (const item of scored) {
+    if (item.score * invT > maxScore) maxScore = item.score * invT;
+  }
+  let sumExp = 0;
+  const exps = scored.map((item) => {
+    const e = Math.exp(item.score * invT - maxScore);
+    sumExp += e;
+    return e;
+  });
+  const reranked: AIActionCandidate[] = scored.map((item, idx) => ({
+    ...item.cand,
+    prob: sumExp > 0 ? Number((exps[idx] / sumExp).toFixed(4)) : item.cand.prob,
+  }));
+
   return {
     turnId,
     turnPhase: view.turnPhase as AIAdviceResult['turnPhase'],
     seatIndex: view.seatIndex,
     modelName: policy.name,
-    expectedValue: Number(pred.value.toFixed(2)),
-    candidates,
+    mode: 'mc',
+    simulations: mc.simulations,
+    searchMs: mc.searchMs,
+    expectedValue: mc.expectedValue,
+    candidates: reranked,
+    radar: mc.radar ? { ...mc.radar, turnId } : undefined,
+  };
+}
+
+/** 房间 AI 决策入口：关闭思考模式或普通清晰巡目直接秒出，仅在关键分歧局面自动触发蒙特卡洛推演。 */
+export async function predictWithThinking(
+  policy: GameAIPolicy,
+  view: PlayerView,
+  thinkingMode: boolean,
+  existingPred?: GameAIPrediction,
+): Promise<GameAIPrediction> {
+  const pred = existingPred ?? (await policy.predict([view]))[0];
+  if (!thinkingMode || !pred.logits) return pred;
+  const { candidates } = extractTopCandidates(view, pred.logits, pred.id, 3);
+  if (!shouldTriggerMonteCarlo(view, candidates)) return pred;
+  const table = policy.table ?? loadOrBuildSuitTable();
+  const mc = await runMonteCarloSearch(policy, view, table, candidates, pred.value, {
+    worlds: 6,
+    topK: 3,
+  });
+  if (!mc.used || !view.legal_action_mask[mc.bestId]) return pred;
+  return {
+    ...pred,
+    id: mc.bestId,
+    value: mc.expectedValue,
+    action: decodeAction(view, mc.bestId),
   };
 }
 
@@ -339,16 +436,18 @@ export async function analyzeRoundDecisions(
 /** 将 Node ONNX 策略包装为服务端 RoomManager 可注入的策略接口。 */
 export function wrapNodePolicy(handle: NodePolicyHandle, name?: string): GameAIPolicy {
   const lower = handle.modelPath.toLowerCase();
+  const isV4 = handle.info.featureVersion === 4;
   const isV3 = handle.info.featureVersion === 3;
   const isV2 = handle.info.featureVersion === 2;
 
   // 指定模型优先按目录命名，手动加载的旧版 gen3.8 路径也使用新的实战名称。
   let inferredName = name;
   if (inferredName == null) {
-    if (lower.includes('gen4')) inferredName = 'v3-gen4-ppo';
+    if (lower.includes('gen4')) inferredName = isV4 ? 'v4-gen4-ppo' : 'v3-gen4-ppo';
     else if (lower.includes('gen3.5')) inferredName = 'v3-gen3.5-ppo';
     else if (lower.includes('gen3.4') || lower.includes('gen3.8')) inferredName = 'v3-gen3.4-ppo';
     else if (lower.includes('v2-gen3')) inferredName = 'v2-gen3-ppo';
+    else if (isV4) inferredName = 'v4-ppo-onnx';
     else if (isV3) inferredName = 'v3-ppo-onnx';
     else if (isV2) inferredName = lower.includes('ppo') ? 'v2-ppo-onnx' : 'v2-sl-onnx';
     else inferredName = lower.includes('ppo') ? 'ppo-onnx' : 'gen1-onnx';

@@ -6,6 +6,7 @@ import type {
   InviteCodeInfo,
   PaipuRecord,
   RoomSettings,
+  TileReadingRadar,
   UserProfile,
 } from '../shared/types';
 
@@ -120,8 +121,12 @@ export const api = {
       };
     }>(`/api/rooms/${encodeURIComponent(code)}`),
   getAIProfiles: () => apiFetch<{ profiles: AIProfileOption[] }>('/api/ai/profiles'),
-  getRoomAIAdvice: (code: string) =>
-    apiFetch<{ advice: AIAdviceResult }>(`/api/rooms/${encodeURIComponent(code)}/ai-advice`),
+  getRoomAIAdvice: (code: string, deep = false) =>
+    apiFetch<{ advice: AIAdviceResult }>(
+      `/api/rooms/${encodeURIComponent(code)}/ai-advice${deep ? '?mode=mc' : ''}`,
+    ),
+  getRoomTileRadar: (code: string) =>
+    apiFetch<{ radar: TileReadingRadar }>(`/api/rooms/${encodeURIComponent(code)}/tile-radar`),
 };
 
 export function createGameWebSocket(): WebSocket {

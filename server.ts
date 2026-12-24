@@ -456,7 +456,8 @@ export async function createAppServer(options: AppServerOptions = {}) {
       return;
     }
     try {
-      const advice = await rm.getAIAdviceForUser(code, req.user!.id);
+      const deep = req.query.mode === 'mc' || req.query.deep === '1';
+      const advice = await rm.getAIAdviceForUser(code, req.user!.id, deep);
       if (!advice) {
         res.status(404).json({ error: '当前不可请求 AI 一选（非本人行动回合或未加载模型）' });
         return;
@@ -466,6 +467,20 @@ export async function createAppServer(options: AppServerOptions = {}) {
       console.error('[API] ai-advice failed:', err);
       res.status(500).json({ error: 'AI 一选推理失败' });
     }
+  });
+
+  app.get('/api/rooms/:code/tile-radar', requireAuth, (req: express.Request & { user?: UserProfile }, res) => {
+    const code = String(req.params.code ?? '').trim();
+    if (!code) {
+      res.status(400).json({ error: '缺少房间号' });
+      return;
+    }
+    const radar = rm.getTileRadarForUser(code, req.user!.id);
+    if (!radar) {
+      res.status(404).json({ error: '当前不可读取读牌雷达' });
+      return;
+    }
+    res.json({ radar });
   });
 
   // ==================== HTTP + WEBSOCKET SERVER ====================

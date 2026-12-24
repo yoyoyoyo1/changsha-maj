@@ -17,7 +17,11 @@ OP_SHUTDOWN = 3
 CHANNELS_V1 = 64
 CHANNELS_V2 = 80
 CHANNELS_V3 = 92
+CHANNELS_V4 = 108
 ORACLE_CHANNELS = 16
+ORACLE_CHANNELS_V4 = 19
+ROW_BYTES_MAP = {64: 384, 80: 672, 92: 996, 108: 1428}
+ORACLE_BYTES_MAP = {64: 116, 80: 116, 92: 116, 108: 128}
 TILES = 27
 ACTION_COUNT = 171
 
@@ -26,12 +30,14 @@ ACTION_COUNT = 171
 class BridgeStep:
     """一次批量推理请求与本步新完成的终局结算汇总。"""
     meta: np.ndarray        # int32 [M, 4]: (env_id, seat, role, forced)
-    features: np.ndarray    # float32 [M, C, 27] (C=64 or 80)
+    features: np.ndarray    # float32 [M, C, 27] (C=64/80/92/108)
     masks: np.ndarray       # float32 [M, 171]
-    oracle: np.ndarray      # float32 [M, 16, 27]
+    oracle: np.ndarray      # float32 [M, 16/19, 27]
     finished: np.ndarray    # int32 [F, 16]: (env_id, seed, s0..s3, winMask, dahuMask, loserSeat, isDraw, steps, train0..3_x1000, 0)
     step_total: int
     channels: int
+    raw_rows: Optional[np.ndarray] = None
+    raw_oracles: Optional[np.ndarray] = None
 
 
 def _read_exact(stream, n: int) -> bytes:
@@ -65,6 +71,7 @@ class MahjongVecEnv:
             bufsize=0,
             env=os.environ.copy(),
         )
+        self._include_raw = False
 
     def _send(self, opcode: int, body: bytes) -> None:
         assert self.proc.stdin is not None
@@ -95,8 +102,23 @@ class MahjongVecEnv:
         masks = np.frombuffer(raw, dtype="<f4", count=mask_count, offset=off).reshape(m, ACTION_COUNT).copy()
         off += mask_count * 4
 
-        oracle_count = m * ORACLE_CHANNELS * TILES
-        oracle = np.frombuffer(raw, dtype="<f4", count=oracle_count, offset=off).reshape(m, ORACLE_CHANNELS, TILES).copy()
+        oracle_ch = ORACLE_CHANNELS_V4 if channels == CHANNELS_V4 else ORACLE_CHANNELS
+        oracle_count = m * oracle_ch * TILES
+        oracle = np.frombuffer(raw, dtype="<f4", count=oracle_count, offset=off).reshape(m, oracle_ch, TILES).copy()
+        off += oracle_count * 4
+
+        raw_rows = None
+        raw_oracles = None
+        if self._include_raw or off < len(raw):
+            rw = ROW_BYTES_MAP[channels]
+            ow = ORACLE_BYTES_MAP[channels]
+            if off < len(raw):
+                raw_rows = np.frombuffer(raw, dtype=np.uint8, count=m * rw, offset=off).reshape(m, rw).copy()
+                off += m * rw
+                raw_oracles = np.frombuffer(raw, dtype=np.uint8, count=m * ow, offset=off).reshape(m, ow).copy()
+            else:
+                raw_rows = np.zeros((0, rw), dtype=np.uint8)
+                raw_oracles = np.zeros((0, ow), dtype=np.uint8)
 
         return BridgeStep(
             meta=meta,
@@ -106,6 +128,8 @@ class MahjongVecEnv:
             finished=finished,
             step_total=step_total,
             channels=channels,
+            raw_rows=raw_rows,
+            raw_oracles=raw_oracles,
         )
 
     def reset(
@@ -116,6 +140,7 @@ class MahjongVecEnv:
         bird_count: int = 4,
         bird_counts: Optional[List[int]] = None,
         auto_reset: bool = True,
+        include_raw: bool = False,
         modes: Optional[List[List[int]]] = None,
         seeds: Optional[List[int]] = None,
         dealers: Optional[List[int]] = None,
@@ -127,6 +152,7 @@ class MahjongVecEnv:
             "featureVersion": int(feature_version),
             "birdCount": int(bird_count),
             "autoReset": bool(auto_reset),
+            "includeRaw": bool(include_raw),
         }
         if bird_counts is not None:
             payload["birdCounts"] = [int(b) for b in bird_counts]
@@ -138,6 +164,7 @@ class MahjongVecEnv:
             payload["dealers"] = dealers
         if kamo_modes is not None:
             payload["kamoModes"] = kamo_modes
+        self._include_raw = bool(include_raw)
         self._send(OP_RESET, json.dumps(payload).encode("utf-8"))
         return self._recv()
 
@@ -178,6 +205,8 @@ class MultiProcessVecEnv:
     def _merge(self, parts: list[BridgeStep], offsets: list[int]) -> BridgeStep:
         channels = parts[0].channels
         metas, feats, masks, oracles, fins = [], [], [], [], []
+        r_rows, r_oracles = [], []
+        has_raw = any(p.raw_rows is not None for p in parts)
         step_total = 0
         self._last_lens = []
         for part, off in zip(parts, offsets):
@@ -191,18 +220,31 @@ class MultiProcessVecEnv:
                 feats.append(part.features)
                 masks.append(part.masks)
                 oracles.append(part.oracle)
+                if has_raw and part.raw_rows is not None and part.raw_oracles is not None:
+                    r_rows.append(part.raw_rows)
+                    r_oracles.append(part.raw_oracles)
             if len(part.finished) > 0:
                 fin = part.finished.copy()
                 fin[:, 0] += off
                 fins.append(fin)
+        oracle_ch = ORACLE_CHANNELS_V4 if channels == CHANNELS_V4 else ORACLE_CHANNELS
+        raw_r = None
+        raw_o = None
+        if has_raw:
+            rw = ROW_BYTES_MAP[channels]
+            ow = ORACLE_BYTES_MAP[channels]
+            raw_r = np.concatenate(r_rows, axis=0) if r_rows else np.zeros((0, rw), dtype=np.uint8)
+            raw_o = np.concatenate(r_oracles, axis=0) if r_oracles else np.zeros((0, ow), dtype=np.uint8)
         return BridgeStep(
             meta=np.concatenate(metas, axis=0) if metas else np.zeros((0, 4), dtype=np.int32),
             features=np.concatenate(feats, axis=0) if feats else np.zeros((0, channels, TILES), dtype=np.float32),
             masks=np.concatenate(masks, axis=0) if masks else np.zeros((0, ACTION_COUNT), dtype=np.float32),
-            oracle=np.concatenate(oracles, axis=0) if oracles else np.zeros((0, ORACLE_CHANNELS, TILES), dtype=np.float32),
+            oracle=np.concatenate(oracles, axis=0) if oracles else np.zeros((0, oracle_ch, TILES), dtype=np.float32),
             finished=np.concatenate(fins, axis=0) if fins else np.zeros((0, 16), dtype=np.int32),
             step_total=step_total,
             channels=channels,
+            raw_rows=raw_r,
+            raw_oracles=raw_o,
         )
 
     def reset(
@@ -213,6 +255,7 @@ class MultiProcessVecEnv:
         bird_count: int = 4,
         bird_counts: Optional[List[int]] = None,
         auto_reset: bool = True,
+        include_raw: bool = False,
         modes: Optional[List[List[int]]] = None,
         seeds: Optional[List[int]] = None,
         dealers: Optional[List[int]] = None,
@@ -236,6 +279,7 @@ class MultiProcessVecEnv:
                 bird_count=bird_count,
                 bird_counts=bird_counts,
                 auto_reset=auto_reset,
+                include_raw=include_raw,
                 modes=modes[s:e] if modes is not None else None,
                 seeds=seeds[s:e] if seeds is not None else None,
                 dealers=dealers[s:e] if dealers is not None else None,
