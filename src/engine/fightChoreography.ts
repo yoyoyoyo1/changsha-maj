@@ -2,12 +2,29 @@ import * as THREE from 'three/webgpu';
 import { setCatRestPose, type CatRig } from './catModel';
 import { teahouseAudio } from './audio';
 import type { FightEvent, TauntId } from '../shared/types';
+import {
+  applyStandoffPose,
+  standoffGulpStarts,
+  standoffPlacement,
+  standoffPose,
+  standoffRoute,
+  standoffYowlStarts,
+  STANDOFF_TOTAL,
+  type StandoffRole,
+  type StandoffRoute,
+} from './catStandoff';
 
 export interface ActiveFightState {
   event: FightEvent;
   elapsed: number;
   attackerLocalSeat: number | null; // 0..3 or null if spectator
   targetLocalSeat: number | null;
+  /** 丢纸团：被误会的邻座（本地座位号） */
+  blameLocalSeat: number | null;
+  /** 丢纸团：出手瞬间纸团的世界坐标 */
+  paperFrom: THREE.Vector3 | null;
+  /** 丢纸团：这一招用到的纸团 */
+  paperBall: PaperBall | null;
   attackerSpecId?: string;
   targetSpecId?: string;
   impactFired: boolean;
@@ -95,6 +112,69 @@ function samplePolyline(pts: THREE.Vector3[], t: number, out: THREE.Vector3): TH
   return out.lerpVectors(pts[idx], pts[idx + 1], localT);
 }
 
+/** 从座位 from 正前方转向座位 to 所需的偏航角（-π..π） */
+function seatRelYaw(from: number, to: number): number {
+  const a = SEAT_POSITIONS[from];
+  const b = SEAT_POSITIONS[to];
+  let rel = Math.atan2(b[0] - a[0], b[2] - a[2]) - SEAT_FACING_Y[from];
+  while (rel > Math.PI) rel -= Math.PI * 2;
+  while (rel < -Math.PI) rel += Math.PI * 2;
+  return rel;
+}
+
+/** 本地座位 1 在右、3 在左，用于声像 */
+const SEAT_PAN = [0, 0.5, 0, -0.5];
+
+interface StandoffState {
+  opponent: number;
+  role: StandoffRole;
+  elapsed: number;
+  /** 自己和对手各自上桌贴脸的路线 */
+  route: StandoffRoute;
+  opponentRoute: StandoffRoute;
+}
+
+interface PaperBall {
+  mesh: THREE.Mesh;
+  vel: THREE.Vector3;
+  life: number;
+}
+
+/** 揉皱的纸团：二十面体顶点按方向做确定性起伏，平直着色显出折痕 */
+function createPaperBallGeometry(): THREE.BufferGeometry {
+  const geo = new THREE.IcosahedronGeometry(0.075, 1);
+  const p = geo.attributes.position;
+  const v = new THREE.Vector3();
+  for (let i = 0; i < p.count; i++) {
+    v.fromBufferAttribute(p, i);
+    const n = Math.sin(v.x * 91 + v.y * 37) * Math.cos(v.z * 73 - v.x * 19);
+    v.multiplyScalar(1 + 0.22 * n);
+    p.setXYZ(i, v.x, v.y, v.z);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function createComicTextSprite(text: string, color: string): THREE.Sprite {
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 96;
+  const ctx = c.getContext('2d')!;
+  ctx.font = '900 64px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.lineWidth = 10;
+  ctx.strokeStyle = '#1b110c';
+  ctx.strokeText(text, 128, 52);
+  ctx.fillStyle = color;
+  ctx.fillText(text, 128, 52);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false }));
+  sprite.scale.set(0.62, 0.23, 1);
+  return sprite;
+}
+
 function createComicSymbolSprite(symbol: string, color: string): THREE.Sprite {
   const c = document.createElement('canvas');
   c.width = 96;
@@ -140,6 +220,16 @@ export class FightChoreographer {
   // Reusable 3D cartoon mouse prop for "丢大老鼠" (throw_mouse)
   private mouseProp: THREE.Group;
   private mouseTailPivot: THREE.Group;
+
+  // 丢纸团与两猫对峙
+  private standoffs = new Map<number, StandoffState>();
+  private paperBallGeo = createPaperBallGeometry();
+  private paperBallMat = new THREE.MeshStandardMaterial({ color: 0xf2ede2, roughness: 0.92, flatShading: true });
+  private paperBalls: PaperBall[] = [];
+  private questionSprites: THREE.Sprite[] = [];
+  private yowlSprites: THREE.Sprite[] = [];
+  /** 每个座位本帧是否需要显示“?”（由打架脚本或对峙设置） */
+  private questionShown = [0, 0, 0, 0];
 
   // Per-frame scratch objects (zero update() heap allocations)
   private _v1 = new THREE.Vector3();
@@ -275,6 +365,180 @@ export class FightChoreographer {
     this.mouseProp.add(this.mouseTailPivot);
     this.mouseProp.scale.setScalar(1.22);
     this.scene.add(this.mouseProp);
+
+    for (let i = 0; i < 4; i++) {
+      const q = createComicSymbolSprite('?', '#4fc3f7');
+      q.scale.set(0.32, 0.32, 1);
+      q.visible = false;
+      this.questionSprites.push(q);
+      const y = createComicTextSprite('啊呜~', '#ff7a59');
+      y.visible = false;
+      this.yowlSprites.push(y);
+      this.scene.add(q, y);
+    }
+  }
+
+  /** 对峙中的座位（只叠加姿态，不算忙碌） */
+  isSeatInStandoff(localSeat: number): boolean {
+    return this.standoffs.has(localSeat);
+  }
+
+  private startStandoff(accuser: number, accused: number): void {
+    const route = (seat: number, other: number) =>
+      standoffRoute(SEAT_POSITIONS[seat], SEAT_FACING_Y[seat], SEAT_POSITIONS[other]);
+    const accuserRoute = route(accuser, accused);
+    const accusedRoute = route(accused, accuser);
+    this.standoffs.set(accuser, {
+      opponent: accused, role: 'accuser', elapsed: 0, route: accuserRoute, opponentRoute: accusedRoute,
+    });
+    this.standoffs.set(accused, {
+      opponent: accuser, role: 'accused', elapsed: 0, route: accusedRoute, opponentRoute: accuserRoute,
+    });
+  }
+
+  /** 推进对峙计时，在嚎叫和咽口水的时刻播放音效 */
+  private updateStandoffTimers(dt: number): void {
+    for (const [seat, s] of this.standoffs) {
+      const prev = s.elapsed;
+      s.elapsed += dt;
+      const crossed = (at: number) => prev < at && s.elapsed >= at;
+      const pan = SEAT_PAN[seat];
+      for (const at of standoffYowlStarts(s.role)) {
+        if (crossed(at)) teahouseAudio.playYowl(pan, s.role === 'accuser' ? 1 : 0.88);
+      }
+      for (const at of standoffGulpStarts(s.role)) {
+        if (crossed(at)) teahouseAudio.playGulp(pan);
+      }
+      if (s.elapsed >= STANDOFF_TOTAL) this.standoffs.delete(seat);
+    }
+  }
+
+  /**
+   * 丢纸团：出手(0–0.3s) → 纸团飞过去砸头(0.3–0.85s) → 被砸的猫一缩，左右张望后瞪住邻座(至 2.5s)
+   * → 两猫进入对峙。丢纸团的猫出手后假装若无其事看向别处。返回 true 表示脚本结束。
+   */
+  private updatePaperBallFight(f: ActiveFightState, attRig: CatRig, tgtRig: CatRig): boolean {
+    const WIND = 0.3;
+    const IMPACT = 0.85;
+    const END = 2.5;
+    const t = f.elapsed;
+    const tgtSeat = f.targetLocalSeat!;
+    const smooth = THREE.MathUtils.smootherstep;
+
+    // 丢纸团的猫
+    const attYaw = f.attackerLocalSeat !== null ? seatRelYaw(f.attackerLocalSeat, tgtSeat) : 0;
+    if (t < WIND) {
+      const p = smooth(t, 0, WIND);
+      attRig.rightArm.rotation.set(-0.26 - 1.35 * p, 0, -0.06 - 0.2 * p);
+      if (f.attackerLocalSeat !== null) attRig.headGroup.rotation.y = attYaw * 0.8;
+      attRig.express(0.32, 0.45, 0);
+    } else if (t < IMPACT) {
+      const p = smooth(t, WIND, WIND + 0.25);
+      attRig.rightArm.rotation.set(-1.61 + 1.05 * p, 0, -0.26 + 0.2 * p);
+      if (f.attackerLocalSeat !== null) attRig.headGroup.rotation.y = attYaw * 0.8;
+      attRig.express(0.32, 0.45, 0);
+    } else {
+      // 若无其事：扭头看别处、眯眼、嘟嘴吹口哨
+      const p = smooth(t, IMPACT, IMPACT + 0.5);
+      if (f.attackerLocalSeat !== null) attRig.headGroup.rotation.y = THREE.MathUtils.lerp(attYaw * 0.8, -attYaw * 0.5, p);
+      attRig.headGroup.rotation.x = -0.12 * p;
+      attRig.express(0.55 * p, 0.25, 0.18 * p);
+    }
+
+    // 纸团飞行：从出手点高抛到被砸猫的脸前（停在头表面外，不陷进脸里）
+    const head = tgtRig.headGroup.getWorldPosition(this._v3);
+    if (f.paperFrom) head.addScaledVector(this._v4.subVectors(f.paperFrom, head).setY(0).normalize(), 0.3);
+    if (t >= WIND && t < IMPACT) {
+      if (!f.paperFrom) f.paperFrom = attRig.rightWrist.getWorldPosition(new THREE.Vector3());
+      if (!f.paperBall) f.paperBall = this.acquirePaperBall();
+      const ball = f.paperBall;
+      const p = (t - WIND) / (IMPACT - WIND);
+      ball.mesh.visible = true;
+      ball.mesh.scale.setScalar(1);
+      ball.mesh.position.lerpVectors(f.paperFrom, head, p);
+      ball.mesh.position.y += Math.sin(p * Math.PI) * 0.55;
+      ball.mesh.rotation.set(p * 9, p * 6, 0);
+    }
+    if (t >= IMPACT && !f.impactFired) {
+      f.impactFired = true;
+      teahouseAudio.playPaperBonk(SEAT_PAN[tgtSeat]);
+      this.spawnComicStarburst(this._v4.copy(head).setY(head.y + 0.18), 0xf6efe2);
+      // 纸团从头上弹开，落向桌心一侧
+      const ball = f.paperBall;
+      if (ball) {
+        ball.life = 0;
+        ball.mesh.position.copy(head).setY(head.y + 0.16);
+        const inward = this._v4.set(-head.x, 0, -head.z).normalize();
+        ball.vel.set(inward.x * 0.9, 1.3, inward.z * 0.9);
+      }
+    }
+
+    // 被砸的猫：一缩 → 左右张望 → 瞪住邻座
+    if (t >= IMPACT) {
+      const u = t - IMPACT;
+      const blame = f.blameLocalSeat;
+      const toBlame = blame !== null ? THREE.MathUtils.clamp(seatRelYaw(tgtSeat, blame) * 0.85, -1, 1) : 0;
+      if (u < 0.35) {
+        const q = Math.sin((u / 0.35) * Math.PI);
+        tgtRig.headGroup.rotation.x = -0.26 * q;
+        tgtRig.leftEar.rotation.x = -0.7 * q;
+        tgtRig.rightEar.rotation.x = -0.7 * q;
+        tgtRig.express(1, -0.4, 0.12);
+      } else {
+        const v = u - 0.35;
+        const yaw = v < 0.45 ? THREE.MathUtils.lerp(0, -0.7 * toBlame, smooth(v, 0, 0.45))
+          : THREE.MathUtils.lerp(-0.7 * toBlame, toBlame, smooth(v, 0.45, 0.95));
+        tgtRig.headGroup.rotation.y = yaw;
+        tgtRig.headGroup.rotation.z = 0.16 * Math.sin(v * 7) * (1 - smooth(v, 0.8, 1.1));
+        const narrow = smooth(v, 0.95, 1.3);
+        tgtRig.express(-0.05 + 0.4 * narrow, -0.6 * narrow, 0);
+        if (v < 0.95) this.questionShown[tgtSeat] = 1;
+        tgtRig.angerMark.visible = v > 1.0;
+      }
+    }
+
+    if (t < END) return false;
+    if (f.blameLocalSeat !== null && f.blameLocalSeat !== tgtSeat) this.startStandoff(tgtSeat, f.blameLocalSeat);
+    return true;
+  }
+
+  /** 取一个空闲纸团（飞行中 life = -2，落地后计时 life ≥ 0，空闲 life = -1） */
+  private acquirePaperBall(): PaperBall {
+    let ball = this.paperBalls.find((b) => b.life === -1);
+    if (!ball) {
+      const mesh = new THREE.Mesh(this.paperBallGeo, this.paperBallMat);
+      mesh.castShadow = true;
+      mesh.visible = false;
+      this.scene.add(mesh);
+      ball = { mesh, vel: new THREE.Vector3(), life: -1 };
+      this.paperBalls.push(ball);
+    }
+    ball.life = -2;
+    return ball;
+  }
+
+  /** 纸团落到桌面或地板上弹两下，停一会儿后缩小消失 */
+  private updatePaperBalls(dt: number): void {
+    for (const b of this.paperBalls) {
+      if (b.life < 0) continue;
+      b.life += dt;
+      b.vel.y -= 6.5 * dt;
+      b.mesh.position.addScaledVector(b.vel, dt);
+      const p = b.mesh.position;
+      const floor = Math.abs(p.x) < 1.3 && Math.abs(p.z) < 1.3 ? 1.1 : 0.05;
+      if (p.y < floor) {
+        p.y = floor;
+        b.vel.y = Math.abs(b.vel.y) * 0.35;
+        b.vel.x *= 0.6;
+        b.vel.z *= 0.6;
+      }
+      b.mesh.rotation.x += b.vel.length() * dt * 8;
+      if (b.life > 2.2) b.mesh.scale.setScalar(Math.max(0, 1 - (b.life - 2.2) / 0.4));
+      if (b.life > 2.6) {
+        b.life = -1;
+        b.mesh.visible = false;
+      }
+    }
   }
 
   isSeatBusy(localSeat: number): boolean {
@@ -301,6 +565,7 @@ export class FightChoreographer {
     targetLocalSeat: number | null,
     attackerSpecId?: string,
     targetSpecId?: string,
+    blameLocalSeat: number | null = null,
   ): void {
     // Avoid duplicates
     if (this.activeFights.some((f) => f.event.id === event.id)) return;
@@ -309,6 +574,9 @@ export class FightChoreographer {
       elapsed: 0,
       attackerLocalSeat,
       targetLocalSeat,
+      blameLocalSeat,
+      paperFrom: null,
+      paperBall: null,
       attackerSpecId,
       targetSpecId,
       impactFired: false,
@@ -413,6 +681,9 @@ export class FightChoreographer {
     // Decay camera shake trauma & hide reusable mouse prop until an active throw_mouse positions it
     this.cameraTrauma = Math.max(0, this.cameraTrauma - dt * 1.8);
     this.mouseProp.visible = false;
+    this.questionShown.fill(0);
+    this.updateStandoffTimers(dt);
+    this.updatePaperBalls(dt);
 
     // 重置坐姿基础骨骼，保留空闲态猫咪平滑视线与手臂待机（仅忙碌中的打架/嘲讽座位归零以便脚本精确摆姿）
     for (let i = 0; i < 4; i++) {
@@ -585,6 +856,10 @@ export class FightChoreographer {
             : null;
 
       if (!attRig || !tgtRig) {
+        if (f.paperBall?.life === -2) {
+          f.paperBall.life = -1;
+          f.paperBall.mesh.visible = false;
+        }
         this.activeFights.splice(idx, 1);
         continue;
       }
@@ -593,6 +868,11 @@ export class FightChoreographer {
       tgtRig.express(-0.1, 0, 0.54);
       const move = f.event.move;
       const outcome = f.event.outcome;
+
+      if (move === 'paper_ball') {
+        if (f.targetLocalSeat === null || this.updatePaperBallFight(f, attRig, tgtRig)) this.activeFights.splice(idx, 1);
+        continue;
+      }
 
       // DUST CLOUD BRAWL (triggered directly OR when target counters into brawl!)
       if (move === 'dust_brawl' || (outcome === 'brawl' && f.elapsed >= 1.15)) {
@@ -1139,6 +1419,40 @@ export class FightChoreographer {
         rig.torsoGroup.rotation.z = 0;
       }
     }
+    this.applyStandoffs(seatRigs, elapsed);
+  }
+
+  /** 对峙姿态叠加在待机之后；忙于打架/嘲讽的座位本帧跳过，计时照走 */
+  private applyStandoffs(seatRigs: (CatRig | null)[], elapsed: number): void {
+    for (let i = 0; i < 4; i++) {
+      const rig = seatRigs[i];
+      const s = this.standoffs.get(i);
+      const q = this.questionSprites[i];
+      const y = this.yowlSprites[i];
+      let question = this.questionShown[i];
+      let yowl = 0;
+      if (rig && s && seatRigs[s.opponent] && !this.isSeatBusy(i)) {
+        const pose = standoffPose(s.elapsed, s.role);
+        const place = standoffPlacement(s.elapsed, s.role, s.route);
+        const other = standoffPlacement(s.elapsed, s.role === 'accuser' ? 'accused' : 'accuser', s.opponentRoute);
+        applyStandoffPose(rig, pose, place, other, SEAT_FACING_Y[i], elapsed + i * 0.7);
+        question = Math.max(question, pose.confused);
+        if (pose.yowl !== null) yowl = Math.sin(Math.min(1, pose.yowl / 1.3) * Math.PI);
+      }
+      if (!rig || (question < 0.05 && yowl < 0.05)) {
+        q.visible = false;
+        y.visible = false;
+        continue;
+      }
+      rig.headGroup.updateWorldMatrix(true, false);
+      const head = rig.headGroup.getWorldPosition(this._v5);
+      q.visible = question >= 0.05;
+      q.position.set(head.x, head.y + 0.42 + 0.03 * Math.sin(elapsed * 6), head.z);
+      q.material.opacity = Math.min(1, question);
+      y.visible = yowl >= 0.05;
+      y.position.set(head.x, head.y + 0.5 + 0.08 * yowl, head.z);
+      y.material.opacity = Math.min(1, yowl * 1.4);
+    }
   }
 
   /** 释放粒子池、爆炸特效、卡通烟尘球与老鼠道具的全部 GPU 资源。 */
@@ -1185,5 +1499,16 @@ export class FightChoreographer {
     disposeObject(this.dustCloudGroup);
     this.scene.remove(this.mouseProp);
     disposeObject(this.mouseProp);
+
+    for (const b of this.paperBalls) this.scene.remove(b.mesh);
+    this.paperBalls.length = 0;
+    this.paperBallGeo.dispose();
+    this.paperBallMat.dispose();
+    for (const sp of [...this.questionSprites, ...this.yowlSprites]) {
+      this.scene.remove(sp);
+      sp.material.map?.dispose();
+      sp.material.dispose();
+    }
+    this.standoffs.clear();
   }
 }

@@ -12,7 +12,7 @@ export interface CatBreedSpec {
   defaultColors: CatColorPalette;
   /** 是否默认佩戴细金丝圆框眼镜（暹罗款标志造型） */
   hasGlasses?: boolean;
-  /** 独立领口撞色（如黑礼服猫姜黄唐装配朱红立领） */
+  /** 独立领口撞色（如黑礼服猫米白唐装配朱红立领） */
   collarColor?: string;
   /** 3D 轮廓比例参数 */
   morphology: {
@@ -33,13 +33,14 @@ export interface CatBreedSpec {
 export const DEFAULT_CAT_BREED: CatBreedId = 'orange';
 
 /**
- * 保留既有 5 大品种 ID（完全兼容云端存档与 Firestore 规则），
+ * 保留既有 5 大品种 ID（兼容云端存档），第 6 位缅因为新增（Firestore 规则已同步放行），
  * 前四位按参考图打造四只茶馆招牌猫咪：
  * 1. orange：大橘猫（朱红铜钱团纹唐装）
  * 2. ragdoll：狸花加白（金眼、白鼻梁、明黄铜钱唐装）
  * 3. siamese：暹罗茶客（暖奶重点色 + 贴面金丝圆框眼镜 + 紫罗兰唐装）
- * 4. american_shorthair：黑礼服猫（炭黑配白嘴套与白胡须 + 姜黄唐装朱红领）
+ * 4. american_shorthair：黑礼服猫（炭黑配白嘴套与白胡须 + 米白唐装朱红领）
  * 5. sphynx：斯芬克斯无毛猫（招风大耳 + 靛青锦缎唐装）
+ * 6. maine_coon：缅因猫（棕虎斑大体型 + 猞猁耳簇 + 狮子鬃领 + 墨绿唐装）
  */
 export const CAT_BREEDS: CatBreedSpec[] = [
   {
@@ -151,8 +152,8 @@ export const CAT_BREEDS: CatBreedSpec[] = [
   {
     id: 'american_shorthair',
     name: '黑礼服猫',
-    subtitle: '炭黑雪嘴 · 姜黄红领唐装',
-    description: '哑光炭黑短毛配精致倒V雪白嘴套与白胡须，姜黄唐装镶朱红立领，精明利落。',
+    subtitle: '炭黑雪嘴 · 米白红领唐装',
+    description: '哑光炭黑短毛配精致倒V雪白嘴套与白胡须，米白唐装镶朱红立领，精明利落。',
     defaultPattern: 'tuxedo',
     defaultBlush: false,
     collarColor: '#b03025',
@@ -166,8 +167,9 @@ export const CAT_BREEDS: CatBreedSpec[] = [
       pads: '#6d585e',
       tail: '#2e2d32',
       eyes: '#d49a3a',
-      outfitPrimary: '#cfa34a',
-      outfitTrim: '#e6c873',
+      // 米白衣身配朱红领，滚边用暖金压住浅色布面
+      outfitPrimary: '#ede4d0',
+      outfitTrim: '#b38332',
     },
     morphology: {
       headScale: [1.02, 1.0, 1.0],
@@ -215,6 +217,42 @@ export const CAT_BREEDS: CatBreedSpec[] = [
       tailThickness: 0.052,
       limbThickness: 0.84,
       hairless: true,
+    },
+  },
+  {
+    id: 'maine_coon',
+    name: '缅因猫',
+    subtitle: '猞猁耳簇 · 墨绿唐装',
+    description: '茶馆里个头最大的棕虎斑长毛猫，竖着猞猁耳簇、围一圈狮子鬃领，拖着蓬松大尾巴，墨绿唐装稳坐主位。',
+    defaultPattern: 'tabby',
+    defaultBlush: false,
+    defaultColors: {
+      body: '#9a7350',
+      // 下巴、胸口和四只脚是奶白色
+      belly: '#efe3cc',
+      ears: '#6e5038',
+      innerEars: '#d6a98f',
+      limbs: '#8d6847',
+      paws: '#f2e8d4',
+      pads: '#8a5e50',
+      tail: '#7d5c40',
+      eyes: '#c9a43a',
+      outfitPrimary: '#2f5a48',
+      outfitTrim: '#e0be6d',
+    },
+    morphology: {
+      // 方下巴宽脸、最大号身形
+      headScale: [1.08, 1.02, 1.03],
+      bodyScale: [1.12, 1.05, 1.1],
+      earHeight: 0.31,
+      earWidth: 0.2,
+      earTuft: true,
+      earFlare: 0.12,
+      neckFluff: 0.19,
+      tailLength: 1.0,
+      tailThickness: 0.088,
+      limbThickness: 1.08,
+      hairless: false,
     },
   },
 ];
@@ -476,6 +514,7 @@ const AI_CAT_NAMES: Record<CatBreedId, string[]> = {
   ragdoll: ['花花掌柜', '狸花茶客', '湘江小花'],
   american_shorthair: ['黑猫警长', '墨羽大当家', '潇湘黑喵'],
   sphynx: ['无毛大圣', '招风霸总', '光头潮猫'],
+  maine_coon: ['缅因大掌柜', '鬃毛舵爷', '橘洲缅爷'],
 };
 
 /** 招牌四猫顺序：优先凑齐橘猫、狸花加白、暹罗、黑礼服四位经典茶馆牌搭子。 */

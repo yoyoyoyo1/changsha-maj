@@ -79,7 +79,7 @@ service cloud.firestore {
         && cfg.keys().hasOnly(['breed', 'name', 'pattern', 'blush', 'isWhiteMold', 'colors', 'paintStrokes'])
         && cfg.breed is string
         && cfg.breed.size() >= 1 && cfg.breed.size() <= 32
-        && cfg.breed in ['orange', 'siamese', 'ragdoll', 'american_shorthair', 'sphynx']
+        && cfg.breed in ['orange', 'siamese', 'ragdoll', 'american_shorthair', 'sphynx', 'maine_coon']
         && cfg.name is string
         && cfg.name.size() >= 1 && cfg.name.size() <= 20
         && cfg.pattern is string

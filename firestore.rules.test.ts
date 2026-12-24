@@ -6,7 +6,7 @@ import path from 'node:path';
 const RULES_PATH = path.resolve(process.cwd(), 'firestore.rules');
 const BLUEPRINT_PATH = path.resolve(process.cwd(), 'firebase-blueprint.json');
 
-const VALID_BREEDS = new Set(['orange', 'siamese', 'ragdoll', 'american_shorthair', 'sphynx']);
+const VALID_BREEDS = new Set(['orange', 'siamese', 'ragdoll', 'american_shorthair', 'sphynx', 'maine_coon']);
 const VALID_PATTERNS = new Set(['solid', 'tabby', 'calico', 'cow', 'point', 'tuxedo']);
 const COLOR_KEYS = [
   'body', 'belly', 'ears', 'innerEars', 'limbs', 'paws', 'pads', 'tail', 'eyes', 'outfitPrimary', 'outfitTrim',

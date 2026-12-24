@@ -18,12 +18,14 @@ for (const breed of CAT_BREEDS) {
       leftEar: new Group(), rightEar: new Group(), baseEarZ: 0.26,
       leftArm: new Group(), rightArm: new Group(), leftLeg: new Group(), rightLeg: new Group(),
       leftElbow: new Group(), rightElbow: new Group(), leftWrist: new Group(), rightWrist: new Group(),
-      tailPivot: new Group(), tailTip: new Group(),
+      tailPivot: new Group(), tailTip: new Group(), tailBones: [], chest: new Group(), neck: new Group(),
+      leftHind: { hip: new Group(), knee: new Group(), hock: new Group(), toes: new Group() },
+      rightHind: { hip: new Group(), knee: new Group(), hock: new Group(), toes: new Group() },
       express(closed: number, smile: number, open: number) {
         lids = closed;
         mouth.pose(open, smile);
       },
-    } as CatRig;
+    } as unknown as CatRig;
     updateCatIdleAnimation(rig, 1, 0, false, 0, 'neutral', 0.58);
     assert.ok(rig.leftArm.rotation.x < -1);
     assert.ok(lids > 0.9);

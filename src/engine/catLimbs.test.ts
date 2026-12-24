@@ -21,7 +21,9 @@ for (const { id, morphology } of CAT_BREEDS) {
 
     body.updateMatrixWorld(true);
     const paws = [leftArm, rightArm, leftLeg, rightLeg].map(limb => {
-      const paw = compactStaticChildren(limb, track).find(mesh => mesh.material === pawMat);
+      // 后掌挂在趾关节骨骼上，不参与合批，直接在腿里找
+      let paw: THREE.Object3D | undefined = compactStaticChildren(limb, track).find(mesh => mesh.material === pawMat);
+      limb.traverse(o => { if (!paw && (o as THREE.Mesh).material === pawMat) paw = o; });
       assert.ok(paw);
       const bounds = new THREE.Box3().setFromObject(paw, true);
       // 前掌由肉垫接触座面，后掌由掌底接触。

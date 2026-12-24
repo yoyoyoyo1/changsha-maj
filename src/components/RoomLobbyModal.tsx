@@ -17,6 +17,8 @@ interface RoomLobbyModalProps {
   onUpdateSettings: (patch: Partial<RoomSettings>) => void;
   onStartMatch: () => void;
   onLeave: () => void;
+  /** 等待时朝某个座位的猫偷丢纸团 */
+  onThrowPaper: (seat: number) => void;
 }
 
 const WIND_LABELS = ['东位', '南位', '西位', '北位'];
@@ -29,8 +31,12 @@ export const RoomLobbyModal: React.FC<RoomLobbyModalProps> = ({
   onUpdateSettings,
   onStartMatch,
   onLeave,
+  onThrowPaper,
 }) => {
   const [copiedMode, setCopiedMode] = useState<'code' | 'link' | null>(null);
+  // 收起后露出牌桌，可直接点猫丢纸团、看它们对峙
+  const [collapsed, setCollapsed] = useState(false);
+  const mySeat = room.players.find((p) => p.userId === myUserId)?.seatIndex;
   const isHost = room.hostUserId === myUserId;
   const availableAIProfiles = (
     aiProfiles ??
@@ -50,6 +56,23 @@ export const RoomLobbyModal: React.FC<RoomLobbyModalProps> = ({
     setCopiedMode(mode);
     setTimeout(() => setCopiedMode(null), 1800);
   };
+
+  if (collapsed) {
+    return (
+      <div className="pointer-events-none fixed inset-x-0 bottom-4 z-40 flex justify-center px-3">
+        <div className="th-panel pointer-events-auto flex items-center gap-3 rounded-xl px-4 py-2.5">
+          <span className="text-xs text-[#cbb38e]">点桌上的猫偷丢纸团</span>
+          <button
+            type="button"
+            onClick={() => setCollapsed(false)}
+            className="th-btn-primary rounded-lg px-4 py-1.5 text-xs font-bold whitespace-nowrap"
+          >
+            展开包厢
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/62 p-3 sm:p-4">
@@ -77,6 +100,14 @@ export const RoomLobbyModal: React.FC<RoomLobbyModalProps> = ({
             </div>
           </div>
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setCollapsed(true)}
+              className="th-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap"
+            >
+              <Eye className="h-3.5 w-3.5 text-[#dfc070]" />
+              收起看猫
+            </button>
             <button
               type="button"
               onClick={() => handleCopy('link')}
@@ -283,7 +314,19 @@ export const RoomLobbyModal: React.FC<RoomLobbyModalProps> = ({
                   </div>
                 </div>
 
-                <div className="mt-3">
+                <div className="mt-3 space-y-1.5">
+                  {!isMine && p.seatIndex !== mySeat && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onThrowPaper(p.seatIndex);
+                        setCollapsed(true);
+                      }}
+                      className="w-full rounded border border-[#5a3d28] bg-[#1a100a] py-1 text-[11px] text-[#e7cf9f] hover:bg-[#2d1c12]"
+                    >
+                      偷丢纸团
+                    </button>
+                  )}
                   {p.isAI ? (
                     <button
                       type="button"

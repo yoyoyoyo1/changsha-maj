@@ -164,26 +164,48 @@ export function createEyes(head: ReturnType<typeof sculptHead>) {
   geometry.setIndex(indices);
 
   // 正弧度使眼睑笑成弯月，负弧度让外眼角耷下。轻微负闭合量表示警觉睁眼。
-  let lastBlink = -1, lastCurve = 0;
-  function blink(amount: number, curve = 0) {
-    if (lastBlink === amount && lastCurve === curve) return;
+  // anger：上眼睑往下压，内眼角压得最低，成内低外高的瞪眼
+  /** 眼睑上一点：u 沿眼宽 -1..1，t 从下睑 -1 到上睑 1，border 为睑缘外扩 */
+  function lidPoint(side: number, u: number, t: number, amount: number, curve: number, anger: number, border = 0) {
+    const x = side * eyeX + u * eyeWidth;
+    const span = Math.max(0, 1 - u * u) ** 0.58;
+    // 靠鼻梁一侧为 1，外眼角为 0
+    const inner = (1 - side * u) / 2;
+    const lidDrop = anger * (0.32 + 0.62 * inner * inner);
+    // 外眼角上挑成杏仁眼
+    const center = eyeY + side * u * (0.011 + Math.min(0, curve) * 0.023)
+      + (Math.max(0, curve) * 0.044 - amount * 0.017) * span
+      // 生气时整只眼内低外高地斜过去
+      + anger * 0.012 * side * u;
+    const lid = t > 0 ? 1 - lidDrop : 1;
+    return { x, y: center + span * ((1 - amount) * t * lid * eyeHeight + border), span };
+  }
+  /** 上眼睑边缘的一串脸面点（生气时的粗眼睑线沿它画） */
+  function upperLid(side: number, amount: number, curve: number, anger: number, lift: number, n = 9) {
+    return Array.from({ length: n }, (_, i) => {
+      const u = (i / (n - 1)) * 2.1 - 1.05;
+      const p = lidPoint(side, THREE.MathUtils.clamp(u, -1, 1), 1, amount, curve, anger, 0.007);
+      const x = side * eyeX + u * eyeWidth;
+      return new THREE.Vector3(x, p.y + lift, surfaceZ(x, p.y + lift) + 0.006);
+    });
+  }
+
+  let lastBlink = -1, lastCurve = 0, lastAnger = 0;
+  function blink(amount: number, curve = 0, anger = 0) {
+    if (lastBlink === amount && lastCurve === curve && lastAnger === anger) return;
     lastBlink = amount;
     lastCurve = curve;
+    lastAnger = anger;
     const open = 1 - amount;
     for (let k = 0; k < 2; k++) {
       const side = k * 2 - 1;
       for (let i = 0; i <= cols; i++) {
         const u = (i / cols) * 2 - 1;
-        const x = side * eyeX + u * eyeWidth;
-        const span = Math.max(0, 1 - u * u) ** 0.58;
-        // 外眼角上挑成杏仁眼
-        const center = eyeY + side * u * (0.011 + Math.min(0, curve) * 0.023)
-          + (Math.max(0, curve) * 0.044 - amount * 0.017) * span;
         for (let j = 0; j <= rows; j++) {
           const id = k * count + i * (rows + 1) + j;
           const t = 2 * THREE.MathUtils.clamp((j - 2) / (rows - 4), 0, 1) - 1;
           const border = j === 0 ? -0.004 : j === rows ? 0.007 : 0;
-          const y = center + span * (open * t * eyeHeight + border);
+          const { x, y, span } = lidPoint(side, u, t, amount, curve, anger, border);
           const z = surfaceZ(x, y) + 0.003 + open * 0.02 * span * span * (1 - t * t);
           positions.setXYZ(id, x, y, z);
           if (j < 2 || j > rows - 2 || amount > 0.87) uv.setXY(id, 0.002, 0.998);
@@ -195,7 +217,7 @@ export function createEyes(head: ReturnType<typeof sculptHead>) {
     geometry.computeVertexNormals();
   }
   blink(0);
-  return { geometry, blink };
+  return { geometry, blink, upperLid };
 }
 
 /** 上唇跟随胡须垫，张嘴时才展开下唇和舌尖。所有顶点沿口鼻曲面移动。 */

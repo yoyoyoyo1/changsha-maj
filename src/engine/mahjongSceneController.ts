@@ -505,10 +505,10 @@ export class MahjongSceneController {
     }
   }
 
-  /** 大厅展示参考图中的四位招牌猫咪：大橘、狸花加白、暹罗金丝镜、黑礼服姜黄装 */
+  /** 大厅展示四位招牌猫咪：缅因、狸花加白、暹罗金丝镜、黑礼服米白装 */
   private setupTitleDisplayCats(): void {
     const demoBreeds: CatConfig[] = [
-      createDefaultCatConfig('orange', '岳麓橘爷'),
+      createDefaultCatConfig('maine_coon', '缅因大掌柜'),
       createDefaultCatConfig('ragdoll', '花花掌柜'),
       createDefaultCatConfig('siamese', '暹罗墨墨'),
       createDefaultCatConfig('american_shorthair', '黑猫警长'),
@@ -967,6 +967,7 @@ export class MahjongSceneController {
         tgtLocal,
         event.attackerType === 'spectator' ? event.attackerId : undefined,
         event.targetType === 'spectator' ? event.targetId : undefined,
+        event.blameSeat !== undefined ? toLocal(event.blameSeat) : null,
       );
     } else {
       this.choreographer.resolveFight(event);
@@ -2024,7 +2025,9 @@ export class MahjongSceneController {
       if (this.mode === 'title') {
         rig.root.rotation.y += 0.28 * Math.sin(this.elapsed * 0.14 - SEAT_FACING_Y[i]);
       }
-      const activeMood = this.seatMoods[i].until > nowMs ? this.seatMoods[i].mood : 'neutral';
+      // 对峙中的猫一直处于戒备状态：不舔爪、不伸懒腰，待机小动作全部停掉
+      const activeMood = this.choreographer.isSeatInStandoff(i) ? 'alert'
+        : this.seatMoods[i].until > nowMs ? this.seatMoods[i].mood : 'neutral';
       updateCatIdleAnimation(
         rig,
         this.elapsed,

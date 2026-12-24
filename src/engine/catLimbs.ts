@@ -1,10 +1,21 @@
 import * as THREE from 'three/webgpu';
 import type { CatBreedSpec } from '../shared/catBreeds';
+import { createSkinnedMesh, segmentDistance, writeSkinWeights } from './catSkin';
 
 type Morphology = CatBreedSpec['morphology'];
 type LimbMaterials = Record<'outfitMat' | 'trimMat' | 'padMat' | 'tailMat', THREE.Material>
   & Record<'limbMat' | 'pawMat', THREE.Material & { color: THREE.Color }>;
 type TrackGeometry = <G extends THREE.BufferGeometry>(geometry: G) => G;
+/** 后腿四个关节：髋（大腿）、膝（小腿）、跗（脚跟，跖骨）、趾（后掌）。静止时就是坐姿 */
+export interface HindLegJoints {
+  hip: THREE.Bone;
+  knee: THREE.Bone;
+  hock: THREE.Bone;
+  toes: THREE.Bone;
+}
+/** 尾椎骨骼节数 */
+const TAIL_BONES = 8;
+
 /** 肘关节高度（前腿局部坐标），正好落在袖口内 */
 const ELBOW_Y = -0.236;
 
@@ -104,6 +115,8 @@ export function buildCatLimbs(
   materials: LimbMaterials,
   trackGeo: TrackGeometry,
   tabbyWhite = false,
+  /** 前腿挂在胸椎上；不传时挂在衣身上 */
+  chest: THREE.Object3D = torsoGroup,
 ) {
   const { outfitMat, trimMat, limbMat, pawMat, padMat, tailMat } = materials;
   const [bx, by, bz] = m.bodyScale;
@@ -256,7 +269,8 @@ export function buildCatLimbs(
     arm.updateMatrixWorld(true);
     wrist.attach(paw);
     elbow.attach(wrist);
-    torsoGroup.add(arm);
+    if (chest !== torsoGroup) arm.position.sub(chest.position);
+    chest.add(arm);
     return { arm, elbow, wrist };
   };
   const left = buildArm(-1);
@@ -288,18 +302,45 @@ export function buildCatLimbs(
   }
   thighGeo.computeVertexNormals();
 
+  // 坐姿里四段腿骨都折叠在这团臀腿里：大腿从髋部斜向前下到膝，小腿从膝折回到脚跟，
+  // 跖骨从脚跟沿座面伸向后掌。按顶点到各段骨的距离分配蒙皮权重，站起来时腿能逐节展开。
+  const hindJoint = (y: number, z: number) => new THREE.Vector3(0, y * by, z * bz);
+  const HIP = hindJoint(0.07, -0.11);
+  const KNEE = hindJoint(-0.03, 0.1);
+  const HOCK = hindJoint(-0.125, -0.16);
+  const TOES = hindJoint(-0.12, 0.15);
   const buildLeg = (side: number) => {
     const leg = new THREE.Group();
     leg.position.set(side * 0.177 * bx, 0.155 * by, -0.071 * bz);
-    const thigh = new THREE.Mesh(markLeg(thighGeo, side, false), limbMat);
-    thigh.scale.set(bx, by, bz);
+    bodyPivot.add(leg);
+    const hip = new THREE.Bone();
+    hip.position.copy(HIP);
+    const knee = new THREE.Bone();
+    knee.position.subVectors(KNEE, HIP);
+    const hock = new THREE.Bone();
+    hock.position.subVectors(HOCK, KNEE);
+    const toes = new THREE.Bone();
+    toes.position.subVectors(TOES, HOCK);
+    leg.add(hip);
+    hip.add(knee);
+    knee.add(hock);
+    hock.add(toes);
+
+    const geo = trackGeo(markLeg(thighGeo, side, false).clone());
+    geo.scale(bx, by, bz);
+    writeSkinWeights(geo, (p) => [HIP, KNEE, HOCK].map((a, i) => {
+      const b = [KNEE, HOCK, TOES][i];
+      const d = segmentDistance(p, a, b);
+      return 1 / (d * d + 0.0004) ** 2;
+    }));
+    createSkinnedMesh(geo, limbMat, [hip, knee, hock, toes], leg);
+
     const foot = new THREE.Mesh(pawGeo, pawMat);
     foot.scale.set(0.9 * thickness, 0.84 * thickness, 1.2 * thickness);
-    foot.position.set(side * 0.03 * bx, -leg.position.y + 0.054 * foot.scale.y, 0.205 * bz);
+    foot.position.set(side * 0.03 * bx, -leg.position.y + 0.054 * foot.scale.y, 0.205 * bz).sub(TOES);
     foot.rotation.y = side * 0.1;
-    leg.add(thigh, foot);
-    bodyPivot.add(leg);
-    return leg;
+    toes.add(foot);
+    return { leg, joints: { hip, knee, hock, toes } satisfies HindLegJoints };
   };
 
   // 尾巴依体型沿臀侧环回，尾尖留在前爪旁边。
@@ -317,19 +358,70 @@ export function buildCatLimbs(
     new THREE.Vector3(0.156 * bx, -0.083, 0.326 + 0.215 * bz),
     new THREE.Vector3(0.055 * bx - reach, -0.067, 0.356 + 0.215 * bz),
   ]);
+  // 尾巴是一串尾椎骨：tailPivot / tailTip 仍是动画写入的控制节点，
+  // 每帧把左右摆角分摊到各节，越往尾尖跟得越慢，甩尾时形成从根到尖传过去的波。
+  const tailRoot = new THREE.Group();
+  tailRoot.position.copy(tailPivot.position);
+  bodyPivot.add(tailRoot);
+  const tailBones: THREE.Bone[] = [];
+  for (let i = 0; i < TAIL_BONES; i++) {
+    const bone = new THREE.Bone();
+    const at = curve.getPointAt(i / TAIL_BONES);
+    bone.position.copy(at);
+    if (i > 0) bone.position.sub(curve.getPointAt((i - 1) / TAIL_BONES));
+    (i === 0 ? tailRoot : tailBones[i - 1]).add(bone);
+    tailBones.push(bone);
+  }
   const tailTip = new THREE.Group();
-  tailTip.position.copy(curve.getPoint(1));
-  const tailTube = new THREE.Mesh(trackGeo(makeTailGeometry(curve, m.tailThickness)), tailMat);
-  tailPivot.add(tailTube, tailTip);
+  tailTip.position.copy(curve.getPoint(1)).sub(curve.getPointAt((TAIL_BONES - 1) / TAIL_BONES));
+  tailBones[TAIL_BONES - 1].add(tailTip);
+  const tailGeo = trackGeo(makeTailGeometry(curve, m.tailThickness));
+  const tailU = tailGeo.getAttribute('uv');
+  const tailLength = curve.getLength();
+  const capLength = m.tailThickness * 0.6 * Math.PI / 2;
+  writeSkinWeights(tailGeo, (_, i) => {
+    // uv.x 沿尾长（含尾尖半球），换回曲线参数后在相邻两节之间线性过渡
+    const t = Math.min(1, tailU.getX(i) * (tailLength + capLength) / tailLength);
+    const k = Math.min(TAIL_BONES - 1, t * TAIL_BONES);
+    const n = Math.floor(k);
+    const w = new Array(TAIL_BONES).fill(0);
+    w[n] = 1 - (k - n);
+    if (n + 1 < TAIL_BONES) w[n + 1] = k - n;
+    else w[n] = 1;
+    return w;
+  });
+  const tailTube = createSkinnedMesh(tailGeo, tailMat, tailBones, tailRoot);
   // 沿用动画骨骼提供的摆角，弯曲只作用于尾尖，网格、UV 和笔刷命中面保持连续。
   tailTube.onBeforeRender = () => {
     tailTube.morphTargetInfluences![0] = tailTip.rotation.z / 0.18;
   };
+  // 根部占三分之一，其余均分；抬尾、侧倾整条从根部转，左右摆逐节带延迟
+  const share = tailBones.map((_, i) => (i === 0 ? 0.34 : 0.66 / (TAIL_BONES - 1)));
+  const swing = tailBones.map(() => 0);
+  let lastUpdate = -1;
+  const baseUpdate = tailRoot.updateMatrixWorld.bind(tailRoot);
+  tailRoot.updateMatrixWorld = (force?: boolean) => {
+    const now = performance.now();
+    const dt = lastUpdate < 0 ? 1 : Math.min(0.1, Math.max(0, (now - lastUpdate) / 1000));
+    lastUpdate = now;
+    const r = tailPivot.rotation;
+    tailBones[0].rotation.x = r.x;
+    tailBones[0].rotation.z = r.z;
+    for (let i = 0; i < TAIL_BONES; i++) {
+      const rate = 34 - 22 * (i / (TAIL_BONES - 1));
+      swing[i] += (r.y * share[i] - swing[i]) * (1 - Math.exp(-rate * dt));
+      tailBones[i].rotation.y = swing[i];
+    }
+    baseUpdate(force);
+  };
+  const leftHind = buildLeg(-1);
+  const rightHind = buildLeg(1);
   return {
     leftArm: left.arm, rightArm: right.arm,
     leftElbow: left.elbow, rightElbow: right.elbow,
     leftWrist: left.wrist, rightWrist: right.wrist,
-    leftLeg: buildLeg(-1), rightLeg: buildLeg(1),
-    tailPivot, tailTip, tailTube,
+    leftLeg: leftHind.leg, rightLeg: rightHind.leg,
+    leftHind: leftHind.joints, rightHind: rightHind.joints,
+    tailPivot, tailTip, tailTube, tailBones,
   };
 }

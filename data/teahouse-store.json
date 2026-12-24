@@ -226,12 +226,12 @@
       "isGuest": true
     },
     {
-      "id": "u_guest_2df425e7adb9",
-      "username": "岳麓茶客#6064",
-      "passwordSalt": "d4af0309fdec4336694665f2d8ea62be",
-      "passwordHash": "a232feecd92bb5283dc6e3fafcc546d3762cf83bf5f1a2cf0fc213608d6eaf0af1a3e675f0ace7de6f12f0926dc2a430e7e2e654e688f84b53d6e2677d847d2e",
+      "id": "u_guest_61898aba56c6",
+      "username": "岳麓茶客#C01F",
+      "passwordSalt": "2cbe5386f8d759f668b47ac04338ed61",
+      "passwordHash": "a2480dbbc940d12cfbf6c2e7c4dd3945e141eefc3dac529ec0103a0a6ee9b3836e43b42d57620e488b89bd345d2f01302e1859b1208e88a60793f2c43c8eaa0b",
       "catConfig": {
-        "name": "茶客#6064",
+        "name": "茶客#C01F",
         "breed": "orange",
         "pattern": "tabby",
         "blush": true,
@@ -256,10 +256,10 @@
         "wins": 0,
         "daHuWins": 0,
         "totalScore": 0,
-        "fightsStarted": 0,
+        "fightsStarted": 6,
         "parriesWon": 0
       },
-      "createdAt": "2026-12-24T04:25:22.449Z",
+      "createdAt": "2026-12-24T08:25:24.917Z",
       "isAdmin": false,
       "isGuest": true
     }
@@ -427,10 +427,10 @@
       "expiresAt": 1799243830396
     },
     {
-      "token": "cd1ab70ae7aaf5f922f8611d250424e04bec313ff805298d655fe332aecf942f",
-      "userId": "u_guest_2df425e7adb9",
-      "createdAt": 1798086322449,
-      "expiresAt": 1799295922449
+      "token": "1bb8eb505e93a5556c7cc0bacea4e63ef07926dcc4817640fc002b525c6450f2",
+      "userId": "u_guest_61898aba56c6",
+      "createdAt": 1798100724917,
+      "expiresAt": 1799310324917
     }
   ],
   "paipuRecords": []

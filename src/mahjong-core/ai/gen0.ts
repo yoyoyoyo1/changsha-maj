@@ -6,7 +6,7 @@ import { countEffective, FastHand, type Efficiency } from '../lookup/fastHand.ts
 import type { SuitTable } from '../lookup/suitTable.ts';
 
 type View = ReturnType<RuleAdapter['getPublicState']>;
-const breeds: CatBreedId[] = ['orange', 'ragdoll', 'siamese', 'american_shorthair', 'sphynx'];
+const breeds: CatBreedId[] = ['orange', 'ragdoll', 'siamese', 'american_shorthair', 'sphynx', 'maine_coon'];
 
 /** 已知实体牌只计一次。本家手牌含新摸牌，副露和已被吃碰的牌不能再扣一遍。 */
 export function knownTiles(view: View): number[] {
