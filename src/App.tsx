@@ -1376,6 +1376,7 @@ export default function App() {
           onToggleMute={() => updateSettings({ muted: !settings.muted })}
           onOpenSettings={() => setShowSettingsModal(true)}
           onOpenPause={() => setShowPauseModal(true)}
+          onLeaveRoom={handleLeaveRoom}
           onSelectHandKey={setSelectedHandKey}
           onDiscardTile={(tile) => sendWs({ type: 'game:discard', tile })}
           onSelfAction={(action, tile) => sendWs({ type: 'game:self_action', action, tile })}

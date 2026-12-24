@@ -46,6 +46,7 @@ import {
   Hand,
   Lock,
   X,
+  LogOut,
 } from './icons';
 
 interface GameHudProps {
@@ -74,6 +75,8 @@ interface GameHudProps {
   onToggleMute: () => void;
   onOpenSettings: () => void;
   onOpenPause: () => void;
+  /** 围观时工具栏直接给出退出入口，不必先进菜单 */
+  onLeaveRoom: () => void;
   onSelectHandKey: (key: string | null) => void;
   onDiscardTile: (tile: TileCode) => void;
   onSelfAction: (action: SelfAction, tile?: TileCode) => void;
@@ -548,6 +551,7 @@ export const GameHud: React.FC<GameHudProps> = ({
   onToggleMute,
   onOpenSettings,
   onOpenPause,
+  onLeaveRoom,
   onSelectHandKey,
   onDiscardTile,
   onSelfAction,
@@ -1017,6 +1021,19 @@ export const GameHud: React.FC<GameHudProps> = ({
           >
             <Pause className="h-3.5 w-3.5" />
           </button>
+
+          {room.viewerRole === 'spectator' && (
+            <button
+              type="button"
+              onClick={onLeaveRoom}
+              aria-label="退出围观"
+              title="退出围观，返回大厅"
+              className="th-btn-primary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-bold whitespace-nowrap max-sm:px-2 max-sm:py-1 max-sm:text-xs [@media(max-height:520px)]:px-2 [@media(max-height:520px)]:py-1 [@media(max-height:520px)]:text-xs"
+            >
+              <LogOut className="h-4 w-4 max-sm:h-3.5 max-sm:w-3.5" />
+              退出围观
+            </button>
+          )}
         </div>
       </div>
 
