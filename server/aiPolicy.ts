@@ -303,7 +303,7 @@ export async function buildAIAdvice(
     searchMs: mc.searchMs,
     expectedValue: mc.expectedValue,
     candidates: reranked,
-    radar: mc.radar ? { ...mc.radar, turnId } : undefined,
+    radar: mc.radar ? { ...mc.radar, turnId, modelName: policy.name } : undefined,
   };
 }
 

@@ -469,18 +469,23 @@ export async function createAppServer(options: AppServerOptions = {}) {
     }
   });
 
-  app.get('/api/rooms/:code/tile-radar', requireAuth, (req: express.Request & { user?: UserProfile }, res) => {
+  app.get('/api/rooms/:code/tile-radar', requireAuth, async (req: express.Request & { user?: UserProfile }, res) => {
     const code = String(req.params.code ?? '').trim();
     if (!code) {
       res.status(400).json({ error: '缺少房间号' });
       return;
     }
-    const radar = rm.getTileRadarForUser(code, req.user!.id);
-    if (!radar) {
-      res.status(404).json({ error: '当前不可读取读牌雷达' });
-      return;
+    try {
+      const radar = await rm.getTileRadarForUser(code, req.user!.id);
+      if (!radar) {
+        res.status(404).json({ error: '当前不可读取读牌雷达' });
+        return;
+      }
+      res.json({ radar });
+    } catch (err) {
+      console.error('[API] tile-radar failed:', err);
+      res.status(500).json({ error: '读牌雷达推理失败' });
     }
-    res.json({ radar });
   });
 
   // ==================== HTTP + WEBSOCKET SERVER ====================

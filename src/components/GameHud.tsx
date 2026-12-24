@@ -1498,6 +1498,9 @@ export const GameHud: React.FC<GameHudProps> = ({
                   <span className="rounded bg-[#1a4b78] px-1.5 py-0.5 text-[10px] font-black text-[#e0f2ff]">
                     读牌雷达
                   </span>
+                  {activeTileRadar.modelName && (
+                    <span className="text-[10px] text-[#a6d4f7]">{activeTileRadar.modelName}</span>
+                  )}
                   <span className="font-num text-[10px] text-[#8ec5ef]">
                     {activeTileRadar.worlds} 组无透视推演 · {activeTileRadar.radarMs}ms
                   </span>

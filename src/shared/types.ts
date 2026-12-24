@@ -436,6 +436,7 @@ export interface HandTileRiskEntry {
 
 export interface TileReadingRadar {
   turnId: number;
+  modelName?: string;
   worlds: number;
   radarMs: number;
   opponents: OpponentRadarEntry[];

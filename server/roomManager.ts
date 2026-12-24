@@ -1524,7 +1524,23 @@ export class RoomManager {
     }
   }
 
-  /** 供前端「AI 一选 / 深度思考」按当前回合请求神经网 Top-3 推荐及预期净分。 */
+  /** AI 一选 / 深度思考 / 读牌雷达统一优先使用 Gen 4 模型，即使房间陪练选了其他代际。 */
+  private async resolveGen4AdvisorPolicy(room: InternalRoom): Promise<GameAIPolicy | null> {
+    if (policyMatchesProfile(this.aiPolicy, 'gen4')) return this.aiPolicy;
+    let pending = this.profilePolicies.get('gen4');
+    if (!pending) {
+      pending = loadGamePolicyByProfile('gen4').catch((err) => {
+        this.profilePolicies.delete('gen4');
+        console.error('[RoomManager] Failed to load Gen4 advisor policy:', err);
+        return null;
+      });
+      this.profilePolicies.set('gen4', pending);
+    }
+    const gen4 = await pending;
+    return gen4 ?? this.aiPolicy ?? (await this.resolveRoomAIPolicy(room));
+  }
+
+  /** 供前端「AI 一选 / 深度思考」按当前回合请求 Gen 4 Top-3 推荐及预期净分。 */
   async getAIAdviceForUser(
     roomCode: string,
     userId: string,
@@ -1532,7 +1548,7 @@ export class RoomManager {
   ): Promise<AIAdviceResult | null> {
     const room = this.getRoom(roomCode);
     if (!room || room.phase !== 'playing') return null;
-    const policy = this.aiPolicy ?? (await this.resolveRoomAIPolicy(room));
+    const policy = await this.resolveGen4AdvisorPolicy(room);
     if (!policy) return null;
     const seat = room.seats.find((s) => s.userId === userId);
     if (!seat) return null;
@@ -1541,15 +1557,21 @@ export class RoomManager {
     return await buildAIAdvice(policy, view, room.turnId, { deep });
   }
 
-  /** 供前端「读牌雷达」在任意对局（含规则AI）按公开视角推演三家听口与手牌放铳风险。 */
-  getTileRadarForUser(roomCode: string, userId: string): TileReadingRadar | null {
+  /** 供前端「读牌雷达」使用 Gen 4 配套公开视角推演三家听口与手牌放铳风险。 */
+  async getTileRadarForUser(roomCode: string, userId: string): Promise<TileReadingRadar | null> {
     const room = this.getRoom(roomCode);
     if (!room || room.phase !== 'playing') return null;
     const seat = room.seats.find((s) => s.userId === userId);
     if (!seat) return null;
     const view = this.buildPlayerView(room, seat.seatIndex);
-    const table = this.aiPolicy?.table ?? loadOrBuildSuitTable();
-    return buildTileReadingRadar(view, table, { worlds: 16, turnId: room.turnId });
+    const policy = await this.resolveGen4AdvisorPolicy(room);
+    const table = policy?.table ?? this.aiPolicy?.table ?? loadOrBuildSuitTable();
+    const radar = buildTileReadingRadar(view, table, { worlds: 16, turnId: room.turnId });
+    if (!radar) return null;
+    if (policy) {
+      radar.modelName = policy.name;
+    }
+    return radar;
   }
 
   /** 等待所有异步牌谱 AI 复盘任务完成（便于测试和优雅关闭）。 */
