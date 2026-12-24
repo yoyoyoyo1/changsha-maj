@@ -1,9 +1,11 @@
 {
-  "featureVersion": 4,
-  "actionVersion": 1,
+  "arch": "gen41",
+  "teacher": "gen4-u32-ppo",
+  "epoch": 124,
   "channels": 108,
   "tiles": 27,
-  "actionCount": 171,
+  "featureVersion": 4,
+  "actionVersion": 1,
   "actionIds": {
     "discard": 0,
     "ting": 27,
@@ -21,57 +23,7 @@
     "qishou_hu": 169,
     "haidi": 170
   },
-  "teacher": "ppo-selfplay-v4",
-  "arch": "v4",
-  "smoke": false,
-  "epoch": 32,
-  "evalVsGen0": {
-    "rounds": 512,
-    "meanNet": 0.5195,
-    "ci95": 0.5133,
-    "winRate": 0.2578,
-    "dahuRate": 0.0527,
-    "dealInRate": 0.1035,
-    "drawRate": 0.0508
-  },
-  "evalVsAnchor1v3": {
-    "rounds": 512,
-    "meanNet": 0.2266,
-    "ci95": 0.4126,
-    "winRate": 0.2461,
-    "dahuRate": 0.0664,
-    "dealInRate": 0.1016,
-    "drawRate": 0.0527
-  },
-  "evalVsAnchor3v1": {
-    "rounds": 512,
-    "meanNet": 0.0938,
-    "ci95": 0.131,
-    "winRate": 0.248,
-    "dahuRate": 0.0677,
-    "dealInRate": 0.1139,
-    "drawRate": 0.0293
-  },
-  "benchmarkName": "phase1_1m_best_ppo",
-  "evalVsBench1v3": {
-    "rounds": 512,
-    "meanNet": 0.1328,
-    "ci95": 0.6017,
-    "winRate": 0.2441,
-    "dahuRate": 0.0605,
-    "dealInRate": 0.1094,
-    "drawRate": 0.0254
-  },
-  "evalVsBench3v1": {
-    "rounds": 512,
-    "meanNet": 0.2324,
-    "ci95": 0.1839,
-    "winRate": 0.2409,
-    "dahuRate": 0.0736,
-    "dealInRate": 0.1217,
-    "drawRate": 0.0742
-  },
-  "mirrorBenchNet": 0.1826,
+  "actionCount": 171,
   "embeddingSize": 128,
   "inputs": [
     "features",
@@ -80,12 +32,75 @@
   "outputs": [
     "logits",
     "value",
-    "embedding"
+    "embedding",
+    "action_q",
+    "danger",
+    "opponent_discard",
+    "meld_plan",
+    "hand_estimate",
+    "wait_estimate"
   ],
   "opset": 17,
-  "sha256": "27739206cbb3e8f17c1458d8435b3ca40eeba40f6c381c298f014b9c889b384f",
+  "smoke": false,
+  "sha256": "2756ca1a3f61a2bf0fdbc858fc7d6d5f40cad9e08ce1ee2c39f59f036621189c",
   "verifiedBatchSizes": [
     1,
     16
-  ]
+  ],
+  "evaluation": {
+    "gen4_1": {
+      "rounds": 512,
+      "meanNet": 0.1816,
+      "ci95": 0.4711,
+      "winRate": 0.2305,
+      "dahuRate": 0.0547,
+      "dealInRate": 0.1191,
+      "drawRate": 0.0391
+    },
+    "gen4_3": {
+      "rounds": 512,
+      "meanNet": -0.056,
+      "ci95": 0.1409,
+      "winRate": 0.237,
+      "dahuRate": 0.0566,
+      "dealInRate": 0.1217,
+      "drawRate": 0.0469
+    },
+    "gen35_1": {
+      "rounds": 512,
+      "meanNet": -0.0723,
+      "ci95": 0.4915,
+      "winRate": 0.2422,
+      "dahuRate": 0.0684,
+      "dealInRate": 0.1152,
+      "drawRate": 0.043
+    },
+    "gen35_3": {
+      "rounds": 512,
+      "meanNet": 0.0026,
+      "ci95": 0.2028,
+      "winRate": 0.2402,
+      "dahuRate": 0.0579,
+      "dealInRate": 0.1165,
+      "drawRate": 0.0488
+    },
+    "gen3_1": {
+      "rounds": 512,
+      "meanNet": -0.1074,
+      "ci95": 0.5709,
+      "winRate": 0.209,
+      "dahuRate": 0.0664,
+      "dealInRate": 0.1172,
+      "drawRate": 0.041
+    },
+    "gen3_3": {
+      "rounds": 512,
+      "meanNet": 0.0833,
+      "ci95": 0.2622,
+      "winRate": 0.2409,
+      "dahuRate": 0.0658,
+      "dealInRate": 0.1146,
+      "drawRate": 0.043
+    }
+  }
 }

@@ -332,16 +332,16 @@ test('Gen 4 新老师在 3 副露听牌吃全求人、绝张海底与残局防�
   }
 });
 
-test('RoomManager 默认加载 V3 Gen 3.5 模型可完整驱动 AI 出牌且零回退', async () => {
+test('RoomManager 默认加载 V4 Gen 4 模型可完整驱动 AI 出牌且零回退', async () => {
   const policy = await loadDefaultGamePolicy();
-  assert.ok(policy, '应加载默认 V3 Gen 3.5 ONNX 模型');
+  assert.ok(policy, '应加载默认 V4 Gen 4 ONNX 模型');
   const manager = new RoomManager(noopStore, policy);
   try {
     const status = manager.getAIStatus();
     assert.equal(status.mode, 'onnx');
-    assert.equal(status.name, 'v3-gen3.5-ppo');
-    assert.equal(policy.info?.featureVersion, 3);
-    assert.equal(policy.info?.channels, 92);
+    assert.equal(status.name, 'v4-gen4-ppo');
+    assert.equal(policy.info?.featureVersion, 4);
+    assert.equal(policy.info?.channels, 108);
     assert.ok(typeof status.epoch === 'number' && status.epoch >= 1);
 
     const room = manager.createRoom(host, {
@@ -398,7 +398,7 @@ test('AI 一选提示与牌谱复盘分析可输出合法 Top-3、预期净分�
       advice = await manager.getAIAdviceForUser(room.roomCode, host.id);
     }
     assert.ok(advice, '轮到真人行动时应返回 AI 一选建议');
-    assert.equal(advice.modelName, 'v3-gen3.5-ppo');
+    assert.equal(advice.modelName, policy.name);
     assert.equal(advice.seatIndex, 0);
     assert.ok(Number.isFinite(advice.expectedValue), '预期净分应为有限数值');
     assert.ok(advice.candidates.length >= 1 && advice.candidates.length <= 3, '应返回 Top-1~3 候选');
@@ -439,7 +439,7 @@ test('AI 一选提示与牌谱复盘分析可输出合法 Top-3、预期净分�
 
     const review = await analyzeRoundDecisions(policy, samples);
     assert.ok(review, '应生成牌谱 AI 复盘结果');
-    assert.equal(review.modelName, 'v3-gen3.5-ppo');
+    assert.equal(review.modelName, policy.name);
     assert.equal(review.totalDecisions, samples.length);
     assert.equal(review.decisions.length, samples.length);
     assert.ok(review.top1Matches >= Math.floor(samples.length / 2), '跟随 AI 一选的步骤应判定为 match');
@@ -467,8 +467,8 @@ test('开房可以切换四档 AI，蒸馏模型独立加载并兼容下线旧�
   assert.equal(normalizeAIProfile('v2-gen3'), 'auto');
   assert.equal(normalizeAIProfile('gen1'), 'auto');
   assert.equal(normalizeAIProfile('rule'), 'auto');
-  assert.equal(getAIProfileLabel('gen4'), 'V4 Gen 4 · 雀圣');
-  assert.equal(getAIProfileShortLabel('gen4'), 'Gen4');
+  assert.equal(getAIProfileLabel('gen4'), 'V4 Gen 4.1 · 雀圣');
+  assert.equal(getAIProfileShortLabel('gen4'), 'Gen4.1');
   assert.ok(!byId.has('gen3.4' as never));
   assert.ok(!byId.has('v2-gen3' as never));
   assert.ok(!byId.has('gen1' as never));

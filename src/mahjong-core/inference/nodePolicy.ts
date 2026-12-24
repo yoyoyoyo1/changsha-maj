@@ -9,6 +9,7 @@ export type LoadedPolicy = Awaited<ReturnType<typeof loadPolicy>>;
 
 export interface ExtendedModelInfo extends ModelInfo {
   manifestSHA256?: string;
+  arch?: string;
   teacher?: string;
   epoch?: number;
   valid?: Record<string, unknown>;

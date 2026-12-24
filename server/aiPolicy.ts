@@ -36,6 +36,12 @@ export interface GameAIPrediction {
   action: Action;
   value: number;
   logits?: Float32Array;
+  actionQ?: Float32Array;
+  danger?: Float32Array;
+  opponentDiscard?: Float32Array;
+  meldPlan?: Float32Array;
+  handEstimate?: Float32Array;
+  waitEstimate?: Float32Array;
 }
 
 export interface GameAIPolicy {
@@ -220,6 +226,23 @@ export function extractTopCandidates(
   return { candidates, probs };
 }
 
+/** 仅在开启深度思考时引入 4.1 收益候选。保留策略前二，并允许高收益打张或副露路线竞争第三位。 */
+export function searchCandidates(view: PlayerView, pred: GameAIPrediction) {
+  const guided = !!pred.actionQ && !view.legal_action_mask[ACTION_ID.hu] &&
+    (view.turnPhase === 'discard' || view.turnPhase === 'react');
+  const { candidates } = extractTopCandidates(view, pred.logits, pred.id, guided ? ACTION_COUNT : 3);
+  if (!guided || candidates.length < 2) return candidates;
+  const q = pred.actionQ!;
+  const top = candidates.slice(0, 3);
+  const routes = candidates.filter(c => c.id < 54 || (c.id >= 162 && c.id <= 165) || c.id === ACTION_ID.pass);
+  if (!routes.some(c => c.id === top[0].id)) return top;
+  const best = routes.reduce((a, b) => q[b.id] > q[a.id] ? b : a);
+  if (top.length === 3 && q[best.id] > q[top[0].id] + 0.5 && !top.includes(best)) top[2] = best;
+  return top.map(c => ({
+    ...c, actionQ: q[c.id], danger: c.id < 54 ? pred.danger?.[c.id % 27] : undefined,
+  }));
+}
+
 /** 对当前玩家视角生成单步「AI 一选 + Top-3 推荐 + 预期净分」，支持可选蒙特卡洛深度推演。 */
 export async function buildAIAdvice(
   policy: GameAIPolicy,
@@ -228,7 +251,8 @@ export async function buildAIAdvice(
   options: { deep?: boolean } = {},
 ): Promise<AIAdviceResult> {
   const [pred] = await policy.predict([view]);
-  const { candidates } = extractTopCandidates(view, pred.logits, pred.id, 3);
+  const candidates = options.deep ? searchCandidates(view, pred) :
+    extractTopCandidates(view, pred.logits, pred.id, 3).candidates;
   if (!options.deep || candidates.length < 2) {
     return {
       turnId,
@@ -314,7 +338,7 @@ export async function predictWithThinking(
 ): Promise<GameAIPrediction> {
   const pred = existingPred ?? (await policy.predict([view]))[0];
   if (!thinkingMode || !pred.logits) return pred;
-  const { candidates } = extractTopCandidates(view, pred.logits, pred.id, 3);
+  const candidates = searchCandidates(view, pred);
   if (!shouldTriggerMonteCarlo(view, candidates)) return pred;
   const table = policy.table ?? loadOrBuildSuitTable();
   const mc = await runMonteCarloSearch(policy, view, table, candidates, pred.value, {
@@ -432,9 +456,10 @@ export function wrapNodePolicy(handle: NodePolicyHandle, name?: string): GameAIP
   const isV2 = handle.info.featureVersion === 2;
 
   // 指定模型优先按目录命名，手动加载的旧版 gen3.8 路径也使用新的实战名称。
-  let inferredName = name;
+  let inferredName = name ?? (handle.info.arch === 'gen41' ? 'v4-gen4.1-ppo' : undefined);
   if (inferredName == null) {
-    if (lower.includes('gen4')) inferredName = isV4 ? 'v4-gen4-ppo' : 'v3-gen4-ppo';
+    if (handle.info.arch === 'gen41') inferredName = 'v4-gen4.1-ppo';
+    else if (lower.includes('gen4')) inferredName = isV4 ? 'v4-gen4-ppo' : 'v3-gen4-ppo';
     else if (lower.includes('gen3.5')) inferredName = 'v3-gen3.5-ppo';
     else if (lower.includes('gen2.4')) inferredName = 'v4-gen2.4-distill';
     else if (lower.includes('gen1.5')) inferredName = 'v4-gen1.5-distill';
@@ -453,7 +478,7 @@ export function wrapNodePolicy(handle: NodePolicyHandle, name?: string): GameAIP
     table: handle.table,
     async predict(views: PlayerView[]) {
       const results = await handle.predict(views);
-      return results.map((r) => ({ id: r.id, action: r.action, value: r.value, logits: r.logits }));
+      return results;
     },
     release: () => handle.release(),
   };
