@@ -58,7 +58,8 @@ export const CAT_BREEDS: CatBreedSpec[] = [
       paws: '#fcf8f0',
       pads: '#f0a1a7',
       tail: '#e8963d',
-      eyes: '#5c3c1e',
+      // 真实橘猫多为琥珀/铜色眼，深棕眼配黑瞳远看像鼠类
+      eyes: '#c4842c',
       outfitPrimary: '#c6362b',
       outfitTrim: '#e4c269',
     },
@@ -121,12 +122,13 @@ export const CAT_BREEDS: CatBreedSpec[] = [
     defaultColors: {
       body: '#fcfaf4',
       belly: '#fffdf6',
-      ears: '#716659',
+      // 照片里是偏冷的灰棕狸花
+      ears: '#6f6861',
       innerEars: '#d6af96',
-      limbs: '#a99a88',
+      limbs: '#a69d93',
       paws: '#fffdf6',
       pads: '#bc765c',
-      tail: '#61594f',
+      tail: '#5d5751',
       eyes: '#dda12a',
       outfitPrimary: '#ffda32',
       outfitTrim: '#97421e',
@@ -140,7 +142,8 @@ export const CAT_BREEDS: CatBreedSpec[] = [
       earFlare: 0.126,
       neckFluff: 0.12,
       tailLength: 0.92,
-      tailThickness: 0.064,
+      // 蓬松的粗尾巴
+      tailThickness: 0.074,
       limbThickness: 0.98,
       hairless: false,
     },

@@ -249,12 +249,32 @@ export function buildCatLimbs(
   const thighGeo = trackGeo(new THREE.SphereGeometry(1, 22, tabbyWhite ? 32 : 16));
   const thighPos = thighGeo.attributes.position;
   for (let i = 0; i < thighPos.count; i++) {
+    const x = thighPos.getX(i);
     const y = thighPos.getY(i);
     const z = thighPos.getZ(i);
-    thighPos.setXYZ(i, 0.112 * thighPos.getX(i) * (1 - y * 0.12),
-      Math.max(-0.155, y * 0.18 + z * 0.018), z * 0.18 + 0.047 * y);
+    // 前上方的膝盖鼓起、后下方向脚踝收拢，侧看是有体积的蛋形腿肚而不是贴片
+    const knee = Math.exp(-(((y - 0.25) / 0.6) ** 2 + ((z - 0.55) / 0.6) ** 2));
+    const hock = Math.max(0, -y) * Math.max(0, -z);
+    const thick = 0.124 * (1 - y * 0.1 + 0.16 * knee - 0.22 * hock);
+    thighPos.setXYZ(i, thick * x,
+      Math.max(-0.155, y * 0.18 + z * 0.018), z * 0.18 + 0.047 * y + 0.018 * knee);
   }
   thighGeo.computeVertexNormals();
+
+  // 坐姿时从脚踝到脚掌那段长长的跖骨平贴在座面上：后粗前细，压扁一点贴地
+  const shinLength = 0.2;
+  const shinRadius = 0.034;
+  const shinGeo = trackGeo(new THREE.CapsuleGeometry(shinRadius, shinLength, 6, 12));
+  shinGeo.rotateX(Math.PI / 2);
+  const shinPos = shinGeo.attributes.position;
+  for (let i = 0; i < shinPos.count; i++) {
+    const t = THREE.MathUtils.clamp(shinPos.getZ(i) / (shinLength + 2 * shinRadius) + 0.5, 0, 1);
+    const taper = 1.12 - 0.3 * t;
+    shinPos.setXYZ(i, shinPos.getX(i) * taper, shinPos.getY(i) * taper * 0.82, shinPos.getZ(i));
+  }
+  shinGeo.computeVertexNormals();
+  shinGeo.computeBoundingBox();
+  const shinBottom = shinGeo.boundingBox!.min.y;
   const buildLeg = (side: number) => {
     const leg = new THREE.Group();
     leg.position.set(side * 0.177 * bx, 0.155 * by, -0.071 * bz);
@@ -264,7 +284,11 @@ export function buildCatLimbs(
     foot.scale.set(0.91 * thickness, 0.87 * thickness, 1.29 * thickness);
     foot.position.set(side * 0.022, -leg.position.y + 0.054 * foot.scale.y, 0.145 * bz);
     foot.rotation.y = side * 0.16;
-    leg.add(thigh, foot);
+    // 跖骨从大腿后下方的脚踝伸向脚跟，底面贴座面
+    const shin = new THREE.Mesh(markLeg(shinGeo, side, false), limbMat);
+    shin.position.set(side * 0.03, -leg.position.y - shinBottom, 0.01 * bz);
+    shin.rotation.y = side * 0.12;
+    leg.add(thigh, shin, foot);
     bodyPivot.add(leg);
     return leg;
   };

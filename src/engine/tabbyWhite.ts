@@ -9,7 +9,19 @@ export function paintTabbyWhite(
     ctx.fillStyle = color;
     ctx.fill(new Path2D(path));
   };
-  const ink = 'rgba(27,23,22,0.78)';
+  // 简州猫的狸花是灰棕底上的细密鲭鱼纹：粗纹压淡，再叠一层细纹
+  const ink = 'rgba(30,25,22,0.6)';
+  const fineStripes = (lines: [number, number, number, number, number, number][]) => {
+    ctx.strokeStyle = 'rgba(28,23,20,0.32)';
+    ctx.lineWidth = 2.4;
+    ctx.lineCap = 'round';
+    for (const [x0, y0, cx, cy, x1, y1] of lines) {
+      ctx.beginPath();
+      ctx.moveTo(x0, y0);
+      ctx.quadraticCurveTo(cx, cy, x1, y1);
+      ctx.stroke();
+    }
+  };
   if (part === 'head') {
     const cap = ctx.createLinearGradient(0, 90, 0, 345);
     cap.addColorStop(0, colors.tail);
@@ -31,6 +43,17 @@ export function paintTabbyWhite(
       fill(ink, 'M42 246 C88 280 147 241 182 198 Q164 245 126 270 L140 267 Q101 296 42 246');
       fill(ink, 'M57 282 C101 311 158 280 180 253 Q143 338 57 304');
       fill(ink, 'M97 349 C173 348 187 273 242 247 Q191 328 178 333 L192 328 Q130 383 97 349');
+      // 额头竖向细纹 + 颊侧顺着眼尾往后的细纹；白色区域随后覆盖，不必单独裁剪
+      const fine: [number, number, number, number, number, number][] = [];
+      for (let k = 0; k < 7; k++) {
+        const x = 8 + k * 13;
+        fine.push([x, 8, x + 4 + k, 90, x + 2 + k * 2, 176 - k * 6]);
+      }
+      for (let k = 0; k < 6; k++) {
+        const y = 196 + k * 22;
+        fine.push([24, y, 100, y - 22 - k * 3, 176, y - 52 - k * 2]);
+      }
+      fineStripes(fine);
       ctx.restore();
     }
     // 细白鼻梁在眉间微微偏向一侧，眼下白毛分两翼展开到下颌。

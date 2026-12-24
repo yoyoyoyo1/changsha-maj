@@ -99,7 +99,7 @@ test('狸花加白沿用原品种和花纹编号，默认金眼、白袜和明�
   assert.equal(isTabbyWhite(cat), true);
   assert.equal(cat.blush, false);
   assert.equal(cat.colors.eyes, '#dda12a');
-  assert.equal(cat.colors.limbs, '#a99a88');
+  assert.equal(cat.colors.limbs, '#a69d93');
   assert.equal(cat.colors.paws, '#fffdf6');
   assert.equal(cat.colors.outfitPrimary, '#ffda32');
   assert.deepEqual(normalizeCatConfig(cat), cat);

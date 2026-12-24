@@ -419,6 +419,13 @@ export function buildCatRig(config: CatConfig): CatRig {
   };
 
   const furRoughness = m.hairless ? 0.64 : 0.88;
+  // 有毛的部位加一层柔光(sheen)：掠射角泛起天鹅绒般的透光边，替代哑光塑料感；无毛猫保持皮肤质感
+  const furMaterial = (params: THREE.MeshStandardMaterialParameters) => trackMat(m.hairless
+    ? new THREE.MeshStandardMaterial(params)
+    : new THREE.MeshPhysicalMaterial({
+      // 柔光是叠加的亮色，颜色压暗才不会把深色毛（黑礼服）洗成灰
+      ...params, sheen: 1, sheenRoughness: 0.55, sheenColor: new THREE.Color(0x4f443b),
+    }));
 
   const headSurface = renderCoatTexture(config, 'head');
   const bodySurface = renderCoatTexture(config, 'body');
@@ -429,44 +436,36 @@ export function buildCatRig(config: CatConfig): CatRig {
   const suitTex = renderTangSuitTexture(config);
   textures.push(headTex, bodyTex, tailTex, suitTex);
 
-  const headMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0xffffff,
-      map: headTex,
-      roughness: furRoughness,
-      metalness: 0.0,
-      envMapIntensity: 0.18,
-    }),
-  );
-  const bodyMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0xffffff,
-      map: bodyTex,
-      roughness: furRoughness,
-      metalness: 0.0,
-      envMapIntensity: 0.18,
-    }),
-  );
-  const earMat = trackMat(new THREE.MeshStandardMaterial({
+  const headMat = furMaterial({
+    color: 0xffffff,
+    map: headTex,
+    roughness: furRoughness,
+    metalness: 0.0,
+    envMapIntensity: 0.18,
+  });
+  const bodyMat = furMaterial({
+    color: 0xffffff,
+    map: bodyTex,
+    roughness: furRoughness,
+    metalness: 0.0,
+    envMapIntensity: 0.18,
+  });
+  const earMat = furMaterial({
     vertexColors: true, roughness: furRoughness, envMapIntensity: 0.18,
-  }));
-  const limbMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: config.colors.limbs,
-      vertexColors: tabbyWhite,
-      roughness: furRoughness,
-      metalness: 0.0,
-      envMapIntensity: 0.18,
-    }),
-  );
-  const pawMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: config.colors.paws,
-      roughness: 0.84,
-      metalness: 0.0,
-      envMapIntensity: 0.16,
-    }),
-  );
+  });
+  const limbMat = furMaterial({
+    color: config.colors.limbs,
+    vertexColors: tabbyWhite,
+    roughness: furRoughness,
+    metalness: 0.0,
+    envMapIntensity: 0.18,
+  });
+  const pawMat = furMaterial({
+    color: config.colors.paws,
+    roughness: 0.84,
+    metalness: 0.0,
+    envMapIntensity: 0.16,
+  });
   const padMat = trackMat(
     new THREE.MeshStandardMaterial({
       color: config.colors.pads,
@@ -475,15 +474,13 @@ export function buildCatRig(config: CatConfig): CatRig {
       envMapIntensity: 0.2,
     }),
   );
-  const tailMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0xffffff,
-      map: tailTex,
-      roughness: furRoughness,
-      metalness: 0.0,
-      envMapIntensity: 0.18,
-    }),
-  );
+  const tailMat = furMaterial({
+    color: 0xffffff,
+    map: tailTex,
+    roughness: furRoughness,
+    metalness: 0.0,
+    envMapIntensity: 0.18,
+  });
   const outfitMat = trackMat(
     new THREE.MeshStandardMaterial({
       color: 0xffffff,
@@ -519,9 +516,10 @@ export function buildCatRig(config: CatConfig): CatRig {
     map: irisTexture,
     emissive: 0xffffff,
     emissiveMap: irisTexture,
-    emissiveIntensity: tabbyWhite ? 0.21 : 0.36,
-    roughness: 0.36,
-    envMapIntensity: 0.085,
+    // 自发光只用来提亮虹膜暗部，过高会让眼睛像贴片一样发平
+    emissiveIntensity: tabbyWhite ? 0.17 : 0.25,
+    roughness: 0.2,
+    envMapIntensity: 0.16,
   }));
   const noseMat = trackMat(new THREE.MeshStandardMaterial({ color: config.colors.pads, roughness: 0.46 }));
   const darkLineMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x2a1d18, roughness: 0.62 }));
@@ -770,7 +768,7 @@ export function buildCatRig(config: CatConfig): CatRig {
       new THREE.MeshStandardMaterial({ color: 0xd13328, roughness: 0.34, metalness: 0.12 }),
     );
     const capGroup = new THREE.Group();
-    capGroup.position.set(0, headRy * 0.86, 0.008);
+    capGroup.position.set(0, headRy * 0.8, 0.008);
 
     const capDome = new THREE.Mesh(
       trackGeo(new THREE.SphereGeometry(0.132, 24, 14, 0, Math.PI * 2, 0, Math.PI * 0.46)),
@@ -788,14 +786,29 @@ export function buildCatRig(config: CatConfig): CatRig {
   }
 
   const baseEarZ = 0.13 + m.earFlare;
+  let earTuftGeo: THREE.BufferGeometry | undefined;
   const buildEar = (side: number) => {
     const pivot = new THREE.Group();
-    pivot.position.set(side * headRx * 0.57, headRy * 0.585, -0.014);
+    // 耳根落在头顶两侧的"角"上、位于眼睛上方偏前，而不是挤在头顶正中偏后（鼠耳的位置）
+    pivot.position.set(side * headRx * 0.64, headRy * 0.52, 0.045);
     pivot.rotation.z = -side * baseEarZ;
     const color = side < 0 && calico
       ? '#2a282c' : config.colors.ears;
     const ear = new THREE.Mesh(trackGeo(sculptEar(spec, side, color, config.colors.innerEars)), earMat);
     ear.castShadow = true;
+    // 耳尖略向前倾，耳腔朝前；放在耳朵网格上，不与动画驱动的 pivot 旋转冲突
+    ear.rotation.x = 0.16;
+    // 耳尖簇毛：沿耳尖方向翘出一撮细毛，挂在耳朵网格下随耳朵一起转动
+    if (m.earTuft && !config.isWhiteMold) {
+      for (const [lean, length] of [[0, 1], [0.35, 0.7], [-0.3, 0.62]]) {
+        const tuft = new THREE.Mesh(earTuftGeo ??= trackGeo(
+          new THREE.ConeGeometry(0.0095, 0.085, 6).translate(0, 0.0425, 0)), darkLineMat);
+        tuft.position.set(side * m.earWidth * 0.0, m.earHeight * 0.97, m.earWidth * 0.06);
+        tuft.rotation.z = -side * (0.12 + lean);
+        tuft.scale.set(1, length, 1);
+        ear.add(tuft);
+      }
+    }
     pivot.add(ear);
     headGroup.add(pivot);
     return pivot;
@@ -948,6 +961,30 @@ function pulse(t: number, start: number, duration: number) {
 }
 
 const TEMPO = { orange: 0.93, siamese: 1.02, ragdoll: 1, american_shorthair: 0.97, sphynx: 1.09 };
+/** 待机循环长度（秒）。前 12 秒是侧耳/伸懒腰/叫/打盹，后段是下面的新增小动作 */
+const IDLE_CYCLE = 24;
+
+/** 循环后段的猫咪小动作，各自用 pulse 独立缓入缓出，彼此不重叠 */
+function idleExtras(cycle: number, t: number) {
+  const look = pulse(cycle, 12.6, 1.9);
+  const slowBlink = pulse(cycle, 15, 1.4);
+  const groom = pulse(cycle, 16.9, 3.1);
+  const yawn = pulse(cycle, 20.6, 1.8);
+  const flick = pulse(cycle, 22.8, 0.9);
+  // 舔爪时舌头一下一下地舔
+  const lick = groom > 0.6 ? 0.5 + 0.5 * Math.sin(t * 13) : 0;
+  return {
+    // 东张西望：转向一侧停留再转回
+    yaw: 0.3 * look * Math.sign(Math.sin(cycle * 0.37 + 1)) + 0.14 * groom,
+    pitch: 0.18 * groom - 0.24 * yawn,
+    roll: -0.08 * groom,
+    lids: Math.max(0.78 * slowBlink, 0.72 * groom, yawn),
+    mouth: Math.max(1.05 * yawn, groom * (0.12 + 0.3 * lick)),
+    ears: 0.3 * yawn,
+    groom,
+    flick,
+  };
+}
 
 /** 坐姿待机、牌局情绪与轻点回应共享骨骼。摸牌/出牌时前爪交给牌桌的动作编排。 */
 export function updateCatIdleAnimation(
@@ -966,24 +1003,25 @@ export function updateCatIdleAnimation(
   const happy = mood === 'happy';
   const sad = mood === 'sad';
   const alert = mood === 'alert' || action === 'draw';
-  const cycle = t % 14;
+  const cycle = t % IDLE_CYCLE;
   const free = !playing && mood === 'neutral' && petTime > 1.7;
   const listen = free ? pulse(cycle, 1.5, 2.2) : 0;
   const stretch = free ? pulse(cycle, 5.6, 1.9) : 0;
   const call = free ? pulse(cycle, 6.02, 0.95) : 0;
   const drowse = free ? pulse(cycle, 10.2, 1.95) : 0;
+  const extra = free ? idleExtras(cycle, t) : null;
   const pet = pulse(petTime, 0, 1.68);
   const delight = pulse(petTime, 0.05, 1.25);
   const gaze = Math.sin(t * 1.22) * Math.max(0, Math.cos(t * 0.69)) ** 4;
-  const yaw = THREE.MathUtils.clamp(gazeYaw + gaze * 0.1 + listen * 0.23, -0.36, 0.36);
+  const yaw = THREE.MathUtils.clamp(gazeYaw + gaze * 0.1 + listen * 0.23 + (extra?.yaw ?? 0), -0.36, 0.36);
   const lift = (tabby ? -0.127 : -0.03) + (seated ? 0.067 : 0);
-  const pitch = (sad ? 0.19 : lift) - (happy ? 0.09 : 0) + 0.09 * drowse
+  const pitch = (sad ? 0.19 : lift) - (happy ? 0.09 : 0) + 0.09 * drowse + (extra?.pitch ?? 0)
     - 0.16 * stretch - 0.105 * pet - 0.055 * listen + (action === 'discard' ? 0.11 : 0);
 
   setCatRestPose(rig, 1 + Math.sin(t * 1.95) * 0.009 + 0.019 * stretch);
   rig.torsoGroup.rotation.x = 0;
   rig.headGroup.rotation.z = (tabby ? -0.075 : 0) + Math.sin(t * 0.92) * 0.024
-    + 0.21 * listen - 0.15 * stretch + 0.19 * pet;
+    + 0.21 * listen - 0.15 * stretch + 0.19 * pet + (extra?.roll ?? 0);
   rig.headGroup.rotation.y += (yaw - rig.headGroup.rotation.y) * 0.11;
   rig.headGroup.rotation.x = pitch + 0.014 * Math.sin(t * 1.95 + 0.8);
 
@@ -994,8 +1032,10 @@ export function updateCatIdleAnimation(
   const joy = happy ? 0.88 + 0.12 * Math.cos(5 * t) : 0;
   const smile = sad ? -0.8 : Math.max(joy, delight, 0.38 * call);
   const close = sad ? 0.33 : alert ? -0.11 : action === 'discard' ? 0.23 : 0;
-  const lids = Math.max(close + (1 - close) * blink, joy, 1.23 * delight, 1.14 * drowse, 0.36 * call);
-  const meow = Math.max(call, pulse(petTime, 0.16, 0.63), 0.58 * pulse(petTime, 0.8, 0.43));
+  const lids = Math.max(close + (1 - close) * blink, joy, 1.23 * delight, 1.14 * drowse, 0.36 * call,
+    extra?.lids ?? 0);
+  const meow = Math.max(call, pulse(petTime, 0.16, 0.63), 0.58 * pulse(petTime, 0.8, 0.43),
+    extra?.mouth ?? 0);
   rig.express(alert && blink === 0 ? close : lids, smile,
     happy ? 0.48 + 0.19 * Math.sin(t * 8) : alert ? 0.31 : meow);
 
@@ -1003,7 +1043,8 @@ export function updateCatIdleAnimation(
   const earTime = (t + phaseOffset * 1.7) % 6.2;
   const left = pulse(earTime, 0.23, 0.27) * 0.24 - pulse(earTime, 0.5, 0.19) * 0.08;
   const right = pulse(earTime, 3.1, 0.27) * 0.23 - pulse(earTime, 3.37, 0.19) * 0.08;
-  const spread = rig.baseEarZ + (sad ? 0.4 : alert ? -0.125 : 0) + 0.16 * (drowse + pet);
+  const spread = rig.baseEarZ + (sad ? 0.4 : alert ? -0.125 : 0) + 0.16 * (drowse + pet)
+    + (extra?.ears ?? 0);
   rig.leftEar.rotation.set(-0.15 * pet, -0.08 + 0.15 * gaze + left, spread + left);
   rig.rightEar.rotation.set(-0.22 * listen, 0.08 + 0.15 * gaze - right - listen * 0.3, -spread - right - 0.16 * listen);
 
@@ -1014,9 +1055,15 @@ export function updateCatIdleAnimation(
     rig.leftArm.rotation.z -= 0.31 * paw;
     if (reach > 0) rig.leftArm.rotation.z += 0.16 * Math.sin(petTime * 14) * reach;
   }
+  if (extra && extra.groom > 0) {
+    // 舔爪洗脸：右前爪抬到嘴边并向内收
+    rig.rightArm.rotation.x -= 1.95 * extra.groom;
+    rig.rightArm.rotation.z -= 0.42 * extra.groom;
+  }
   const swish = t * (happy ? 3.8 : alert ? 3 : 1.9);
-  rig.tailPivot.rotation.set(0, Math.sin(swish) * (sad ? 0.012 : 0.032), 0);
-  rig.tailTip.rotation.z = Math.sin(swish - 0.55) * 0.16 + (listen + pet) * 0.21;
+  const flick = extra?.flick ?? 0;
+  rig.tailPivot.rotation.set(0, Math.sin(swish) * (sad ? 0.012 : 0.032) + 0.16 * flick * Math.sin(t * 7), 0);
+  rig.tailTip.rotation.z = Math.sin(swish - 0.55) * 0.16 + (listen + pet) * 0.21 + 0.26 * flick;
 }
 
 /** 待机和动作编排都从同一坐姿开始，缩放时以脚掌支撑面为原点。 */

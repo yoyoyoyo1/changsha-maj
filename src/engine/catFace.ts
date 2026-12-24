@@ -8,29 +8,51 @@ export function sculptHead(spec: CatBreedSpec) {
   const rx = 0.338 * hx;
   const ry = 0.286 * hy;
   const rz = 0.285 * hz;
+  // 猫的后脑比前脸浅，避免侧看成气球一样的圆后脑
+  const rzBack = rz * 0.78;
   const eyeX = rx * 0.363;
   const eyeY = ry * 0.042;
   const eyeWidth = rx * (slender ? 0.201 : spec.id === 'ragdoll' ? 0.195 : 0.184);
   const eyeHeight = ry * (slender ? 0.172 : spec.id === 'ragdoll' ? 0.212 : 0.188);
   const bell = (t: number) => Math.exp(-t * t);
+  // 上半个头用超椭圆截面：头顶两角更饱满、两耳之间偏平，正面成圆角梯形而不是圆穹顶
+  const crownWidth = (v: number) => v > 0
+    ? Math.max(0, 1 - v ** 2.7) ** (1 / 2.7) : Math.sqrt(Math.max(0, 1 - v * v));
+  // 颧骨和胡须垫把下半脸撑宽，下颌只轻收，避免瓜子脸的鼠相
   const halfWidth = (v: number) =>
-    rx * Math.sqrt(Math.max(0, 1 - v * v)) *
-    (1 - 0.05 * v + (slender ? 0.015 : 0.064) * bell((v + 0.24) / 0.38)
-      - (slender ? 0.29 : 0.16) * bell((v + 0.84) / 0.26));
+    rx * crownWidth(v) *
+    (1 - 0.05 * v + (slender ? 0.03 : 0.1) * bell((v + 0.3) / 0.32)
+      - (slender ? 0.25 : 0.14) * bell((v + 0.88) / 0.24));
 
   function relief(x: number, v: number) {
     const u = Math.abs(x) / rx;
     const brow = 0.014 * bell((u - 0.39) / 0.26) * bell((v - 0.26) / 0.13);
     const socket = -0.016 * bell((u - 0.375) / 0.24) * bell((v - 0.05) / 0.21);
-    const bridge = (slender ? 0.056 : 0.043) * bell(u / 0.155) * bell((v + 0.135) / 0.31);
-    const muzzle = 0.082 * bell((u - 0.145) / 0.177) * bell((v + 0.304) / 0.184);
-    const chin = 0.063 * bell(u / 0.295) * bell((v + 0.575) / 0.19);
-    return (brow + socket + bridge + muzzle + chin) * Math.max(0, 1 - v ** 8);
+    // 鼻梁短，只在两眼之间以下起伏，不把鼻尖往前顶成尖嘴
+    const bridge = (slender ? 0.04 : 0.022) * bell(u / 0.16) * bell((v + 0.16) / 0.17);
+    // 口鼻是一整块圆润的方块：左右两团胡须垫 + 中间填平
+    const pads = 0.08 * bell((u - 0.18) / 0.17) * bell((v + 0.36) / 0.17);
+    const block = 0.05 * bell(u / 0.32) * bell((v + 0.33) / 0.22);
+    // 下巴落在鼻子正下方，侧看不后缩
+    const chin = 0.06 * bell(u / 0.22) * bell((v + 0.6) / 0.15);
+    return (brow + socket + bridge + pads + block + chin) * Math.max(0, 1 - v ** 8);
   }
 
+  // 下半个头按 v + jaw·v² 收短：嘴下面不再垂着一大团下颌（仓鼠腮），赤道处导数连续不起折痕
+  // 头顶同理按 v - crown·v² 略压低，两耳之间不再顶成高穹顶
+  const jaw = slender ? 0.1 : 0.14;
+  const crown = 0.08;
+  const heightAt = (v: number) => ry * (v < 0 ? v + jaw * v * v : v - crown * v * v);
+  const latitudeAt = (y: number) => {
+    const t = y / ry;
+    return t < 0
+      ? (Math.sqrt(Math.max(0, 1 + 4 * jaw * t)) - 1) / (2 * jaw)
+      : (1 - Math.sqrt(Math.max(0, 1 - 4 * crown * t))) / (2 * crown);
+  };
+
   function surfaceZ(x: number, y: number) {
-    const v = y / ry;
-    if (Math.abs(v) >= 1) return 0;
+    const v = latitudeAt(y);
+    if (Math.abs(v) >= 1 || y / ry <= jaw - 1 || y / ry >= 1 - crown) return 0;
     const front = Math.sqrt(Math.max(0, 1 - (x / halfWidth(v)) ** 2));
     return rz * Math.sqrt(1 - v * v) * front + relief(x, v) * front ** 2;
   }
@@ -45,7 +67,8 @@ export function sculptHead(spec: CatBreedSpec) {
     const r = Math.sqrt(1 - v * v);
     const x = r > 0 ? (p.getX(i) / r) * halfWidth(v) : 0;
     const front = r > 0 ? Math.max(0, p.getZ(i) / r) : 0;
-    p.setXYZ(i, x, ry * v, rz * p.getZ(i) + relief(x, v) * front ** 2);
+    const z = p.getZ(i);
+    p.setXYZ(i, x, heightAt(v), (z < 0 ? rzBack : rz) * z + relief(x, v) * front ** 2);
   }
   geometry.computeVertexNormals();
   const normals = geometry.getAttribute('normal');
@@ -91,9 +114,10 @@ export function createIrisTexture(eyeColor: string, roundPupils = false) {
     ctx.lineTo(128 + 107 * Math.sin(a), 128 + 107 * Math.cos(a));
     ctx.stroke();
   }
+  // 室内光下猫的瞳孔收成竖椭圆，露出大圈虹膜；满眼黑瞳会读成鼠类的豆豆眼
   ctx.fillStyle = '#100e11';
   ctx.beginPath();
-  ctx.ellipse(128, 116, roundPupils ? 68 : 65, roundPupils ? 75 : 87, 0, 0, Math.PI * 2);
+  ctx.ellipse(128, 120, roundPupils ? 50 : 30, roundPupils ? 62 : 80, 0, 0, Math.PI * 2);
   ctx.fill();
   const shade = ctx.createLinearGradient(0, 35, 0, 210);
   shade.addColorStop(0, 'rgba(10,6,9,0.72)');
@@ -152,7 +176,8 @@ export function createEyes(head: ReturnType<typeof sculptHead>) {
         const u = (i / cols) * 2 - 1;
         const x = side * eyeX + u * eyeWidth;
         const span = Math.max(0, 1 - u * u) ** 0.58;
-        const center = eyeY + side * u * (0.005 + Math.min(0, curve) * 0.023)
+        // 外眼角上挑成杏仁眼
+        const center = eyeY + side * u * (0.011 + Math.min(0, curve) * 0.023)
           + (Math.max(0, curve) * 0.044 - amount * 0.017) * span;
         for (let j = 0; j <= rows; j++) {
           const id = k * count + i * (rows + 1) + j;
