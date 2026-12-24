@@ -20,6 +20,11 @@ export interface CatRig {
   rightEar: THREE.Group;
   leftArm: THREE.Group;
   rightArm: THREE.Group;
+  /** 前腿的肘、腕关节（静止时旋转为 0），由 setCatRestPose 每帧复位 */
+  leftElbow: THREE.Group;
+  rightElbow: THREE.Group;
+  leftWrist: THREE.Group;
+  rightWrist: THREE.Group;
   leftLeg: THREE.Group;
   rightLeg: THREE.Group;
   tailPivot: THREE.Group;
@@ -875,7 +880,9 @@ export function buildCatRig(config: CatConfig): CatRig {
   heartMark.add(hLeft, hRight, hTip);
   headGroup.add(heartMark);
 
-  const { leftArm, rightArm, leftLeg, rightLeg, tailPivot, tailTip, tailTube } = buildCatLimbs(
+  const {
+    leftArm, rightArm, leftElbow, rightElbow, leftWrist, rightWrist, leftLeg, rightLeg, tailPivot, tailTip, tailTube,
+  } = buildCatLimbs(
     m, torsoGroup, bodyPivot, { outfitMat, trimMat, limbMat, pawMat, padMat, tailMat }, trackGeo, tabbyWhite,
   );
   paintTargets.push({ mesh: tailTube, part: 'tail' });
@@ -909,8 +916,12 @@ export function buildCatRig(config: CatConfig): CatRig {
     trackGeo,
     new Set<THREE.Object3D>([jacketMesh, torsoFurDome, headGroup, leftArm, rightArm]),
   );
-  compactStaticChildren(leftArm, trackGeo);
-  compactStaticChildren(rightArm, trackGeo);
+  // 前腿按关节分三段合批：上臂(袖子+袖口) / 小臂 / 爪子，各段材质数不变，Draw Calls 不增加
+  for (const [arm, elbow, wrist] of [[leftArm, leftElbow, leftWrist], [rightArm, rightElbow, rightWrist]]) {
+    compactStaticChildren(wrist, trackGeo);
+    compactStaticChildren(elbow, trackGeo, new Set<THREE.Object3D>([wrist]));
+    compactStaticChildren(arm, trackGeo, new Set<THREE.Object3D>([elbow]));
+  }
   compactStaticChildren(leftLeg, trackGeo);
   compactStaticChildren(rightLeg, trackGeo);
   compactStaticChildren(dizzyStars, trackGeo);
@@ -926,6 +937,10 @@ export function buildCatRig(config: CatConfig): CatRig {
     rightEar,
     leftArm,
     rightArm,
+    leftElbow,
+    rightElbow,
+    leftWrist,
+    rightWrist,
     leftLeg,
     rightLeg,
     tailPivot,
@@ -964,23 +979,89 @@ const TEMPO = { orange: 0.93, siamese: 1.02, ragdoll: 1, american_shorthair: 0.9
 /** 待机循环长度（秒）。前 12 秒是侧耳/伸懒腰/叫/打盹，后段是下面的新增小动作 */
 const IDLE_CYCLE = 24;
 
-/** 循环后段的猫咪小动作，各自用 pulse 独立缓入缓出，彼此不重叠 */
-function idleExtras(cycle: number, t: number) {
+const smoother = (x: number, a: number, b: number) => THREE.MathUtils.smootherstep(x, a, b);
+
+/** 第 k 下：在 [start, start + n·len] 内每 len 秒一下，返回该下的 0→1→0 力度和所处阶段 */
+function strokes(s: number, start: number, len: number, n: number) {
+  const k = (s - start) / len;
+  if (k <= 0 || k >= n) return { amount: 0, phase: 0 };
+  const phase = k - Math.floor(k);
+  return { amount: Math.sin(phase * Math.PI) ** 2, phase };
+}
+
+const GROOM_START = 16.1;
+const GROOM_LENGTH = 4.4;
+/** 右前腿关节角（相对静止姿势）：肩 x/y/z、肘屈曲、腕屈曲、腕侧偏、小臂旋外。
+ * 三个关键姿势由离线求解得到：爪心到达目标点、掌心朝脸、爪和小臂不穿进头与上衣。 */
+type ArmPose = readonly [number, number, number, number, number, number, number];
+/** 爪子蜷起贴在嘴前，掌心朝嘴 */
+const GROOM_LICK: ArmPose = [-1.3, 0.5, -0.324, -1.144, 1.338, -0.45, 1.3];
+/** 擦脸起点：蜷爪贴在胡须垫外侧 */
+const GROOM_WIPE_LOW: ArmPose = [-1.411, 0.5, 0.059, -1.576, 1.539, -0.45, 1.3];
+/** 擦脸终点：沿脸颊抹到眼睛外侧 */
+const GROOM_WIPE_HIGH: ArmPose = [-2, 0.496, 0.318, -0.959, 1.502, -0.45, 1.3];
+const blendPose = (a: ArmPose, b: ArmPose, k: number) => a.map((v, i) => v + (b[i] - v) * k);
+
+/** 舔爪洗脸分段编排：抬爪(0–0.75s) → 舔三下 → 擦脸两下 → 放下(3.7–4.4s)。
+ * 抬爪时腕先蜷、肘再屈、肩最后抬，放下时顺序反过来，爪子走弧线而不是整条腿一起转。 */
+function groomPose(cycle: number) {
+  const s = cycle - GROOM_START;
+  if (s <= 0 || s >= GROOM_LENGTH) return null;
+  const up = smoother(s, 0, 0.75) * (1 - smoother(s, 3.7, GROOM_LENGTH));
+  // 各关节分别到位：0 肩、3 肘、4/5 腕、6 小臂旋外
+  const shoulder = smoother(s, 0.1, 0.75) * (1 - smoother(s, 3.7, 4.25));
+  const elbowIn = smoother(s, 0.05, 0.6) * (1 - smoother(s, 3.75, 4.3));
+  const wristIn = smoother(s, 0, 0.5) * (1 - smoother(s, 3.85, GROOM_LENGTH));
+  const twist = smoother(s, 0.2, 0.75) * (1 - smoother(s, 3.7, 4.2));
+  const stage = [shoulder, shoulder, shoulder, elbowIn, wristIn, wristIn, twist];
+  // 头比爪子晚约 0.2 秒到位、也晚一点离开，形成跟随
+  const head = smoother(s, 0.2, 0.9) * (1 - smoother(s, 3.85, GROOM_LENGTH));
+  const lick = strokes(s, 0.8, 0.48, 3);
+  // 擦脸：快速往上抹（前 40%），再慢慢落回
+  const wipeStroke = strokes(s, 2.25, 0.74, 2);
+  const wipe = wipeStroke.amount === 0 ? 0
+    : wipeStroke.phase < 0.4 ? smoother(wipeStroke.phase, 0, 0.4) : 1 - smoother(wipeStroke.phase, 0.4, 1);
+  const wiping = smoother(s, 2.1, 2.4) * (1 - smoother(s, 3.55, 3.85));
+  // 舔：嘴前姿势；擦脸：先移到胡须垫外侧，每一下沿脸颊往上抹再落回
+  const face = blendPose(GROOM_LICK, blendPose(GROOM_WIPE_LOW, GROOM_WIPE_HIGH, wipe), wiping);
+  const arm = face.map((v, i) => v * stage[i]);
+  return {
+    armX: arm[0],
+    armY: arm[1],
+    armZ: arm[2],
+    // 每舔一下腕往上迎向舌头
+    elbowX: arm[3] - 0.06 * lick.amount,
+    wristX: arm[4] + 0.14 * lick.amount,
+    wristZ: arm[5],
+    forearmTwist: arm[6],
+    // 每舔一下头往下点、嘴一张一合；擦脸时头低下来歪进爪子里蹭
+    yaw: 0.15 * head + 0.18 * wipe,
+    pitch: 0.17 * head + 0.07 * lick.amount + 0.2 * wipe,
+    roll: -0.07 * head + 0.32 * wipe,
+    lids: Math.max(0.6 * head + 0.15 * lick.amount, 0.95 * wiping),
+    mouth: head * (0.1 + 0.42 * lick.amount) * (1 - wiping),
+    // 爪子抹过耳根时耳朵被压平
+    ears: 0.22 * wipe,
+    // 抬起右爪时重心移到左边
+    lean: 0.04 * up,
+  };
+}
+
+/** 循环后段的猫咪小动作，各自缓入缓出，彼此不重叠 */
+function idleExtras(cycle: number) {
   const look = pulse(cycle, 12.6, 1.9);
-  const slowBlink = pulse(cycle, 15, 1.4);
-  const groom = pulse(cycle, 16.9, 3.1);
-  const yawn = pulse(cycle, 20.6, 1.8);
-  const flick = pulse(cycle, 22.8, 0.9);
-  // 舔爪时舌头一下一下地舔
-  const lick = groom > 0.6 ? 0.5 + 0.5 * Math.sin(t * 13) : 0;
+  const slowBlink = pulse(cycle, 14.6, 1.3);
+  const groom = groomPose(cycle);
+  const yawn = pulse(cycle, 20.7, 1.8);
+  const flick = pulse(cycle, 22.7, 0.9);
   return {
     // 东张西望：转向一侧停留再转回
-    yaw: 0.3 * look * Math.sign(Math.sin(cycle * 0.37 + 1)) + 0.14 * groom,
-    pitch: 0.18 * groom - 0.24 * yawn,
-    roll: -0.08 * groom,
-    lids: Math.max(0.78 * slowBlink, 0.72 * groom, yawn),
-    mouth: Math.max(1.05 * yawn, groom * (0.12 + 0.3 * lick)),
-    ears: 0.3 * yawn,
+    yaw: 0.3 * look * Math.sign(Math.sin(cycle * 0.37 + 1)) + (groom?.yaw ?? 0),
+    pitch: (groom?.pitch ?? 0) - 0.24 * yawn,
+    roll: groom?.roll ?? 0,
+    lids: Math.max(0.78 * slowBlink, groom?.lids ?? 0, yawn),
+    mouth: Math.max(1.05 * yawn, groom?.mouth ?? 0),
+    ears: 0.3 * yawn + (groom?.ears ?? 0),
     groom,
     flick,
   };
@@ -1009,7 +1090,7 @@ export function updateCatIdleAnimation(
   const stretch = free ? pulse(cycle, 5.6, 1.9) : 0;
   const call = free ? pulse(cycle, 6.02, 0.95) : 0;
   const drowse = free ? pulse(cycle, 10.2, 1.95) : 0;
-  const extra = free ? idleExtras(cycle, t) : null;
+  const extra = free ? idleExtras(cycle) : null;
   const pet = pulse(petTime, 0, 1.68);
   const delight = pulse(petTime, 0.05, 1.25);
   const gaze = Math.sin(t * 1.22) * Math.max(0, Math.cos(t * 0.69)) ** 4;
@@ -1055,10 +1136,14 @@ export function updateCatIdleAnimation(
     rig.leftArm.rotation.z -= 0.31 * paw;
     if (reach > 0) rig.leftArm.rotation.z += 0.16 * Math.sin(petTime * 14) * reach;
   }
-  if (extra && extra.groom > 0) {
-    // 舔爪洗脸：右前爪抬到嘴边并向内收
-    rig.rightArm.rotation.x -= 1.95 * extra.groom;
-    rig.rightArm.rotation.z -= 0.42 * extra.groom;
+  const groom = extra?.groom;
+  rig.torsoGroup.rotation.z = groom ? groom.lean : 0;
+  if (groom) {
+    rig.rightArm.rotation.x += groom.armX;
+    rig.rightArm.rotation.y += groom.armY;
+    rig.rightArm.rotation.z += groom.armZ;
+    rig.rightElbow.rotation.set(groom.elbowX, groom.forearmTwist, 0);
+    rig.rightWrist.rotation.set(groom.wristX, 0, groom.wristZ);
   }
   const swish = t * (happy ? 3.8 : alert ? 3 : 1.9);
   const flick = extra?.flick ?? 0;
@@ -1074,4 +1159,5 @@ export function setCatRestPose(rig: CatRig, breathScale = 1): void {
   rig.rightLeg.rotation.set(0, 0, 0);
   rig.leftArm.rotation.set(-0.26, 0, 0.06);
   rig.rightArm.rotation.set(-0.26, 0, -0.06);
+  for (const joint of [rig.leftElbow, rig.rightElbow, rig.leftWrist, rig.rightWrist]) joint.rotation.set(0, 0, 0);
 }

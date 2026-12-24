@@ -5,6 +5,8 @@ type Morphology = CatBreedSpec['morphology'];
 type LimbMaterials = Record<'outfitMat' | 'trimMat' | 'padMat' | 'tailMat', THREE.Material>
   & Record<'limbMat' | 'pawMat', THREE.Material & { color: THREE.Color }>;
 type TrackGeometry = <G extends THREE.BufferGeometry>(geometry: G) => G;
+/** 肘关节高度（前腿局部坐标），正好落在袖口内 */
+const ELBOW_Y = -0.236;
 
 /** 沿掌宽取截面，三道趾沟只压低前半掌，保留连续圆润的掌背及脚跟。 */
 function makePawGeometry(): THREE.BufferGeometry {
@@ -220,7 +222,13 @@ export function buildCatLimbs(
     foreleg.rotation.z = -side * 0.116 * bx;
     const sleeve = new THREE.Mesh(sleeveGeo, outfitMat);
     sleeve.castShadow = true;
-    foreleg.add(sleeve, new THREE.Mesh(cuffGeo, trimMat), new THREE.Mesh(markLeg(wristGeo, side, true), limbMat));
+    // 肘关节藏在袖口里：袖子是上臂，袖口以下的小臂和爪子挂在肘上
+    const elbow = new THREE.Group();
+    elbow.position.set(0, ELBOW_Y, 0.054 * THREE.MathUtils.smoothstep(-ELBOW_Y, -0.08, 0.24));
+    const forearm = new THREE.Mesh(markLeg(wristGeo, side, true), limbMat);
+    forearm.position.copy(elbow.position).negate();
+    elbow.add(forearm);
+    foreleg.add(sleeve, new THREE.Mesh(cuffGeo, trimMat), elbow);
     resting.add(foreleg);
 
     const paw = new THREE.Group();
@@ -241,54 +249,55 @@ export function buildCatLimbs(
       paw.add(toe);
     }
     resting.add(paw);
+    // 腕关节在掌根后上方、小臂末端；爪子先按静止姿势换算进腕、再一起挂到肘上
+    const wrist = new THREE.Group();
+    wrist.position.set(paw.position.x, paw.position.y + 0.05 * thickness, paw.position.z - 0.045 * thickness);
+    resting.add(wrist);
+    arm.updateMatrixWorld(true);
+    wrist.attach(paw);
+    elbow.attach(wrist);
     torsoGroup.add(arm);
-    return arm;
+    return { arm, elbow, wrist };
   };
+  const left = buildArm(-1);
+  const right = buildArm(1);
 
-  // 坐姿重心在臀部。大腿贴着身体两侧，膝盖高于脚跟，后掌从折起的腿下向前露出。
-  const thighGeo = trackGeo(new THREE.SphereGeometry(1, 22, tabbyWhite ? 32 : 16));
+  // 坐姿后腿：臀腿是一团下宽上窄的泪滴形肉（侧看从髋部斜铺到膝盖），
+  // 底面贴座面、后端顶出脚跟，后掌从臀腿前下方露出、位于前爪外侧稍后。
+  const bell = (v: number) => Math.exp(-v * v);
+  const thighGeo = trackGeo(new THREE.SphereGeometry(1, 24, tabbyWhite ? 32 : 18));
   const thighPos = thighGeo.attributes.position;
   for (let i = 0; i < thighPos.count; i++) {
     const x = thighPos.getX(i);
     const y = thighPos.getY(i);
     const z = thighPos.getZ(i);
-    // 前上方的膝盖鼓起、后下方向脚踝收拢，侧看是有体积的蛋形腿肚而不是贴片
-    const knee = Math.exp(-(((y - 0.25) / 0.6) ** 2 + ((z - 0.55) / 0.6) ** 2));
-    const hock = Math.max(0, -y) * Math.max(0, -z);
-    const thick = 0.124 * (1 - y * 0.1 + 0.16 * knee - 0.22 * hock);
-    thighPos.setXYZ(i, thick * x,
-      Math.max(-0.155, y * 0.18 + z * 0.018), z * 0.18 + 0.047 * y + 0.018 * knee);
+    // 侧看泪滴：越往下越长、重心越靠前（膝盖顶在前下方），顶部收向髋部
+    const centerZ = -0.04 - 0.06 * y;
+    const halfLength = 0.138 - 0.026 * y;
+    // 侧面最鼓处在大腿中段偏前，脚跟一侧收薄，正面看臀腿比胸口更宽
+    const knee = bell((y + 0.15) / 0.55) * bell((z - 0.45) / 0.55);
+    const hock = bell((y + 0.75) / 0.35) * bell((z + 0.8) / 0.4);
+    const width = 0.11 * (0.92 + 0.16 * knee - 0.25 * hock - 0.15 * Math.max(0, y) ** 2);
+    const height = y * 0.152 + 0.002 + 0.016 * knee;
+    // 底面压平贴座面，不用硬截断，避免出现折痕
+    const floor = -0.15;
+    const flat = height < floor + 0.03 ? floor + 0.03 * Math.exp((height - floor - 0.03) / 0.03) : height;
+    // 后下方贴地处向后顶出脚跟（跟骨），跖骨即沿臀腿底面贴着座面伸向后掌
+    const heel = bell((y + 0.82) / 0.28) * Math.max(0, -z) ** 2;
+    thighPos.setXYZ(i, width * x, flat, centerZ + halfLength * z - 0.035 * heel);
   }
   thighGeo.computeVertexNormals();
 
-  // 坐姿时从脚踝到脚掌那段长长的跖骨平贴在座面上：后粗前细，压扁一点贴地
-  const shinLength = 0.2;
-  const shinRadius = 0.034;
-  const shinGeo = trackGeo(new THREE.CapsuleGeometry(shinRadius, shinLength, 6, 12));
-  shinGeo.rotateX(Math.PI / 2);
-  const shinPos = shinGeo.attributes.position;
-  for (let i = 0; i < shinPos.count; i++) {
-    const t = THREE.MathUtils.clamp(shinPos.getZ(i) / (shinLength + 2 * shinRadius) + 0.5, 0, 1);
-    const taper = 1.12 - 0.3 * t;
-    shinPos.setXYZ(i, shinPos.getX(i) * taper, shinPos.getY(i) * taper * 0.82, shinPos.getZ(i));
-  }
-  shinGeo.computeVertexNormals();
-  shinGeo.computeBoundingBox();
-  const shinBottom = shinGeo.boundingBox!.min.y;
   const buildLeg = (side: number) => {
     const leg = new THREE.Group();
     leg.position.set(side * 0.177 * bx, 0.155 * by, -0.071 * bz);
     const thigh = new THREE.Mesh(markLeg(thighGeo, side, false), limbMat);
     thigh.scale.set(bx, by, bz);
     const foot = new THREE.Mesh(pawGeo, pawMat);
-    foot.scale.set(0.91 * thickness, 0.87 * thickness, 1.29 * thickness);
-    foot.position.set(side * 0.022, -leg.position.y + 0.054 * foot.scale.y, 0.145 * bz);
-    foot.rotation.y = side * 0.16;
-    // 跖骨从大腿后下方的脚踝伸向脚跟，底面贴座面
-    const shin = new THREE.Mesh(markLeg(shinGeo, side, false), limbMat);
-    shin.position.set(side * 0.03, -leg.position.y - shinBottom, 0.01 * bz);
-    shin.rotation.y = side * 0.12;
-    leg.add(thigh, shin, foot);
+    foot.scale.set(0.9 * thickness, 0.84 * thickness, 1.2 * thickness);
+    foot.position.set(side * 0.03 * bx, -leg.position.y + 0.054 * foot.scale.y, 0.205 * bz);
+    foot.rotation.y = side * 0.1;
+    leg.add(thigh, foot);
     bodyPivot.add(leg);
     return leg;
   };
@@ -317,7 +326,9 @@ export function buildCatLimbs(
     tailTube.morphTargetInfluences![0] = tailTip.rotation.z / 0.18;
   };
   return {
-    leftArm: buildArm(-1), rightArm: buildArm(1),
+    leftArm: left.arm, rightArm: right.arm,
+    leftElbow: left.elbow, rightElbow: right.elbow,
+    leftWrist: left.wrist, rightWrist: right.wrist,
     leftLeg: buildLeg(-1), rightLeg: buildLeg(1),
     tailPivot, tailTip, tailTube,
   };

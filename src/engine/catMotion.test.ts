@@ -17,6 +17,7 @@ for (const breed of CAT_BREEDS) {
       headGroup: new Group(), torsoGroup: new Group(),
       leftEar: new Group(), rightEar: new Group(), baseEarZ: 0.26,
       leftArm: new Group(), rightArm: new Group(), leftLeg: new Group(), rightLeg: new Group(),
+      leftElbow: new Group(), rightElbow: new Group(), leftWrist: new Group(), rightWrist: new Group(),
       tailPivot: new Group(), tailTip: new Group(),
       express(closed: number, smile: number, open: number) {
         lids = closed;

@@ -31,10 +31,10 @@ export function sculptHead(spec: CatBreedSpec) {
     // 鼻梁短，只在两眼之间以下起伏，不把鼻尖往前顶成尖嘴
     const bridge = (slender ? 0.04 : 0.022) * bell(u / 0.16) * bell((v + 0.16) / 0.17);
     // 口鼻是一整块圆润的方块：左右两团胡须垫 + 中间填平
-    const pads = 0.08 * bell((u - 0.18) / 0.17) * bell((v + 0.36) / 0.17);
-    const block = 0.05 * bell(u / 0.32) * bell((v + 0.33) / 0.22);
+    const pads = 0.055 * bell((u - 0.18) / 0.17) * bell((v + 0.36) / 0.17);
+    const block = 0.03 * bell(u / 0.32) * bell((v + 0.33) / 0.22);
     // 下巴落在鼻子正下方，侧看不后缩
-    const chin = 0.06 * bell(u / 0.22) * bell((v + 0.6) / 0.15);
+    const chin = 0.045 * bell(u / 0.22) * bell((v + 0.6) / 0.15);
     return (brow + socket + bridge + pads + block + chin) * Math.max(0, 1 - v ** 8);
   }
 
