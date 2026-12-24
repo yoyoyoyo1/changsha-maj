@@ -104,8 +104,8 @@ export default function App() {
   const [aiProfiles, setAIProfiles] = useState<AIProfileOption[]>(() =>
     AI_PROFILE_CATALOG.map((item) => ({
       ...item,
-      available: item.id !== 'v2-gen3',
-      isDefault: item.id === 'v2-gen2',
+      available: item.id !== 'gen4',
+      isDefault: item.id === 'gen3.5',
     })),
   );
   const [quickAIProfile, setQuickAIProfile] = useState<AIProfileId>(DEFAULT_AI_PROFILE);

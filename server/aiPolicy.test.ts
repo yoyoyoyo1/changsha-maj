@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { encodeAction, RuleAdapter } from '../src/mahjong-core/engine/RuleAdapter.ts';
+import { ACTION_ID, encodeAction, RuleAdapter } from '../src/mahjong-core/engine/RuleAdapter.ts';
+import { chooseGen0 } from '../src/mahjong-core/ai/gen0.ts';
 import { encodeBatch } from '../src/mahjong-core/features/encoder.ts';
 import { loadOrBuildSuitTable } from '../src/mahjong-core/inference/nodePolicy.ts';
 import { createDefaultCatConfig } from '../src/shared/catBreeds.ts';
@@ -63,20 +64,197 @@ test('RoomManager.buildPlayerView 与 RuleAdapter.getPublicState V1/V2 编码完
     const engineView = engine.getPublicState(seat);
     assert.deepEqual(encodeBatch([roomView], table, 1), encodeBatch([engineView], table, 1));
     assert.deepEqual(encodeBatch([roomView], table, 2), encodeBatch([engineView], table, 2));
+    assert.deepEqual(encodeBatch([roomView], table, 3), encodeBatch([engineView], table, 3));
   } finally {
     manager.destroy();
   }
 });
 
-test('RoomManager 默认加载 V2 Gen 2 模型可完整驱动 AI 出牌且零回退', async () => {
+test('Gen 4 新老师在 3 副露听牌吃全求人、绝张海底与残局防守上符合高阶牌理', () => {
+  const table = loadOrBuildSuitTable();
+  const manager = new RoomManager(noopStore);
+  try {
+    // 场景 1：3 副露卡摸平胡听牌（手里 23万 + 55万），上家打 1万 可吃 123万 转 4 副露全求人单吊 5万（大胡可抓三家炮）
+    const room = manager.createRoom(host, {
+      isSinglePlayer: false,
+      settings: { totalRounds: 1, kamoMode: true, birdCount: 2 },
+    });
+    room.phase = 'playing';
+    room.turnPhase = 'react';
+    room.currentTurnSeat = 3;
+    room.wall = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25];
+    room.wallSlots = room.wall.map((_, i) => i);
+    room.seats[0].hand = [1, 2, 4, 4]; // 二万、三万、五万、五万（已听一/四万平胡）
+    room.seats[0].drawnTile = null;
+    room.seats[0].melds = [
+      { type: 'chi', tiles: [9, 10, 11], fromSeat: 3 },
+      { type: 'peng', tiles: [18, 18, 18], fromSeat: 1 },
+      { type: 'chi', tiles: [21, 22, 23], fromSeat: 3 },
+    ];
+    room.lastDiscard = { seat: 3, tile: 0, tiles: [0], id: 10 }; // 上家打出一万
+    room.pendingReactions.set(0, {
+      fromSeat: 3,
+      discardedTile: 0,
+      canHu: false,
+      canPeng: false,
+      canGang: false,
+      canKaiShai: false,
+      chiOptions: [[1, 2]],
+    });
+    const reactView = manager.buildPlayerView(room, 0);
+    const chosenReact = chooseGen0(reactView, table, 0);
+    assert.equal(chosenReact, ACTION_ID.chi_low, '3 副露卡摸听牌遇到上家一万应果断吃成 4 副露全求人');
+
+    // 验证 V3 92 通道在 react 阶段确实编码了全求人信号（ch 81）与大胡跃迁信号（ch 85）
+    const encV3 = encodeBatch([reactView], table, 3);
+    assert.equal(encV3.channels, 92);
+    assert.ok(encV3.features[81 * 27 + 0] > 0.5, 'V3 ch81 应在 react 阶段高亮全求人直达信号');
+    assert.ok(encV3.features[85 * 27 + 0] > 0.5, 'V3 ch85 应在 react 阶段高亮大胡跃迁信号');
+
+    // 场景 1b：鼓励多做将将胡——起手已有 8 张 258（将将胡 5 向听），遇他家打 258 可碰时果断碰 258 加速奔将将胡
+    const jjPengRoom = manager.createRoom(host, {
+      isSinglePlayer: false,
+      settings: { totalRounds: 1, kamoMode: true, birdCount: 2 },
+    });
+    jjPengRoom.phase = 'playing';
+    jjPengRoom.turnPhase = 'react';
+    jjPengRoom.currentTurnSeat = 2;
+    jjPengRoom.wall = Array.from({ length: 35 }, (_, k) => k % 27);
+    jjPengRoom.wallSlots = jjPengRoom.wall.map((_, k) => k);
+    // 8 张 258（2万×2、5万、8万、2条×2、5条、8筒）+ 5 张散杂牌（1万、3万、9万、4条、7筒）
+    jjPengRoom.seats[0].hand = [0, 1, 1, 2, 4, 7, 8, 10, 10, 12, 13, 24, 25];
+    jjPengRoom.seats[0].drawnTile = null;
+    jjPengRoom.lastDiscard = { seat: 2, tile: 1, tiles: [1], id: 11 }; // 对家打出二万(1)
+    jjPengRoom.pendingReactions.set(0, {
+      fromSeat: 2,
+      discardedTile: 1,
+      canHu: false,
+      canPeng: true,
+      canGang: false,
+      canKaiShai: false,
+      chiOptions: [],
+    });
+    const jjPengView = manager.buildPlayerView(jjPengRoom, 0);
+    assert.equal(chooseGen0(jjPengView, table, 0), ACTION_ID.peng, '手握 8 张 258 时应积极碰 258 提速做将将胡');
+
+    // 场景 2：海底阶段听口全部绝张（4 张一万/四万全已可见），新老师应选过而不是盲摸送炮
+    const haidiRoom = manager.createRoom(host, {
+      isSinglePlayer: false,
+      settings: { totalRounds: 1, kamoMode: true, birdCount: 2 },
+    });
+    haidiRoom.phase = 'playing';
+    haidiRoom.turnPhase = 'haidi';
+    haidiRoom.currentTurnSeat = 0;
+    haidiRoom.seaQueue = [0];
+    haidiRoom.wall = [26];
+    haidiRoom.wallSlots = [0];
+    haidiRoom.seats[0].hand = [1, 2, 4, 4]; // 单听一万(0)和四万(3)
+    haidiRoom.seats[0].drawnTile = null;
+    haidiRoom.seats[0].melds = [
+      { type: 'chi', tiles: [9, 10, 11], fromSeat: 3 },
+      { type: 'peng', tiles: [18, 18, 18], fromSeat: 1 },
+      { type: 'chi', tiles: [21, 22, 23], fromSeat: 3 },
+    ];
+    haidiRoom.seats[1].discards = [0, 0, 0, 0, 3, 3, 3, 3]; // 一万、四万全部绝张
+    haidiRoom.seats[2].isKaiShaiLocked = true;
+    const haidiView = manager.buildPlayerView(haidiRoom, 0);
+    assert.equal(chooseGen0(haidiView, table, 0), ACTION_ID.pass, '听口绝张时海底应选过而非无脑摸海底');
+
+    // 场景 3：动态保七对——剩余可碰牌越少越倾向保七对，剩余可碰牌越多碰牌比例越高（单调性校验）
+    const countPengChoices = (exhaustedPairs: boolean) => {
+      let pengCount = 0;
+      for (let w = 10; w < 20; w++) {
+        for (let st = 0; st < 5; st++) {
+          const qdRoom = manager.createRoom(host, {
+            isSinglePlayer: false,
+            settings: { totalRounds: 1, kamoMode: true, birdCount: 2 },
+          });
+          qdRoom.phase = 'playing';
+          qdRoom.turnPhase = 'react';
+          qdRoom.currentTurnSeat = 1;
+          qdRoom.wall = Array.from({ length: w }, (_, k) => k % 27);
+          qdRoom.wallSlots = qdRoom.wall.map((_, k) => k);
+          // 5 对准七对（11万 33万 55万 77万 22条 + 4条 6筒 8筒）
+          qdRoom.seats[0].hand = [0, 0, 2, 2, 4, 4, 6, 6, 10, 10, 12, 23, 25];
+          qdRoom.seats[0].drawnTile = null;
+          if (exhaustedPairs) {
+            // 河牌把大部分对子的外牌打光（仅剩少量可碰牌）
+            qdRoom.seats[2].discards = [2, 2, 4, 4, 6, 6, 10, 10];
+          }
+          qdRoom.lastDiscard = { seat: 1, tile: 0, tiles: [0], id: 20 };
+          qdRoom.pendingReactions.set(0, {
+            fromSeat: 1,
+            discardedTile: 0,
+            canHu: false,
+            canPeng: true,
+            canGang: false,
+            canKaiShai: false,
+            chiOptions: [],
+          });
+          const qdView = manager.buildPlayerView(qdRoom, 0);
+          if (chooseGen0(qdView, table, st) === ACTION_ID.peng) pengCount++;
+        }
+      }
+      return pengCount;
+    };
+    const pengWhenScarce = countPengChoices(true);
+    const pengWhenRich = countPengChoices(false);
+    assert.ok(
+      pengWhenRich > pengWhenScarce,
+      `剩余可碰牌越多应越倾向碰牌：余张充裕(${pengWhenRich}/50) 应高于 余张枯竭(${pengWhenScarce}/50)`,
+    );
+
+    // 场景 4：做将将胡时杠 258 开骰搏双大胡（先过自摸解锁开骰 -> 暗杠 258 开骰），而普通平胡 2 张烂听不盲目开骰
+    const jjKsRoom = manager.createRoom(host, {
+      isSinglePlayer: false,
+      settings: { totalRounds: 1, kamoMode: true, birdCount: 2 },
+    });
+    jjKsRoom.phase = 'playing';
+    jjKsRoom.turnPhase = 'discard';
+    jjKsRoom.currentTurnSeat = 0;
+    jjKsRoom.wall = Array.from({ length: 20 }, (_, k) => (k + 10) % 27);
+    jjKsRoom.wallSlots = jjKsRoom.wall.map((_, k) => k);
+    // 全 258 将将胡：四个五万(4) + 2万×2(1,1) + 8万×2(7,7) + 2条×2(10,10) + 5条×2(13,13) + 8条×1(16) + 2筒×1(19)
+    jjKsRoom.seats[0].hand = [1, 1, 4, 4, 4, 4, 7, 7, 10, 10, 13, 13, 16];
+    jjKsRoom.seats[0].drawnTile = 19;
+    jjKsRoom.seats[0].sixiDeclaredTiles = [4];
+    const jjSelfView = manager.buildPlayerView(jjKsRoom, 0);
+    assert.equal(chooseGen0(jjSelfView, table, 0), ACTION_ID.pass, '余墙与 258 听口充裕时，将将胡持 4 张五万应先过自摸解锁暗杠开骰');
+    jjKsRoom.passedSelfHu = true;
+    const jjKsView = manager.buildPlayerView(jjKsRoom, 0);
+    assert.equal(chooseGen0(jjKsView, table, 0), ACTION_ID.kai_shai + 4, '解锁后将将胡全 258 应果断暗杠五万开骰搏双大胡');
+
+    // 对照：普通平胡（非将将胡）暗杠五万后只剩 2 张听口，不应盲目开骰自锁
+    const pingKsRoom = manager.createRoom(host, {
+      isSinglePlayer: false,
+      settings: { totalRounds: 1, kamoMode: true, birdCount: 2 },
+    });
+    pingKsRoom.phase = 'playing';
+    pingKsRoom.turnPhase = 'discard';
+    pingKsRoom.currentTurnSeat = 0;
+    pingKsRoom.wall = Array.from({ length: 20 }, (_, k) => (k + 10) % 27);
+    pingKsRoom.wallSlots = pingKsRoom.wall.map((_, k) => k);
+    pingKsRoom.seats[0].hand = [0, 1, 2, 4, 4, 4, 4, 6, 7, 8, 10, 11, 22];
+    pingKsRoom.seats[0].drawnTile = 22;
+    pingKsRoom.seats[0].sixiDeclaredTiles = [4];
+    pingKsRoom.seats[1].discards = [9, 9, 9, 9, 12, 12];
+    const pingKsView = manager.buildPlayerView(pingKsRoom, 0);
+    assert.notEqual(chooseGen0(pingKsView, table, 0), ACTION_ID.kai_shai + 4, '普通平胡仅剩 2 张听口不应盲目杠 258 开骰');
+  } finally {
+    manager.destroy();
+  }
+});
+
+test('RoomManager 默认加载 V3 Gen 3.5 模型可完整驱动 AI 出牌且零回退', async () => {
   const policy = await loadDefaultGamePolicy();
-  assert.ok(policy, '应加载默认 V2 Gen 2 ONNX 模型');
+  assert.ok(policy, '应加载默认 V3 Gen 3.5 ONNX 模型');
   const manager = new RoomManager(noopStore, policy);
   try {
     const status = manager.getAIStatus();
     assert.equal(status.mode, 'onnx');
-    assert.equal(status.name, 'v2-gen2-ppo');
-    assert.equal(policy.info?.featureVersion, 2);
+    assert.equal(status.name, 'v3-gen3.5-ppo');
+    assert.equal(policy.info?.featureVersion, 3);
+    assert.equal(policy.info?.channels, 92);
     assert.ok(typeof status.epoch === 'number' && status.epoch >= 1);
 
     const room = manager.createRoom(host, {
@@ -133,7 +311,7 @@ test('AI 一选提示与牌谱复盘分析可输出合法 Top-3、预期净分�
       advice = await manager.getAIAdviceForUser(room.roomCode, host.id);
     }
     assert.ok(advice, '轮到真人行动时应返回 AI 一选建议');
-    assert.equal(advice.modelName, 'v2-gen2-ppo');
+    assert.equal(advice.modelName, 'v3-gen3.5-ppo');
     assert.equal(advice.seatIndex, 0);
     assert.ok(Number.isFinite(advice.expectedValue), '预期净分应为有限数值');
     assert.ok(advice.candidates.length >= 1 && advice.candidates.length <= 3, '应返回 Top-1~3 候选');
@@ -174,7 +352,7 @@ test('AI 一选提示与牌谱复盘分析可输出合法 Top-3、预期净分�
 
     const review = await analyzeRoundDecisions(policy, samples);
     assert.ok(review, '应生成牌谱 AI 复盘结果');
-    assert.equal(review.modelName, 'v2-gen2-ppo');
+    assert.equal(review.modelName, 'v3-gen3.5-ppo');
     assert.equal(review.totalDecisions, samples.length);
     assert.equal(review.decisions.length, samples.length);
     assert.ok(review.top1Matches >= Math.floor(samples.length / 2), '跟随 AI 一选的步骤应判定为 match');
@@ -190,22 +368,33 @@ test('AI 一选提示与牌谱复盘分析可输出合法 Top-3、预期净分�
   }
 });
 
-test('开房可按房间独立切换 AI 类别（V2 Gen2 / V1 Gen1 / 经典规则）', async () => {
+test('开房可按房间独立切换 AI 类别（V3 Gen 3.5 / V2 Gen 3 / V1 Gen 1 / 经典规则，已剔除 Gen 2）', async () => {
   const profiles = listAIProfileOptions();
   const byId = new Map(profiles.map((p) => [p.id, p]));
-  assert.equal(byId.get('v2-gen2')?.available, true);
+  assert.equal(byId.get('gen3.5')?.available, true);
+  assert.equal(byId.get('gen3.5')?.isDefault, true);
+  assert.equal(byId.get('v2-gen3')?.available, true);
   assert.equal(byId.get('gen1')?.available, true);
   assert.equal(byId.get('rule')?.available, true);
 
   const policy = await loadDefaultGamePolicy();
-  assert.ok(policy, '应加载默认 V2 Gen 2 模型');
+  assert.ok(policy, '应加载默认 V3 Gen 3.5 模型');
   const manager = new RoomManager(noopStore, policy);
   try {
     const lobbyRoom = manager.createRoom(host, {
       isSinglePlayer: false,
-      settings: { totalRounds: 1, birdCount: 2, aiProfile: 'v2-gen2' },
+      settings: { totalRounds: 1, birdCount: 2, aiProfile: 'gen3.5' },
     });
     assert.equal(await manager.resolveRoomAIPolicy(lobbyRoom), policy, '同档位应直接复用默认策略实例');
+
+    // 大厅切换为 V2 Gen 3，按需加载 models/v2-gen3 (80ch) 并缓存
+    manager.updateSettings(lobbyRoom.roomCode, host.id, { aiProfile: 'v2-gen3' });
+    assert.equal(lobbyRoom.settings.aiProfile, 'v2-gen3');
+    const gen3Policy = await manager.resolveRoomAIPolicy(lobbyRoom);
+    assert.ok(gen3Policy, '选择 v2-gen3 应按需加载 models/v2-gen3 权重');
+    assert.equal(gen3Policy.name, 'v2-gen3-ppo');
+    assert.equal(gen3Policy.info?.featureVersion, 2);
+    assert.equal(await manager.resolveRoomAIPolicy(lobbyRoom), gen3Policy, '二次解析应复用已缓存的 v2-gen3 策略');
 
     // 大厅修改房间设置切换为 V1 Gen 1，按需加载 models/gen1 权重并缓存
     manager.updateSettings(lobbyRoom.roomCode, host.id, { aiProfile: 'gen1' });

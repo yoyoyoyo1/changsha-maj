@@ -1,6 +1,8 @@
 import { ACTION_COUNT, ACTION_ID, ACTION_SPACE_VERSION, decodeAction } from '../engine/RuleAdapter.ts';
 import {
-  CHANNELS, CHANNELS_V2, FEATURE_VERSION, FEATURE_VERSION_V2, encodeBatch, type PlayerView,
+  CHANNELS, CHANNELS_V2, CHANNELS_V3,
+  FEATURE_VERSION, FEATURE_VERSION_V2, FEATURE_VERSION_V3,
+  encodeBatch, type PlayerView,
 } from '../features/encoder.ts';
 import type { SuitTable } from '../lookup/suitTable.ts';
 
@@ -36,7 +38,8 @@ export async function loadPolicy<T extends Tensor>(
 ) {
   const validFeature =
     (info.featureVersion === FEATURE_VERSION && info.channels === CHANNELS) ||
-    (info.featureVersion === FEATURE_VERSION_V2 && info.channels === CHANNELS_V2);
+    (info.featureVersion === FEATURE_VERSION_V2 && info.channels === CHANNELS_V2) ||
+    (info.featureVersion === FEATURE_VERSION_V3 && info.channels === CHANNELS_V3);
   if (info.smoke !== false || !validFeature || info.actionVersion !== ACTION_SPACE_VERSION ||
       info.tiles !== 27 || info.actionCount !== ACTION_COUNT || info.embeddingSize !== 128 ||
       Object.entries(ACTION_ID).some(([name, id]) => info.actionIds?.[name] !== id)) {

@@ -18,6 +18,10 @@ V2_WIDTH = 192
 V2_CONV_BLOCKS = 6
 V2_ATTN_LAYERS = 3
 V2_ATTN_HEADS = 6
+V3_WIDTH = 256
+V3_CONV_BLOCKS = 8
+V3_ATTN_LAYERS = 4
+V3_ATTN_HEADS = 8
 EMBEDDING = 128
 SCORE_SCALE = 16.0
 
@@ -215,14 +219,24 @@ class OracleCriticNetV2(nn.Module):
 
 
 def build_actor(arch="v1", in_channels=None):
-    """按协议版本构造 V1 (1D ResNet) 或 V2 (Conv+Transformer) 策略网络。"""
+    """按协议版本构造 V1 (1D ResNet)、V2 (2.3M Conv+Transformer) 或 V3 Pro (5.2M Conv+Transformer) 策略网络。"""
+    if arch == "v3":
+        return MahjongNetV2(
+            in_channels=92 if in_channels is None else in_channels,
+            width=V3_WIDTH, conv_blocks=V3_CONV_BLOCKS, attn_layers=V3_ATTN_LAYERS, heads=V3_ATTN_HEADS,
+        )
     if arch == "v2":
         return MahjongNetV2(in_channels=80 if in_channels is None else in_channels)
     return MahjongNet()
 
 
 def build_critic(arch="v1", in_channels=None):
-    """按协议版本构造 V1 或 V2 非对称 Oracle Critic。"""
+    """按协议版本构造 V1、V2 或 V3 Pro 非对称 Oracle Critic。"""
+    if arch == "v3":
+        return OracleCriticNetV2(
+            in_channels=92 if in_channels is None else in_channels,
+            width=V3_WIDTH, conv_blocks=V3_CONV_BLOCKS, attn_layers=V3_ATTN_LAYERS, heads=V3_ATTN_HEADS,
+        )
     if arch == "v2":
         return OracleCriticNetV2(in_channels=80 if in_channels is None else in_channels)
     return OracleCriticNet()

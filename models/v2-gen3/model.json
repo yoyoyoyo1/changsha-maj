@@ -24,33 +24,33 @@
   "teacher": "ppo-selfplay-v2",
   "arch": "v2",
   "smoke": false,
-  "epoch": 72,
+  "epoch": 405,
   "evalVsGen0": {
     "rounds": 256,
-    "meanNet": 1.1758,
-    "ci95": 2.8406,
-    "winRate": 0.2461,
+    "meanNet": 0.3594,
+    "ci95": 0.6056,
+    "winRate": 0.2539,
     "dahuRate": 0.0664,
-    "dealInRate": 0.1211,
-    "drawRate": 0.0508
+    "dealInRate": 0.1016,
+    "drawRate": 0.0586
   },
   "evalVsAnchor1v3": {
     "rounds": 256,
-    "meanNet": -0.125,
-    "ci95": 2.2498,
-    "winRate": 0.2422,
-    "dahuRate": 0.0586,
-    "dealInRate": 0.1172,
-    "drawRate": 0.0312
+    "meanNet": 0.293,
+    "ci95": 0.7022,
+    "winRate": 0.25,
+    "dahuRate": 0.0547,
+    "dealInRate": 0.0898,
+    "drawRate": 0.0352
   },
   "evalVsAnchor3v1": {
     "rounds": 256,
-    "meanNet": -0.0273,
-    "ci95": 0.6082,
-    "winRate": 0.2396,
-    "dahuRate": 0.0352,
-    "dealInRate": 0.1237,
-    "drawRate": 0.0273
+    "meanNet": 0.0951,
+    "ci95": 0.2306,
+    "winRate": 0.2461,
+    "dahuRate": 0.0781,
+    "dealInRate": 0.1263,
+    "drawRate": 0.0352
   },
   "embeddingSize": 128,
   "inputs": [
@@ -63,7 +63,7 @@
     "embedding"
   ],
   "opset": 17,
-  "sha256": "fd1fc2d9cdf96603d2ad1aeda19eaac2648eee49fe6e03df7ea8377e6165224d",
+  "sha256": "755b2ee7784aac7d1e464e3f70227b3fd80716214fa43b76b8869d6d2235717f",
   "verifiedBatchSizes": [
     1,
     16

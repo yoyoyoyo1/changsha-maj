@@ -3,8 +3,10 @@ import { chooseGen0 } from '../../src/mahjong-core/ai/gen0.ts';
 import { ACTION_COUNT, RuleAdapter, decodeAction } from '../../src/mahjong-core/engine/RuleAdapter.ts';
 import { auditState, type OracleState } from '../../src/mahjong-core/engine/state.ts';
 import {
-  CHANNELS, CHANNELS_V2, PUBLIC_BYTES, PUBLIC_BYTES_V2,
-  packPublic, packPublicV2, unpackPublic, unpackPublicV2,
+  CHANNELS, CHANNELS_V2, CHANNELS_V3,
+  PUBLIC_BYTES, PUBLIC_BYTES_V2, PUBLIC_BYTES_V3,
+  packPublic, packPublicV2, packPublicV3,
+  unpackPublic, unpackPublicV2, unpackPublicV3,
   type PlayerView,
 } from '../../src/mahjong-core/features/encoder.ts';
 import { loadOrBuildSuitTable } from '../../src/mahjong-core/inference/nodePolicy.ts';
@@ -22,7 +24,7 @@ type BirdOption = 0 | 2 | 4 | 6;
 interface ResetConfig {
   numEnvs: number;
   seed: number;
-  featureVersion?: 1 | 2;
+  featureVersion?: 1 | 2 | 3;
   birdCount?: BirdOption;
   birdCounts?: BirdOption[];
   autoReset?: boolean;
@@ -168,12 +170,13 @@ class BridgeSession {
   private envs: EnvSlot[] = [];
   private pending: PendingQuery[] = [];
   private autoReset = true;
-  private featureVersion: 1 | 2 = 1;
+  private featureVersion: 1 | 2 | 3 = 1;
   private birdCounts: BirdOption[] = [4];
   private nextSeed = 20261223;
   private nextDealIndex = 0;
   private readonly rowScratchV1 = new Uint8Array(PUBLIC_BYTES);
   private readonly rowScratchV2 = new Uint8Array(PUBLIC_BYTES_V2);
+  private readonly rowScratchV3 = new Uint8Array(PUBLIC_BYTES_V3);
 
   constructor(table: SuitTable) {
     this.table = table;
@@ -186,7 +189,7 @@ class BridgeSession {
   reset(cfg: ResetConfig): Buffer {
     assert.ok(Number.isInteger(cfg.numEnvs) && cfg.numEnvs >= 1 && cfg.numEnvs <= 1024, 'numEnvs 越界');
     this.autoReset = cfg.autoReset ?? true;
-    this.featureVersion = cfg.featureVersion === 2 ? 2 : 1;
+    this.featureVersion = cfg.featureVersion === 3 ? 3 : cfg.featureVersion === 2 ? 2 : 1;
     this.birdCounts = cfg.birdCounts?.length ? cfg.birdCounts : [cfg.birdCount ?? 4];
     this.nextSeed = cfg.seed >>> 0;
     this.nextDealIndex = 0;
@@ -311,7 +314,7 @@ class BridgeSession {
   private packResponse(queries: PendingQuery[], finished: FinishedRound[], stepTotal: number): Buffer {
     const M = queries.length;
     const F = finished.length;
-    const ch = this.featureVersion === 2 ? CHANNELS_V2 : CHANNELS;
+    const ch = this.featureVersion === 3 ? CHANNELS_V3 : this.featureVersion === 2 ? CHANNELS_V2 : CHANNELS;
     const headerBytes = 16;
     const finishedBytes = F * 64; // 16 int32 per finished round
     const metaBytes = M * 16;
@@ -363,7 +366,12 @@ class BridgeSession {
 
     for (let i = 0; i < M; i++) {
       const q = queries[i];
-      if (this.featureVersion === 2) {
+      if (this.featureVersion === 3) {
+        packPublicV3(q.view, this.table, this.rowScratchV3);
+        const unpacked = unpackPublicV3(this.rowScratchV3);
+        features.set(unpacked.features, i * ch * 27);
+        masks.set(unpacked.legal_action_mask, i * ACTION_COUNT);
+      } else if (this.featureVersion === 2) {
         packPublicV2(q.view, this.table, this.rowScratchV2);
         const unpacked = unpackPublicV2(this.rowScratchV2);
         features.set(unpacked.features, i * ch * 27);

@@ -54,13 +54,14 @@ export interface GameAIStatus {
 
 /** 各可选 AI 类别对应的模型目录映射。 */
 const PROFILE_MODEL_DIRS: Record<Exclude<AIProfileId, 'auto' | 'rule'>, string> = {
+  gen4: 'models/gen4',
+  'gen3.5': 'models/gen3.5',
   'v2-gen3': 'models/v2-gen3',
-  'v2-gen2': 'models/v2-gen2',
   gen1: 'models/gen1',
 };
 
-/** 优先加载终极 V2 PPO 模型，不存在时自动回落至 V1 Gen 1。 */
-const DEFAULT_MODEL_CANDIDATES = ['models/v2-gen3', 'models/v2-gen2', 'models/gen1'];
+/** 优先加载最新 V3 Gen 4 / Gen 3.5 模型，不存在时自动回落至 V2 Gen 3 / V1 Gen 1。 */
+const DEFAULT_MODEL_CANDIDATES = ['models/gen4', 'models/gen3.5', 'models/v2-gen3', 'models/gen1'];
 const ADVICE_TEMPERATURE = 1.6;
 
 function hasModelDirReady(dir: string): boolean {
@@ -95,8 +96,9 @@ export function policyMatchesProfile(policy: GameAIPolicy | null, profile: AIPro
   if (profile === 'auto') return true;
   const lowerPath = (policy.modelPath ?? '').replace(/\\/g, '/').toLowerCase();
   const lowerName = policy.name.toLowerCase();
+  if (profile === 'gen4') return lowerPath.includes('/gen4/') || lowerName.includes('gen4');
+  if (profile === 'gen3.5') return lowerPath.includes('/gen3.5/') || lowerName.includes('gen3.5');
   if (profile === 'v2-gen3') return lowerPath.includes('/v2-gen3/') || lowerName.includes('v2-gen3');
-  if (profile === 'v2-gen2') return lowerPath.includes('/v2-gen2/') || lowerName.includes('v2-gen2');
   if (profile === 'gen1') return lowerPath.includes('/gen1/') || lowerName.includes('gen1');
   return false;
 }
@@ -332,20 +334,25 @@ export async function analyzeRoundDecisions(
 /** 将 Node ONNX 策略包装为服务端 RoomManager 可注入的策略接口。 */
 export function wrapNodePolicy(handle: NodePolicyHandle, name?: string): GameAIPolicy {
   const lower = handle.modelPath.toLowerCase();
+  const isV3 = handle.info.featureVersion === 3;
   const isV2 = handle.info.featureVersion === 2;
   const inferredName =
     name ??
-    (lower.includes('v2-gen3')
-      ? 'v2-gen3-ppo'
-      : lower.includes('v2-gen2')
-        ? 'v2-gen2-ppo'
-        : isV2 && lower.includes('ppo')
-          ? 'v2-ppo-onnx'
-          : isV2
-            ? 'v2-sl-onnx'
-            : lower.includes('ppo')
-              ? 'ppo-onnx'
-              : 'gen1-onnx');
+    (lower.includes('gen4')
+      ? 'v3-gen4-ppo'
+      : lower.includes('gen3.5')
+        ? 'v3-gen3.5-ppo'
+        : lower.includes('v2-gen3')
+          ? 'v2-gen3-ppo'
+          : isV3
+            ? 'v3-ppo-onnx'
+            : isV2 && lower.includes('ppo')
+              ? 'v2-ppo-onnx'
+              : isV2
+                ? 'v2-sl-onnx'
+                : lower.includes('ppo')
+                  ? 'ppo-onnx'
+                  : 'gen1-onnx');
   return {
     name: inferredName,
     modelPath: handle.modelPath,

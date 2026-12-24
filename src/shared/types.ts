@@ -92,7 +92,7 @@ export type TauntId =
 
 export type MatchRoundLimit = 1 | 4 | 8 | 16;
 
-export type AIProfileId = 'auto' | 'v2-gen3' | 'v2-gen2' | 'gen1' | 'rule';
+export type AIProfileId = 'auto' | 'gen4' | 'gen3.5' | 'v2-gen3' | 'gen1' | 'rule';
 
 export interface AIProfileOption {
   id: AIProfileId;

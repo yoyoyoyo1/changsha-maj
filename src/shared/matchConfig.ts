@@ -5,8 +5,9 @@ export const DEFAULT_TOTAL_ROUNDS: MatchRoundLimit = 4;
 
 export const VALID_AI_PROFILES: readonly AIProfileId[] = [
   'auto',
+  'gen4',
+  'gen3.5',
   'v2-gen3',
-  'v2-gen2',
   'gen1',
   'rule',
 ] as const;
@@ -14,18 +15,25 @@ export const DEFAULT_AI_PROFILE: AIProfileId = 'auto';
 
 export const AI_PROFILE_CATALOG: readonly Omit<AIProfileOption, 'available' | 'isDefault'>[] = [
   {
-    id: 'v2-gen3',
-    label: 'V2 Gen 3 · 大师',
-    shortLabel: 'V2 Gen3',
-    description: '80通道 Conv+Transformer · 百万局 PPO 终极版',
+    id: 'gen4',
+    label: 'V3 Gen 4 · 雀圣',
+    shortLabel: 'Gen4',
+    description: '92通道 · 300万局跨代联赛终极版 PPO',
     badge: '终极',
   },
   {
-    id: 'v2-gen2',
-    label: 'V2 Gen 2 · 高手',
-    shortLabel: 'V2 Gen2',
-    description: '80通道 Conv+Transformer · 25万局 PPO 自博弈',
-    badge: 'PPO',
+    id: 'gen3.5',
+    label: 'V3 Gen 3.5 · 雀豪',
+    shortLabel: 'Gen3.5',
+    description: '92通道全求人/将将胡/动态七对/筋壁 · 117万局 PPO',
+    badge: 'V3',
+  },
+  {
+    id: 'v2-gen3',
+    label: 'V2 Gen 3 · 大师',
+    shortLabel: 'Gen3',
+    description: '80通道 · 120万局 PPO 铁壁防守派',
+    badge: '防守',
   },
   {
     id: 'gen1',
@@ -44,7 +52,14 @@ export const AI_PROFILE_CATALOG: readonly Omit<AIProfileOption, 'available' | 'i
 ] as const;
 
 export function normalizeAIProfile(raw: unknown): AIProfileId {
-  if (raw === 'auto' || raw === 'v2-gen3' || raw === 'v2-gen2' || raw === 'gen1' || raw === 'rule') {
+  if (
+    raw === 'auto' ||
+    raw === 'gen4' ||
+    raw === 'gen3.5' ||
+    raw === 'v2-gen3' ||
+    raw === 'gen1' ||
+    raw === 'rule'
+  ) {
     return raw;
   }
   return DEFAULT_AI_PROFILE;

@@ -337,6 +337,11 @@ export function evaluateTileDanger(
     }
 
     let oppThreat = 0.14 + opp.melds.length * 0.24;
+    if (opp.melds.length >= 3) {
+      // 3 副露以上高度警戒全求人/大胡听牌
+      oppThreat += 0.55;
+      highThreatPresent = true;
+    }
     if (opp.isKaiShaiLocked) {
       oppThreat = Math.max(oppThreat * 1.5, 1.45);
       highThreatPresent = true;
@@ -676,16 +681,25 @@ export function chooseAIReaction(obs: AIObservation, react: PendingReaction): AI
     const nearQiDui = before.detail.qiDui <= 1 && obs.melds.length === 0;
     const enteringTing = before.shanten > 0 && discardChoice.shanten === 0;
     const reducingShanten = discardChoice.shanten < before.shanten;
+    const chasingJiangJiangPeng258 =
+      is258(tile) &&
+      obs.melds.every((m) => m.tiles.every(is258)) &&
+      before.detail.jiangJiang <= 5;
     const bigHuAdvance =
-      discardChoice.score > before.totalScore + 85 && discardChoice.shanten <= before.shanten;
+      (discardChoice.score > before.totalScore + 85 && discardChoice.shanten <= before.shanten) ||
+      chasingJiangJiangPeng258;
     // 已经听牌且非大胡提升，避免碰牌破坏好听口
     const breakGoodTing =
       before.shanten === 0 &&
       before.ukeireCount >= 3 &&
+      !chasingJiangJiangPeng258 &&
       discardChoice.score <= before.totalScore + 60;
 
-    // 防止门清七小对或平庸牌毫无意义降速度碰牌
-    const pengBonus = profile.meldEagerness * 18;
+    // 防止门清七小对或平庸牌毫无意义降速度碰牌；追将将胡时积极碰 258 提速
+    const jjPengBonus = chasingJiangJiangPeng258
+      ? (before.detail.jiangJiang <= 2 ? 150 : before.detail.jiangJiang <= 3 ? 115 : 80) * profile.bigHuWeight
+      : 0;
+    const pengBonus = profile.meldEagerness * 18 + jjPengBonus;
     const pengNet = discardChoice.score + pengBonus;
 
     if (
@@ -732,11 +746,19 @@ export function chooseAIReaction(obs: AIObservation, react: PendingReaction): AI
         });
 
         const improvesShanten = postChi.shanten < before.shanten;
-        const chiNet = postChi.score + profile.meldEagerness * 12;
+        const isQuanQiuRen = nextMelds.length === 4 && postChi.shanten === 0;
+        const upgradesTing =
+          before.shanten === 0 &&
+          postChi.shanten === 0 &&
+          (isQuanQiuRen ||
+            postChi.score > before.totalScore + 110 ||
+            (before.ukeireCount <= 2 && postChi.ukeireCount >= before.ukeireCount + 3));
+        const quanQiuBonus = isQuanQiuRen ? (obs.kamoMode ? 220 : 140) : 0;
+        const chiNet = postChi.score + profile.meldEagerness * 12 + quanQiuBonus;
         if (
-          improvesShanten &&
-          (!alreadyGoodTing || chiNet > before.totalScore + 180) &&
-          chiNet > bestScore + 28
+          (improvesShanten || upgradesTing) &&
+          (!alreadyGoodTing || isQuanQiuRen || chiNet > before.totalScore + 140) &&
+          chiNet > bestScore + 24
         ) {
           bestScore = chiNet;
           bestAction = { action: 'chi', chiPair: pair, complexity: complexity + 2 };

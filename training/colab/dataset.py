@@ -22,11 +22,11 @@ def require(condition, message):
 
 
 def read_manifest(root):
-    """核对版本、尺寸与整局切分，同时兼容 V1 (64ch/384B) 与 V2 (80ch/672B)。"""
+    """核对版本、尺寸与整局切分，同时兼容 V1 (64ch/384B)、V2 (80ch/672B) 与 V3 (92ch/996B)。"""
     meta = json.loads((Path(root) / "manifest.json").read_text(encoding="utf-8"))
     keys = ("featureVersion", "actionVersion", "channels", "tiles", "actionCount", "rowBytes")
     spec = [meta[k] for k in keys]
-    require(spec in ([1, 1, 64, 27, 171, 384], [2, 1, 80, 27, 171, 672]), f"数据版本或维度不匹配: {spec}")
+    require(spec in ([1, 1, 64, 27, 171, 384], [2, 1, 80, 27, 171, 672], [3, 1, 92, 27, 171, 996]), f"数据版本或维度不匹配: {spec}")
     require(meta["actionIds"] == ACTION_IDS, "动作编号不匹配")
     require(meta["phases"] == ["qishou", "discard", "react", "haidi"], "阶段定义不匹配")
     require(0 < meta["trainGames"] < meta["games"], "训练集或验证集为空")
@@ -56,11 +56,12 @@ def read_shard(root, item, width=384, verify=False):
 
 
 def unpack(rows):
-    """只从第 12 字节起解码公开输入，按行宽自动解码 V1 (384B/64ch) 或 V2 (672B/80ch)。"""
+    """只从第 12 字节起解码公开输入，按行宽自动解码 V1 (384B/64ch)、V2 (672B/80ch) 或 V3 (996B/92ch)。"""
     size, width = rows.shape
-    is_v2 = width == 672
-    require(width in (384, 672), f"公开记录长度异常: {width}")
-    channels = 80 if is_v2 else 64
+    is_v3 = width == 996
+    is_v2 = width in (672, 996)
+    require(width in (384, 672, 996), f"公开记录长度异常: {width}")
+    channels = 92 if is_v3 else (80 if is_v2 else 64)
     mask = np.unpackbits(rows[:, 12:34], axis=1, bitorder="little", count=171)
     x = np.empty((size, channels, 27), dtype=np.float32)
     planes = rows[:, 60:384].reshape(-1, 12, 27)
@@ -121,6 +122,11 @@ def unpack(rows):
         locked = (rows[:, 45:48] > 0)[:, :, None]
         any_locked = locked.any(axis=1)
         x[:, 79] = (any_locked & ((~locked) | opp_has).all(axis=1)).astype(np.float32)
+
+    if is_v3:
+        v3 = rows[:, 672:996].reshape(-1, 12, 27)
+        scales = np.array([255.0, 255.0, 14.0, 108.0, 255.0, 255.0, 255.0, 255.0, 255.0, 255.0, 255.0, 255.0], dtype=np.float32)[None, :, None]
+        x[:, 80:92] = v3 / scales
 
     action = rows[:, 6].astype(np.int64)
     delta = rows[:, 8:12].view("<i4").reshape(-1).astype(np.float32)

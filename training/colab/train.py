@@ -48,8 +48,10 @@ def run_epoch(args, meta, epoch, model, critic, device, optimizer, critic_opt, s
     model.train(train)
     if critic is not None:
         critic.train(train)
-    loader = DataLoader(ShardBatches(args, meta, split, epoch), batch_size=None,
-                        num_workers=args.workers, pin_memory=gpu)
+    loader_kwargs = dict(batch_size=None, num_workers=args.workers, pin_memory=gpu)
+    if args.workers > 0:
+        loader_kwargs["prefetch_factor"] = 4
+    loader = DataLoader(ShardBatches(args, meta, split, epoch), **loader_kwargs)
     sums = torch.zeros(10, dtype=torch.float64, device=device)
     start = perf_counter()
     count = 0
@@ -149,7 +151,7 @@ def main():
     parser.add_argument("--label-smoothing", type=float, default=0.0)
     parser.add_argument("--value-weight", type=float, default=0.25)
     parser.add_argument("--init-from", type=Path, default=None)
-    parser.add_argument("--arch", choices=("auto", "v1", "v2"), default="auto", help="网络骨干：auto 按数据版本自动选 V1/V2")
+    parser.add_argument("--arch", choices=("auto", "v1", "v2", "v3"), default="auto", help="网络骨干：auto 按数据版本自动选 V1/V2/V3")
     parser.add_argument("--oracle", action="store_true", help="同时训练非对称 Oracle Critic，供 PPO 热启动")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--smoke", action="store_true")
@@ -165,7 +167,7 @@ def main():
     require(args.resume or args.export_only or args.smoke or not (last.exists() or best.exists()),
             "输出目录已有权重，使用 --resume 或选择新目录")
     meta = read_manifest(root)
-    arch = ("v2" if meta["featureVersion"] == 2 else "v1") if args.arch == "auto" else args.arch
+    arch = ("v3" if meta["featureVersion"] == 3 else ("v2" if meta["featureVersion"] == 2 else "v1")) if args.arch == "auto" else args.arch
     if args.oracle:
         require((root / "oracle.json").exists(), "开启 --oracle 需要目录内包含 oracle.json 与 oracle 分片")
     identity = dict(manifestSHA256=hashlib.sha256((root / "manifest.json").read_bytes()).hexdigest(),
@@ -174,6 +176,10 @@ def main():
         verify_dataset(root, oracle=args.oracle)
     torch.manual_seed(20261223)
     device = torch.device("cuda" if torch.cuda.is_available() and not args.export_only else "cpu")
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+        if hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision("high")
     model = build_actor(arch, in_channels=meta["channels"]).to(device)
     critic = build_critic(arch, in_channels=meta["channels"]).to(device) if args.oracle else None
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.0001)
@@ -247,7 +253,7 @@ def main():
     model.load_state_dict(saved["model"])
     export_checked(model, root, meta, out, dict(**identity, epoch=saved["epoch"], valid=saved["valid"],
                                                 hasOracleCritic="critic" in saved),
-                   filename="Model_V2_SL.onnx" if arch == "v2" else "Model_Weak.onnx")
+                   filename="Model_V3_SL.onnx" if meta["featureVersion"] == 3 else ("Model_V2_SL.onnx" if arch == "v2" else "Model_Weak.onnx"))
 
 
 if __name__ == "__main__":

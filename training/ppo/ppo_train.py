@@ -83,16 +83,18 @@ def build_env_modes(num_envs: int, self_play_ratio: float, pool_ratio: float):
 
 
 class PFSPPool:
-    """Prioritized Fictitious Self-Play：按对当前模型的压制力动态抽样历史对手，自动降低菜鸟权重。"""
+    """Prioritized Fictitious Self-Play：支持跨版本对手（64ch Gen1 / 80ch Gen2-3 / 88ch Gen4）按压制力动态抽样。"""
 
     def __init__(self, max_size: int = 8, temp: float = 2.0):
         self.max_size = max(2, max_size)
         self.temp = max(0.2, temp)
         self.entries: list[dict] = []
 
-    def add(self, name: str, state_dict: dict, pinned: bool = False):
+    def add(self, name: str, state_dict: dict, arch: str, in_channels: int, pinned: bool = False):
         cpu_sd = {k: v.detach().cpu().clone() for k, v in state_dict.items()}
-        self.entries.append(dict(name=name, state=cpu_sd, ema_net=0.0, rounds=0, pinned=pinned))
+        self.entries.append(
+            dict(name=name, state=cpu_sd, arch=arch, in_channels=int(in_channels), ema_net=0.0, rounds=0, pinned=pinned)
+        )
         if len(self.entries) > self.max_size:
             # 淘汰最容易被当前模型打爆（ema_net 最高）的非固定旧快照
             evict_idx = max(
@@ -139,7 +141,8 @@ class TrajectoryStore:
         self.round_stats = dict(
             rounds=0, learner_net=0.0, pool_rounds=0, pool_learner_net=0.0,
             wins=0, dahu=0, deal_ins=0, draws=0,
-            total_free=0, kai_shai=0, gang=0, meld=0,
+            total_free=0, kai_shai=0, gang=0, meld=0, chi=0, peng=0,
+            haidi_opps=0, haidi_draw=0,
         )
 
     def add_step(self, env_id: int, seat: int, obs, mask, oracle, action: int, logp: float, value: float, forced: int):
@@ -155,6 +158,14 @@ class TrajectoryStore:
                 self.round_stats["gang"] += 1
             elif 162 <= action <= 165:
                 self.round_stats["meld"] += 1
+                if action <= 164:
+                    self.round_stats["chi"] += 1
+                else:
+                    self.round_stats["peng"] += 1
+            if mask[170] > 0.5 and mask[168] > 0.5:
+                self.round_stats["haidi_opps"] += 1
+                if action == 170:
+                    self.round_stats["haidi_draw"] += 1
 
     def finish_round(self, row: np.ndarray, modes: list[list[int]]):
         env_id = int(row[0])
@@ -305,7 +316,8 @@ def evaluate_mirror(
                 idx = np.flatnonzero(roles == role_id)
                 if len(idx) == 0 or net is None:
                     continue
-                x = torch.from_numpy(step.features[idx]).to(device)
+                net_in_ch = int(net.body[0].weight.shape[1])
+                x = torch.from_numpy(step.features[idx][:, :net_in_ch, :]).to(device)
                 m = torch.from_numpy(step.masks[idx]).to(device)
                 with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
                     logits, _, _ = net(x, m)
@@ -338,9 +350,15 @@ def save_atomic(path: Path, data):
     tmp.replace(path)
 
 
+def channels_for_version(feature_version: int) -> int:
+    if feature_version == 3:
+        return 92
+    return 80 if feature_version == 2 else 64
+
+
 def export_ppo_onnx(actor, out: Path, feature_version: int, info: dict, sample_obs, sample_mask):
-    """按 V1/V2 协议导出 Model_PPO.onnx + model.json，确保服务端与本地 arena.ts 无缝加载。"""
-    channels = 80 if feature_version == 2 else 64
+    """按 V1/V2/V3 协议导出 Model_PPO.onnx + model.json，确保服务端与本地 arena.ts 无缝加载。"""
+    channels = channels_for_version(feature_version)
     meta = dict(
         featureVersion=feature_version,
         actionVersion=1,
@@ -365,11 +383,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", type=Path, default=Path("."))
     parser.add_argument("--init-from", type=Path, required=True, help="初始监督/上代 PPO 权重 best.pt")
-    parser.add_argument("--extra-opponents", type=Path, nargs="*", default=[], help="可选常驻历史对手权重列表（防遗忘）")
+    parser.add_argument("--extra-opponents", type=Path, nargs="*", default=[], help="常驻历史对手权重列表（支持跨版本 64/80/88ch，如 Gen3/Gen2/Gen1）")
+    parser.add_argument("--benchmark-opponent", type=Path, default=None, help="可选强基准对手（如 Gen3 best_ppo.pt），每次评估自动执行 1v3/3v1 镜像对抗")
     parser.add_argument("--out", type=Path, default=Path("runs/ppo"))
     parser.add_argument("--table", type=Path, default=None, help="可选 suit-v1.bin 缓存路径")
-    parser.add_argument("--arch", choices=("auto", "v1", "v2"), default="auto")
-    parser.add_argument("--feature-version", type=int, choices=(0, 1, 2), default=0, help="0=从初始权重自动检测")
+    parser.add_argument("--arch", choices=("auto", "v1", "v2", "v3"), default="auto")
+    parser.add_argument("--feature-version", type=int, choices=(0, 1, 2, 3), default=0, help="0=从初始权重自动检测")
     parser.add_argument("--env-workers", type=int, default=0, help="并发 Node.js 进程数（0=自动按 CPU 核心数分配）")
     parser.add_argument("--updates", type=int, default=400)
     parser.add_argument("--critic-warmup", type=int, default=8, help="前 N 轮冻结 Actor 仅预热 Oracle Critic")
@@ -383,6 +402,8 @@ def main():
     parser.add_argument("--schedule", choices=("cosine", "constant"), default="cosine")
     parser.add_argument("--clip-eps", type=float, default=0.2)
     parser.add_argument("--ent-coef", type=float, default=0.01)
+    parser.add_argument("--ent-min-coef", type=float, default=0.0, help="<=0 时保持固定 ent-coef；>0 时按 Cosine 衰减至该值")
+    parser.add_argument("--react-ent-mult", type=float, default=1.0, help="吃碰杠/海底/开骰等非出牌决策的额外探索熵倍率（Gen 4 推荐 2.5）")
     parser.add_argument("--kl-coef", type=float, default=0.03, help="初始 KL 锚定系数")
     parser.add_argument("--kl-min-coef", type=float, default=0.01, help="后期衰减后的 KL 锚定系数")
     parser.add_argument("--vf-coef", type=float, default=0.5)
@@ -438,11 +459,14 @@ def main():
     init_ckpt = torch.load(args.init_from, map_location="cpu", weights_only=True)
     require("model" in init_ckpt, "初始权重缺少 model 键")
 
-    # 自动识别 V1 (64ch) 或 V2 (80ch Conv+Transformer)
+    # 自动识别 V1 (64ch)、V2 (80ch, W=192) 或 V3 Pro (92ch, W=256)
     in_ch = int(init_ckpt["model"]["body.0.weight"].shape[1])
-    feature_version = args.feature_version if args.feature_version > 0 else init_ckpt.get("featureVersion", 2 if in_ch == 80 else 1)
-    arch = init_ckpt.get("arch", "v2" if feature_version == 2 else "v1") if args.arch == "auto" else args.arch
-    channels = 80 if feature_version == 2 else 64
+    out_w = int(init_ckpt["model"]["body.0.weight"].shape[0])
+    inferred_fv = 3 if in_ch == 92 else (2 if in_ch == 80 else 1)
+    inferred_arch = "v3" if out_w >= 256 else ("v2" if out_w >= 192 or any(k.startswith("transformer.") for k in init_ckpt["model"]) else "v1")
+    feature_version = args.feature_version if args.feature_version > 0 else init_ckpt.get("featureVersion", inferred_fv)
+    arch = init_ckpt.get("arch", inferred_arch) if args.arch == "auto" else args.arch
+    channels = channels_for_version(feature_version)
     require(in_ch == channels, f"初始权重通道数({in_ch})与 featureVersion={feature_version}({channels})不符")
 
     actor = build_actor(arch, in_channels=channels).to(device)
@@ -470,17 +494,61 @@ def main():
     critic_opt = torch.optim.AdamW(critic.parameters(), lr=args.critic_lr, weight_decay=1e-4)
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
 
+    def infer_ckpt_spec(ckpt_dict: dict) -> tuple[str, int]:
+        sd = ckpt_dict["model"]
+        ch = int(sd["body.0.weight"].shape[1])
+        width = int(sd["body.0.weight"].shape[0])
+        if ckpt_dict.get("arch") in ("v1", "v2", "v3"):
+            inferred_arch = ckpt_dict["arch"]
+        elif width >= 256:
+            inferred_arch = "v3"
+        elif width >= 192 or any(k.startswith("transformer.") for k in sd):
+            inferred_arch = "v2"
+        else:
+            inferred_arch = "v1"
+        return inferred_arch, ch
+
     pfsp = PFSPPool(max_size=args.pool_size, temp=args.pfsp_temp)
-    pfsp.add("anchor", ref_actor.state_dict(), pinned=True)
+    pfsp.add("anchor", ref_actor.state_dict(), arch=arch, in_channels=channels, pinned=True)
     for extra_path in args.extra_opponents:
         if extra_path.is_file():
             ec = torch.load(extra_path, map_location="cpu", weights_only=True)
-            if "model" in ec and int(ec["model"]["body.0.weight"].shape[1]) == channels:
-                pfsp.add(extra_path.stem, ec["model"], pinned=True)
-                print(f"[PPO] 已加入常驻历史对手: {extra_path}", flush=True)
+            if "model" in ec:
+                ec_arch, ec_ch = infer_ckpt_spec(ec)
+                if ec_ch <= channels:
+                    label = extra_path.parent.name + "_" + extra_path.stem
+                    pfsp.add(label, ec["model"], arch=ec_arch, in_channels=ec_ch, pinned=True)
+                    print(f"[PPO] 已加入跨代常驻对手: {label} ({ec_arch}, {ec_ch}ch <- {extra_path})", flush=True)
+                else:
+                    print(f"[PPO] 跳过更高维度对手 {extra_path} ({ec_ch}ch > {channels}ch)", flush=True)
 
-    opp_net = build_actor(arch, in_channels=channels).to(device).eval()
-    opp_net.load_state_dict(pfsp.entries[0]["state"])
+    bench_net = None
+    bench_name = ""
+    if args.benchmark_opponent is not None and args.benchmark_opponent.is_file():
+        bc = torch.load(args.benchmark_opponent, map_location="cpu", weights_only=True)
+        if "model" in bc:
+            b_arch, b_ch = infer_ckpt_spec(bc)
+            if b_ch <= channels:
+                bench_net = build_actor(b_arch, in_channels=b_ch).to(device).eval()
+                bench_net.load_state_dict(bc["model"])
+                for p in bench_net.parameters():
+                    p.requires_grad_(False)
+                bench_name = args.benchmark_opponent.parent.name + "_" + args.benchmark_opponent.stem
+                print(f"[PPO] 已加载强基准镜像对手: {bench_name} ({b_arch}, {b_ch}ch)", flush=True)
+
+    opp_nets: dict[tuple[str, int], torch.nn.Module] = {
+        (arch, channels): build_actor(arch, in_channels=channels).to(device).eval()
+    }
+
+    def get_opp_net(entry: dict) -> tuple[torch.nn.Module, int]:
+        e_arch = entry.get("arch", arch)
+        e_ch = int(entry.get("in_channels", channels))
+        key = (e_arch, e_ch)
+        if key not in opp_nets:
+            opp_nets[key] = build_actor(e_arch, in_channels=e_ch).to(device).eval()
+        net = opp_nets[key]
+        net.load_state_dict(entry["state"])
+        return net, e_ch
 
     start_update = 1
     best_eval_score = -1e9
@@ -526,8 +594,9 @@ def main():
             actor.eval()
             critic.eval()
             opp_idx = pfsp.sample()
-            opp_name = pfsp.entries[opp_idx]["name"]
-            opp_net.load_state_dict(pfsp.entries[opp_idx]["state"])
+            opp_entry = pfsp.entries[opp_idx]
+            opp_name = opp_entry["name"]
+            cur_opp_net, cur_opp_ch = get_opp_net(opp_entry)
             sim_steps = 0
 
             with torch.no_grad():
@@ -561,10 +630,10 @@ def main():
 
                     o_idx = np.flatnonzero(roles == 1)
                     if len(o_idx) > 0:
-                        ox = torch.from_numpy(step.features[o_idx]).to(device)
+                        ox = torch.from_numpy(step.features[o_idx][:, :cur_opp_ch, :]).to(device)
                         om = torch.from_numpy(step.masks[o_idx]).to(device)
                         with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
-                            ologits, _, _ = opp_net(ox, om)
+                            ologits, _, _ = cur_opp_net(ox, om)
                         oact, _ = sample_masked(ologits, om, temperature=1.0, greedy=False)
                         actions[o_idx] = oact.cpu().numpy()
 
@@ -603,6 +672,7 @@ def main():
                 cur_actor_lr = 0.0
                 cur_critic_lr = args.critic_lr
                 cur_kl_coef = args.kl_coef
+                cur_ent_coef = args.ent_coef
                 actor.eval()
             else:
                 ppo_step = update - args.critic_warmup
@@ -610,6 +680,11 @@ def main():
                 cur_actor_lr = ppo_cosine(ppo_step, ppo_total, args.lr, args.lr * args.min_lr_ratio, args.schedule, actor_warm)
                 cur_critic_lr = ppo_cosine(ppo_step, ppo_total, args.critic_lr, args.critic_lr * args.min_lr_ratio, args.schedule, 0)
                 cur_kl_coef = ppo_cosine(ppo_step, ppo_total, args.kl_coef, args.kl_min_coef, args.schedule, 0)
+                cur_ent_coef = (
+                    ppo_cosine(ppo_step, ppo_total, args.ent_coef, args.ent_min_coef, args.schedule, 0)
+                    if args.ent_min_coef > 0.0
+                    else args.ent_coef
+                )
                 actor.train()
 
             for pg in actor_opt.param_groups:
@@ -675,11 +750,18 @@ def main():
 
                     entropy = -(probs * logp.clamp(min=-30.0) * bm).sum(dim=-1)
                     ent_mean = (entropy * free_f).sum() / free_denom
+                    if args.react_ent_mult > 1.0:
+                        # ch 37 为 discard 阶段标志，ch 63 为可开骰标志：放大非出牌与开骰分支探索，打破全求人/海底/开骰死锁
+                        special_f = ((bx[:, 37, 0] < 0.5) | (bx[:, 63, 0] > 0.5)).float()
+                        ent_weight = 1.0 + (args.react_ent_mult - 1.0) * special_f
+                        ent_obj = (entropy * ent_weight * free_f).sum() / free_denom
+                    else:
+                        ent_obj = ent_mean
                     kl_sl = (probs * (logp - bref_lp).clamp(-30.0, 30.0) * bm).sum(dim=-1)
                     kl_mean = (kl_sl * free_f).sum() / free_denom
 
                     pub_v_loss = ((pub_val[:, 0] - btscore) / SCORE_SCALE).square().mean()
-                    actor_loss = policy_loss - args.ent_coef * ent_mean + cur_kl_coef * kl_mean + 0.1 * pub_v_loss
+                    actor_loss = policy_loss - cur_ent_coef * ent_obj + cur_kl_coef * kl_mean + 0.1 * pub_v_loss
 
                     v_clipped = bold_v + (c_val - bold_v).clamp(-args.clip_eps, args.clip_eps)
                     v_loss = 0.5 * torch.maximum((c_val - bret).square(), (v_clipped - bret).square()).mean()
@@ -731,13 +813,16 @@ def main():
                 kaiShaiRate=round(rstats["kai_shai"] / free_tot, 4),
                 gangRate=round(rstats["gang"] / free_tot, 4),
                 meldRate=round(rstats["meld"] / free_tot, 4),
+                chiRate=round(rstats["chi"] / free_tot, 4),
+                pengRate=round(rstats["peng"] / free_tot, 4),
+                haidiDrawRate=round(rstats["haidi_draw"] / max(1, rstats["haidi_opps"]), 4) if rstats["haidi_opps"] else 0.0,
             )
 
             should_eval = (not is_warmup) and (
                 (update - args.critic_warmup) % args.eval_interval == 0 or update == args.updates
             )
             if should_eval:
-                pfsp.add(f"u{update}", actor.state_dict(), pinned=False)
+                pfsp.add(f"u{update}", actor.state_dict(), arch=arch, in_channels=channels, pinned=False)
                 vs_gen0, s_obs, s_mask = evaluate_mirror(
                     eval_env, actor, None, device, feature_version,
                     deals=args.eval_deals, first_seed=31000000, learner_seats_per_table=1, bird_counts=bird_counts,
@@ -755,11 +840,32 @@ def main():
                 rec["evalVsAnchor1v3"] = vs_anchor_1v3
                 rec["evalVsAnchor3v1"] = vs_anchor_3v1
                 rec["mirrorAnchorNet"] = round(mirror_net, 4)
+
+                bench_mirror = None
+                if bench_net is not None:
+                    vs_b_1v3, _, _ = evaluate_mirror(
+                        eval_env, actor, bench_net, device, feature_version,
+                        deals=args.eval_deals, first_seed=34000000, learner_seats_per_table=1, bird_counts=bird_counts,
+                    )
+                    vs_b_3v1, _, _ = evaluate_mirror(
+                        eval_env, actor, bench_net, device, feature_version,
+                        deals=args.eval_deals, first_seed=35000000, learner_seats_per_table=3, bird_counts=bird_counts,
+                    )
+                    bench_mirror = 0.5 * (vs_b_1v3["meanNet"] + vs_b_3v1["meanNet"])
+                    rec["benchmarkName"] = bench_name
+                    rec["evalVsBench1v3"] = vs_b_1v3
+                    rec["evalVsBench3v1"] = vs_b_3v1
+                    rec["mirrorBenchNet"] = round(bench_mirror, 4)
+
                 rec["pfsp"] = pfsp.summary()
                 if s_obs is not None:
                     last_sample_obs, last_sample_mask = s_obs, s_mask
 
-                eval_score = 0.8 * mirror_net + 0.2 * vs_gen0["meanNet"]
+                eval_score = (
+                    0.5 * bench_mirror + 0.4 * mirror_net + 0.1 * vs_gen0["meanNet"]
+                    if bench_mirror is not None
+                    else 0.8 * mirror_net + 0.2 * vs_gen0["meanNet"]
+                )
                 if eval_score > best_eval_score:
                     best_eval_score = eval_score
                     best_state = dict(
@@ -776,6 +882,14 @@ def main():
                     )
                     save_atomic(best_pt, best_state)
                     if last_sample_obs is not None and last_sample_mask is not None:
+                        extra_meta = {}
+                        if bench_mirror is not None:
+                            extra_meta = dict(
+                                benchmarkName=bench_name,
+                                evalVsBench1v3=rec["evalVsBench1v3"],
+                                evalVsBench3v1=rec["evalVsBench3v1"],
+                                mirrorBenchNet=rec["mirrorBenchNet"],
+                            )
                         export_ppo_onnx(
                             copy.deepcopy(actor).cpu(),
                             args.out,
@@ -788,6 +902,7 @@ def main():
                                 evalVsGen0=vs_gen0,
                                 evalVsAnchor1v3=vs_anchor_1v3,
                                 evalVsAnchor3v1=vs_anchor_3v1,
+                                **extra_meta,
                             ),
                             last_sample_obs,
                             last_sample_mask,

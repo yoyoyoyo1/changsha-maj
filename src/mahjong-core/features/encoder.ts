@@ -1,5 +1,6 @@
-import { countTiles, is258 } from '../../shared/mahjongRules.ts';
+import { countTiles, is258, sortTiles } from '../../shared/mahjongRules.ts';
 import { evaluateTileDanger, getCatAIProfile, type AIObservation } from '../../shared/mahjongAI.ts';
+import type { Meld } from '../../shared/types.ts';
 import { knownTiles } from '../ai/gen0.ts';
 import { FastHand, countEffective } from '../lookup/fastHand.ts';
 import type { SuitTable } from '../lookup/suitTable.ts';
@@ -8,23 +9,29 @@ import { ACTION_COUNT, ACTION_ID, ACTION_SPACE_VERSION, type RuleAdapter } from 
 export type PlayerView = ReturnType<RuleAdapter['getPublicState']>;
 export const FEATURE_VERSION = 1;
 export const FEATURE_VERSION_V2 = 2;
+export const FEATURE_VERSION_V3 = 3;
 export const CHANNELS = 64;
 export const CHANNELS_V2 = 80;
+export const CHANNELS_V3 = 92;
 export const PUBLIC_BYTES = 384;
 export const PUBLIC_BYTES_V2 = 672;
+export const PUBLIC_BYTES_V3 = 996;
 export const MASK_BYTES = Math.ceil(ACTION_COUNT / 8);
 export const PHASES = ['qishou', 'discard', 'react', 'haidi'];
 const EMPTY = new Array<number>(27).fill(0);
+const V3_SCALES = [255, 255, 14, 108, 255, 255, 255, 255, 255, 255, 255, 255] as const;
 
 export function channelsForVersion(version: number): number {
   if (version === FEATURE_VERSION) return CHANNELS;
   if (version === FEATURE_VERSION_V2) return CHANNELS_V2;
+  if (version === FEATURE_VERSION_V3) return CHANNELS_V3;
   throw new Error(`不支持的特征版本: ${version}`);
 }
 
 export function rowBytesForVersion(version: number): number {
   if (version === FEATURE_VERSION) return PUBLIC_BYTES;
   if (version === FEATURE_VERSION_V2) return PUBLIC_BYTES_V2;
+  if (version === FEATURE_VERSION_V3) return PUBLIC_BYTES_V3;
   throw new Error(`不支持的特征版本: ${version}`);
 }
 
@@ -228,7 +235,290 @@ export function unpackPublicV2(row: Uint8Array) {
   return { features, legal_action_mask: base.legal_action_mask };
 }
 
-/** 从玩家视角构建一个批次，按特征版本自动编码 64 通道 (V1) 或 80 通道 (V2)。 */
+/** 评估吃/碰后打出最优一张的向听、有效进张与大胡听牌（供 V3 响应阶段先验通道使用）。 */
+function bestPostReactionPrior(
+  table: SuitTable,
+  counts: number[],
+  nextMelds: Meld[],
+  known: number[],
+): { shanten: number; eff: number; isDaHuTing: boolean } {
+  const fast = new FastHand(table, nextMelds);
+  const isQuanQiuRen = nextMelds.length === 4;
+  let bestKey = -Infinity;
+  let best = { shanten: 8, eff: 0, isDaHuTing: false };
+  for (let t = 0; t < 27; t++) {
+    if (!counts[t]) continue;
+    counts[t]--;
+    const ev = fast.evaluate(counts);
+    counts[t]++;
+    const eff = countEffective(ev.mask, known).total;
+    const isDaHuTing = ev.shanten === 0 && (isQuanQiuRen || ev.big === 0);
+    const key = -ev.shanten * 1000 + eff * 20 + (isDaHuTing ? 160 : 0);
+    if (key > bestKey) {
+      bestKey = key;
+      best = { shanten: ev.shanten, eff, isDaHuTing };
+    }
+  }
+  return best;
+}
+
+/**
+ * V3 公开编码（888 字节 / 88 通道）：前 672 字节与 V2 完全一致，后 216 字节（8 × 27）追加：
+ * - v3[0] (ch 80): 对手大胡/3副露全求人/锁听高危牌图
+ * - v3[1] (ch 81): 全求人进度与单吊余张图（含 react 阶段吃碰直达全求人信号）
+ * - v3[2] (ch 82): 全阶段本家当前向听数（覆盖 react / haidi / discard / qishou）
+ * - v3[3] (ch 83): 全阶段本家当前有效进张/听口总余张
+ * - v3[4] (ch 84): react 阶段吃/碰/杠后的向听与进张净收益图
+ * - v3[5] (ch 85): 大胡跃迁图（react 升全求人/大胡；discard 直达大胡听牌）
+ * - v3[6] (ch 86): 海底安全性与开骰听口质量先验
+ * - v3[7] (ch 87): 残局高危防守紧急度 & 全高危对手绝对现物安全图
+ */
+export function packPublicV3(view: PlayerView, table: SuitTable, row: Uint8Array): void {
+  if (row.length !== PUBLIC_BYTES_V3) throw new Error('V3 公开样本长度不符');
+  row.fill(0);
+  packPublicV2(view, table, row.subarray(0, PUBLIC_BYTES_V2));
+
+  const v3 = row.subarray(PUBLIC_BYTES_V2);
+  const seat = view.seatIndex;
+  const me = view.players[seat];
+  const opponents = view.players.filter((p) => p.seatIndex !== seat);
+  const known = knownTiles(view);
+  const counts = countTiles(view.hand);
+  if (view.drawnTile !== null) counts[view.drawnTile]++;
+  const fast = new FastHand(table, me.melds);
+
+  // 全阶段本家当前向听与有效张（手牌为 3g+2 时取最优舍牌后状态）
+  let curShanten = 8;
+  let curEff = 0;
+  let curIsDaHu = false;
+  const fullLen = view.hand.length + (view.drawnTile !== null ? 1 : 0);
+  if (fullLen % 3 === 2) {
+    const bestCur = bestPostReactionPrior(table, counts, me.melds, known);
+    curShanten = bestCur.shanten;
+    curEff = bestCur.eff;
+    curIsDaHu = bestCur.isDaHuTing;
+  } else {
+    const ev = fast.evaluate(counts);
+    curShanten = ev.shanten;
+    curEff = countEffective(ev.mask, known).total;
+    curIsDaHu = ev.shanten === 0 && (ev.big === 0 || me.melds.length === 4);
+  }
+  const curShantenByte = Math.min(14, Math.max(1, curShanten + 1));
+  const curEffByte = Math.min(108, Math.max(0, curEff));
+  for (let t = 0; t < 27; t++) {
+    v3[2 * 27 + t] = curShantenByte;
+    v3[3 * 27 + t] = curEffByte;
+  }
+
+  // ch 80: 对手大胡/3副露/锁听高危牌图；ch 87: 残局防守紧急度 & 绝对现物安全图
+  const dangerousOpps = opponents.filter(
+    (p) => p.isKaiShaiLocked || p.melds.length >= 3 || (view.wallRemaining <= 16 && p.melds.length >= 2),
+  );
+  const urgency =
+    dangerousOpps.length > 0
+      ? Math.min(1, (view.wallRemaining <= 16 ? (17 - view.wallRemaining) / 16 : 0.25) * (0.65 + 0.35 * dangerousOpps.length))
+      : 0;
+  for (let t = 0; t < 27; t++) {
+    let threat = 0;
+    const suit = Math.floor(t / 9);
+    for (const opp of opponents) {
+      if (opp.discards.includes(t)) continue;
+      let w = 0;
+      if (opp.isKaiShaiLocked) w += 90;
+      if (opp.melds.length >= 3) w += 85;
+      if (opp.melds.length >= 2) {
+        const pub = opp.melds.filter((m) => m.type !== 'an_gang').flatMap((m) => m.tiles);
+        if (pub.length >= 6) {
+          const suits = new Set(pub.map((x) => Math.floor(x / 9)));
+          if (suits.size === 1 && suits.has(suit)) w += 80;
+          if (pub.every(is258) && is258(t)) w += 75;
+        }
+      }
+      threat += w;
+    }
+    v3[0 * 27 + t] = Math.min(255, threat);
+
+    if (dangerousOpps.length > 0) {
+      const safeAll = dangerousOpps.every((opp) => opp.discards.includes(t));
+      v3[7 * 27 + t] = safeAll
+        ? Math.min(255, Math.round(128 + urgency * 127))
+        : Math.max(0, Math.round(128 - urgency * 120));
+    }
+
+    // ch 88: 筋牌安全图（Suji）：对手打过同花色 r-3 或 r+3 时，r 边张/中张的两面放炮风险显著降低
+    const rank = t % 9;
+    let sujiScore = 0;
+    for (const opp of opponents) {
+      const hasLow = rank >= 3 && opp.discards.includes(t - 3);
+      const hasHigh = rank <= 5 && opp.discards.includes(t + 3);
+      if (rank <= 2) {
+        if (hasHigh) sujiScore += 85;
+      } else if (rank >= 6) {
+        if (hasLow) sujiScore += 85;
+      } else {
+        if (hasLow && hasHigh) sujiScore += 85;
+        else if (hasLow || hasHigh) sujiScore += 35;
+      }
+    }
+    v3[8 * 27 + t] = Math.min(255, sujiScore);
+
+    // ch 89: 壁牌断张安全图（No-Chance / One-Chance）：相邻中张已见 3~4 张时，外侧顺子被截断
+    let wallSafe = 0;
+    const baseSuit = suit * 9;
+    if (rank === 0 && known[baseSuit + 1] >= 3) wallSafe = known[baseSuit + 1] >= 4 ? 240 : 140;
+    else if (rank === 1 && known[baseSuit + 2] >= 3) wallSafe = known[baseSuit + 2] >= 4 ? 220 : 120;
+    else if (rank === 8 && known[baseSuit + 7] >= 3) wallSafe = known[baseSuit + 7] >= 4 ? 240 : 140;
+    else if (rank === 7 && known[baseSuit + 6] >= 3) wallSafe = known[baseSuit + 6] >= 4 ? 220 : 120;
+    else if (rank === 2 && known[baseSuit + 3] >= 4) wallSafe = 170;
+    else if (rank === 6 && known[baseSuit + 5] >= 4) wallSafe = 170;
+    v3[9 * 27 + t] = wallSafe;
+
+    // ch 90: 对手染手（清一色）& 258（将将胡）方向集中度（结合河牌稀缺度与副露）
+    let focusRisk = 0;
+    for (const opp of opponents) {
+      if (opp.discards.length >= 4) {
+        const suitDisc = opp.discards.filter((d) => Math.floor(d / 9) === suit).length;
+        if (suitDisc === 0) focusRisk += 55;
+        const non258Disc = opp.discards.filter((d) => !is258(d)).length;
+        if (is258(t) && non258Disc >= Math.max(4, opp.discards.length - 1)) focusRisk += 65;
+      }
+      if (opp.melds.length >= 1) {
+        const pub = opp.melds.filter((m) => m.type !== 'an_gang').flatMap((m) => m.tiles);
+        if (pub.length > 0 && pub.every((x) => Math.floor(x / 9) === suit)) focusRisk += 35 * opp.melds.length;
+        if (is258(t) && pub.length > 0 && pub.every(is258)) focusRisk += 40 * opp.melds.length;
+      }
+    }
+    v3[10 * 27 + t] = Math.min(255, focusRisk);
+
+    // ch 91: 余墙紧迫度 × 自身向听交互图（显式告知 Transformer 当前巡目攻守阶段）
+    const wallProg = Math.max(0, Math.min(1, (55 - view.wallRemaining) / 55));
+    const shantenFactor = curShanten === 0 ? (curIsDaHu ? 1.0 : 0.78) : Math.max(0.15, 0.65 - curShanten * 0.14);
+    v3[11 * 27 + t] = Math.min(255, Math.round(wallProg * shantenFactor * 255));
+  }
+
+  // haidi 阶段：ch 86 广播海底安全性与收益先验
+  if (view.turnPhase === 'haidi') {
+    const hasLocked = opponents.some((p) => p.isKaiShaiLocked || p.melds.length >= 3);
+    const score =
+      curEff === 0
+        ? 12
+        : Math.max(16, Math.min(255, 120 + curEff * 20 - (hasLocked && !curIsDaHu ? 52 : 0)));
+    for (let t = 0; t < 27; t++) v3[6 * 27 + t] = score;
+    return;
+  }
+
+  // react 阶段：编码吃/碰/杠向听进张净收益 (ch 84)、全求人直达 (ch 81)、大胡跃迁 (ch 85) 与明杠开骰质量 (ch 86)
+  if (view.turnPhase === 'react' && view.myReaction) {
+    const tile = view.myReaction.discardedTile;
+    for (const action of view.legalActions) {
+      if (action.type === 'kai_shai') {
+        const nextMelds: Meld[] = [...me.melds, { type: 'ming_gang', tiles: [tile, tile, tile, tile] }];
+        counts[tile] -= 3;
+        const ev = new FastHand(table, nextMelds).evaluate(counts);
+        counts[tile] += 3;
+        const waits = ev.shanten === 0 ? countEffective(ev.mask, known).total : 0;
+        const isDaHu = ev.shanten === 0 && (ev.big === 0 || nextMelds.length === 4);
+        const isJiangJiangKS = is258(tile) && ev.shanten === 0 && ev.jiangJiang === 0;
+        v3[6 * 27 + tile] = Math.min(255, waits * 22 + (isDaHu ? 80 : 0) + (isJiangJiangKS ? 45 : 0));
+        continue;
+      }
+      if (action.type !== 'chi' && action.type !== 'peng' && action.type !== 'gang') continue;
+      const gang = action.type === 'gang';
+      const used = action.type === 'chi' ? action.chiPair : gang ? [tile, tile, tile] : [tile, tile];
+      const nextMelds: Meld[] = [
+        ...me.melds,
+        { type: action.type === 'gang' ? 'ming_gang' : action.type, tiles: sortTiles([...used, tile]) },
+      ];
+      const isQuanQiuRen = nextMelds.length === 4;
+      for (const u of used) counts[u]--;
+      let postShanten = 8;
+      let postEff = 0;
+      let postIsDaHu = false;
+      if (gang) {
+        const ev = new FastHand(table, nextMelds).evaluate(counts);
+        postShanten = ev.shanten;
+        postEff = countEffective(ev.mask, known).total;
+        postIsDaHu = ev.shanten === 0 && (isQuanQiuRen || ev.big === 0);
+      } else {
+        const post = bestPostReactionPrior(table, counts, nextMelds, known);
+        postShanten = post.shanten;
+        postEff = post.eff;
+        postIsDaHu = post.isDaHuTing;
+      }
+      for (const u of used) counts[u]++;
+
+      const involved = new Set<number>([tile, ...used]);
+      const gainByte = Math.max(1, Math.min(255, Math.round(128 + (curShanten - postShanten) * 42 + (postEff - curEff) * 2)));
+      const qqrByte = isQuanQiuRen && postShanten === 0 && postEff >= 1 ? Math.min(255, 128 + postEff * 24) : 0;
+      const dahuJump =
+        (isQuanQiuRen && postShanten === 0 && postEff >= 1) || (postIsDaHu && !curIsDaHu)
+          ? Math.min(255, (isQuanQiuRen ? 175 : 135) + postEff * 12)
+          : 0;
+
+      for (const k of involved) {
+        if (gainByte > v3[4 * 27 + k]) v3[4 * 27 + k] = gainByte;
+        if (qqrByte > v3[1 * 27 + k]) v3[1 * 27 + k] = qqrByte;
+        if (dahuJump > v3[5 * 27 + k]) v3[5 * 27 + k] = dahuJump;
+      }
+    }
+    return;
+  }
+
+  // discard 阶段：编码全求人单吊 (ch 81)、大胡听牌打张 (ch 85) 与暗/加杠开骰质量 (ch 86)
+  if (view.turnPhase === 'discard') {
+    for (const action of view.legalActions) {
+      if (action.type === 'kai_shai') {
+        const t = action.tile;
+        const isAn = counts[t] >= 4;
+        const rem = isAn ? 4 : 1;
+        const nextMelds: Meld[] = isAn
+          ? [...me.melds, { type: 'an_gang', tiles: [t, t, t, t] }]
+          : me.melds.map((m) => (m.type === 'peng' && m.tiles[0] === t ? { ...m, type: 'bu_gang' as const, tiles: [t, t, t, t] } : m));
+        counts[t] -= rem;
+        const ev = new FastHand(table, nextMelds).evaluate(counts);
+        counts[t] += rem;
+        const waits = ev.shanten === 0 ? countEffective(ev.mask, known).total : 0;
+        const isDaHu = ev.shanten === 0 && (ev.big === 0 || nextMelds.length === 4);
+        const isJiangJiangKS = is258(t) && ev.shanten === 0 && ev.jiangJiang === 0;
+        v3[6 * 27 + t] = Math.min(255, waits * 22 + (isDaHu ? 80 : 0) + (isJiangJiangKS ? 45 : 0));
+        continue;
+      }
+      if (action.type !== 'discard') continue;
+      const t = action.tile;
+      counts[t]--;
+      const next = fast.evaluate(counts);
+      counts[t]++;
+      const eff = countEffective(next.mask, known).total;
+      if (me.melds.length === 4 && next.shanten === 0) {
+        v3[1 * 27 + t] = Math.min(255, 128 + eff * 24);
+      } else if (me.melds.length === 3 && next.shanten <= 1) {
+        v3[1 * 27 + t] = 64;
+      }
+      if (next.shanten === 0 && (me.melds.length === 4 || next.big === 0)) {
+        const daHuEff = me.melds.length === 4 ? eff : countEffective(next.bigMask, known).total;
+        v3[5 * 27 + t] = Math.min(255, 120 + daHuEff * 14);
+      }
+    }
+  }
+}
+
+/** 解包 V3 92 通道特征（V2 80 通道 + 12 通道全求人/响应先验/海底开骰/筋壁与残局防守图）。 */
+export function unpackPublicV3(row: Uint8Array) {
+  if (row.length !== PUBLIC_BYTES_V3) throw new Error('V3 公开样本长度不符');
+  const base = unpackPublicV2(row.subarray(0, PUBLIC_BYTES_V2));
+  const features = new Float32Array(CHANNELS_V3 * 27);
+  features.set(base.features, 0);
+  const v3 = row.subarray(PUBLIC_BYTES_V2);
+  for (let c = 0; c < V3_SCALES.length; c++) {
+    const scale = V3_SCALES[c];
+    for (let t = 0; t < 27; t++) {
+      features[(80 + c) * 27 + t] = v3[c * 27 + t] / scale;
+    }
+  }
+  return { features, legal_action_mask: base.legal_action_mask };
+}
+
+/** 从玩家视角构建一个批次，按特征版本自动编码 64 通道 (V1)、80 通道 (V2) 或 88 通道 (V3)。 */
 export function encodeBatch(views: PlayerView[], table: SuitTable, featureVersion = FEATURE_VERSION) {
   if (views.length === 0) throw new Error('空批次');
   const ch = channelsForVersion(featureVersion);
@@ -237,7 +527,12 @@ export function encodeBatch(views: PlayerView[], table: SuitTable, featureVersio
   const legal_action_mask = new Float32Array(views.length * ACTION_COUNT);
   const row = new Uint8Array(bytes);
   for (let i = 0; i < views.length; i++) {
-    if (featureVersion === FEATURE_VERSION_V2) {
+    if (featureVersion === FEATURE_VERSION_V3) {
+      packPublicV3(views[i], table, row);
+      const tensor = unpackPublicV3(row);
+      features.set(tensor.features, i * ch * 27);
+      legal_action_mask.set(tensor.legal_action_mask, i * ACTION_COUNT);
+    } else if (featureVersion === FEATURE_VERSION_V2) {
       packPublicV2(views[i], table, row);
       const tensor = unpackPublicV2(row);
       features.set(tensor.features, i * ch * 27);
