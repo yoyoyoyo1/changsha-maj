@@ -1,5 +1,5 @@
 import React from 'react';
-import { getBreedSpec } from '../shared/catBreeds';
+import { getBreedSpec, isTabbyWhite, resolveCatAppearance } from '../shared/catBreeds';
 import type { CatConfig } from '../shared/types';
 
 interface CatAvatarProps {
@@ -19,6 +19,7 @@ export const CatAvatar: React.FC<CatAvatarProps> = ({
   highlight = false,
   className = '',
 }) => {
+  cat = resolveCatAppearance(cat);
   const spec = getBreedSpec(cat.breed);
   const body = cat.colors.body;
   const ear = cat.colors.ears;
@@ -27,7 +28,8 @@ export const CatAvatar: React.FC<CatAvatarProps> = ({
   const eye = cat.colors.eyes;
   const outfit = cat.colors.outfitPrimary;
   const trim = spec.collarColor ?? cat.colors.outfitTrim;
-  const hasCap = !cat.isWhiteMold && (spec.hasMandarinCap || cat.pattern === 'calico');
+  const whiteTabby = isTabbyWhite(cat);
+  const calico = !cat.isWhiteMold && !whiteTabby && cat.pattern === 'calico';
   const hasGlasses = !cat.isWhiteMold && (spec.hasGlasses || cat.breed === 'siamese');
 
   return (
@@ -54,17 +56,39 @@ export const CatAvatar: React.FC<CatAvatarProps> = ({
         <path d="M10 64 C12 49, 52 49, 54 64 Z" fill={outfit} />
         <path d="M22 50 Q32 55 42 50" fill="none" stroke={trim} strokeWidth="3" strokeLinecap="round" />
 
-        {/* 左右猫耳 */}
-        <polygon points="15,29 19,10 29,21" fill={cat.pattern === 'calico' ? '#2a282c' : ear} />
-        <polygon points="18,26 20,15 26,22" fill={innerEar} />
-        <polygon points="49,29 45,10 35,21" fill={ear} />
-        <polygon points="46,26 44,15 38,22" fill={innerEar} />
-
-        {/* 圆润猫头 */}
-        <ellipse cx="32" cy="34" rx="18" ry="15.5" fill={body} />
+        {whiteTabby ? (
+          <>
+            {/* 白胸和爪尖露在领口两侧 */}
+            <path d="M24 47 Q32 67 40 47" fill={belly} />
+            <g fill={cat.colors.paws}>
+              <ellipse cx="20" cy="59" rx="5" ry="4" />
+              <ellipse cx="44" cy="59" rx="5" ry="4" />
+            </g>
+            <path d="M13 30 Q12 16 15 8 Q18 5 29 21 M51 30 Q52 16 49 8 Q46 5 35 21"
+              fill={ear} stroke="#c6b299" strokeWidth="0.8" />
+            <path d="M16 26 L17 12 L25 21 M48 26 L47 12 L39 21" fill={innerEar} />
+            <ellipse cx="32" cy="34" rx="20" ry="17" fill={body} />
+            {/* 从两眉间露出一条向上收尖的白鼻梁 */}
+            <path d="M12 34 A20 17 0 0 1 52 34 Q48 37 42 36 C34 36 34 29 32 20
+                     C30 28 31 36 22 36 Q16 37 12 34" fill={ear} />
+            <path d="M23 19 Q27 18 30 18 L29 28 Z M34 18 Q37 18 41 19 L35 28 Z
+                     M15 25 L25 29 L13 29 Z M49 25 L39 29 L51 29 Z"
+              fill="#211c1b" opacity="0.8" />
+            <path d="M30 38 Q23 36 24 41 Q28 44 30 38 M34 38 Q41 37 40 41 Q36 43 34 38"
+              fill="#be884c" />
+          </>
+        ) : (
+          <>
+            <polygon points="15,29 19,10 29,21" fill={cat.pattern === 'calico' ? '#2a282c' : ear} />
+            <polygon points="18,26 20,15 26,22" fill={innerEar} />
+            <polygon points="49,29 45,10 35,21" fill={ear} />
+            <polygon points="46,26 44,15 38,22" fill={innerEar} />
+            <ellipse cx="32" cy="34" rx="18" ry="15.5" fill={body} />
+          </>
+        )}
 
         {/* 花纹特征 */}
-        {cat.pattern === 'calico' && !cat.isWhiteMold && (
+        {calico && (
           <>
             <ellipse cx="22" cy="26" rx="8.5" ry="7" fill="#2a282c" />
             <ellipse cx="44" cy="37" rx="7.5" ry="6" fill="#eb9a3e" />
@@ -85,7 +109,7 @@ export const CatAvatar: React.FC<CatAvatarProps> = ({
         )}
 
         {/* 三花款瓜皮小帽 */}
-        {hasCap && (
+        {calico && (
           <g>
             <path d="M23 20 Q32 13 41 20 Z" fill="#252834" />
             <line x1="23" y1="20" x2="41" y2="20" stroke="#e4c26b" strokeWidth="1.4" />
@@ -102,15 +126,14 @@ export const CatAvatar: React.FC<CatAvatarProps> = ({
         )}
 
         {/* 圆润眼眸与高光 */}
-        <circle cx="25" cy="33.5" r="3.6" fill="#fcfaf5" />
-        <circle cx="25" cy="33.5" r="2.6" fill={eye} />
-        <circle cx="25" cy="33.5" r="1.5" fill="#171418" />
-        <circle cx="26" cy="32.5" r="0.85" fill="#ffffff" />
-
-        <circle cx="39" cy="33.5" r="3.6" fill="#fcfaf5" />
-        <circle cx="39" cy="33.5" r="2.6" fill={eye} />
-        <circle cx="39" cy="33.5" r="1.5" fill="#171418" />
-        <circle cx="40" cy="32.5" r="0.85" fill="#ffffff" />
+        {[-1, 1].map(side => (
+          <g key={side} transform={`translate(${32 + side * (whiteTabby ? 8 : 7)} 33.5)`}>
+            <circle r={whiteTabby ? 5.2 : 3.6} fill={whiteTabby ? '#251f1b' : '#fcfaf5'} />
+            <circle r={whiteTabby ? 4.1 : 2.6} fill={eye} />
+            <circle r={whiteTabby ? 2.5 : 1.5} fill="#171418" />
+            <circle cx="1" cy="-1" r={whiteTabby ? 1.1 : 0.85} fill="#fff" />
+          </g>
+        ))}
 
         {/* 暹罗金丝圆框眼镜 */}
         {hasGlasses && (
@@ -122,7 +145,7 @@ export const CatAvatar: React.FC<CatAvatarProps> = ({
         )}
 
         {/* 鼻尖与猫嘴 */}
-        <polygon points="30.2,37 33.8,37 32,39.2" fill={cat.colors.pads} />
+        <polygon points={whiteTabby ? '29,37 35,37 32,40.5' : '30.2,37 33.8,37 32,39.2'} fill={cat.colors.pads} />
         <path
           d="M28.5 40.5 Q30.5 42.2 32 40.2 Q33.5 42.2 35.5 40.5"
           fill="none"

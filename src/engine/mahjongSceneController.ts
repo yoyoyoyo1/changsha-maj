@@ -1,4 +1,5 @@
 import * as THREE from 'three/webgpu';
+import { TileContactShadows } from './contactShadows';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { buildCatRig, disposeCatRig, updateCatIdleAnimation, type CatRig } from './catModel';
 import { buildTeahouseScene, type TeahouseRefs } from './teahouseScene';
@@ -121,6 +122,7 @@ export class MahjongSceneController {
   private camera: THREE.PerspectiveCamera;
   private teahouse: TeahouseRefs;
   private tilePool: TileResourcePool;
+  private tileShadows: TileContactShadows;
   private choreographer: FightChoreographer;
 
   private seatRigs: (CatRig | null)[] = [null, null, null, null];
@@ -175,6 +177,7 @@ export class MahjongSceneController {
   private lastDiscardArrow: THREE.Mesh;
   private flyingTiles: FlyingTileAnim[] = [];
 
+  private titleOverview = false;
   private mode: 'title' | 'game' = 'title';
   private cameraPreset: CameraPreset = 'classic';
   private tileBackStyle: TileBackStyle = 'jade';
@@ -298,7 +301,7 @@ export class MahjongSceneController {
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x1a120c);
-    this.scene.fog = new THREE.FogExp2(0x1a120c, 0.026);
+    this.scene.fog = new THREE.FogExp2(0x68432c, 0.033);
 
     this.camera = new THREE.PerspectiveCamera(38, width / height, 0.1, 60);
     this.handleResize();
@@ -362,6 +365,8 @@ export class MahjongSceneController {
     this.staticFaceInst.matrixAutoUpdate = false;
 
     this.scene.add(this.wallBodyInst, this.wallBackInst, this.staticFaceInst);
+    this.tileShadows = new TileContactShadows(this.tilePool, this.teahouse.tableTopY, MAX_STATIC_TILES);
+    this.scene.add(this.tileShadows.mesh);
     this.initWallSlotTransforms();
     this.updateWallInstances();
 
@@ -456,7 +461,7 @@ export class MahjongSceneController {
       const environment = new RoomEnvironment();
       this.environmentTarget = pmrem.fromScene(environment, 0.06);
       this.scene.environment = this.environmentTarget.texture;
-      this.scene.environmentIntensity = 0.24;
+      this.scene.environmentIntensity = 0.205;
       environment.dispose();
       pmrem.dispose();
       this.teahouse.markBundleNeedsUpdate();
@@ -500,7 +505,7 @@ export class MahjongSceneController {
     }
   }
 
-  /** 大厅展示参考图中的四位招牌猫咪：大橘、三花瓜皮、暹罗金丝镜、黑礼服姜黄装 */
+  /** 大厅展示参考图中的四位招牌猫咪：大橘、狸花加白、暹罗金丝镜、黑礼服姜黄装 */
   private setupTitleDisplayCats(): void {
     const demoBreeds: CatConfig[] = [
       createDefaultCatConfig('orange', '岳麓橘爷'),
@@ -592,6 +597,7 @@ export class MahjongSceneController {
     this.wallBackInst.visible = visibleCount > 0;
     this.wallBodyInst.instanceMatrix.needsUpdate = true;
     this.wallBackInst.instanceMatrix.needsUpdate = true;
+    this.tileShadows.setWall(this.wallBodyInst);
   }
 
   rollGangDice(
@@ -620,7 +626,12 @@ export class MahjongSceneController {
     }
   }
 
+  setTitleOverview(collapsed: boolean): void {
+    this.titleOverview = collapsed;
+  }
+
   setMode(mode: 'title' | 'game'): void {
+    this.titleOverview = false;
     this.mode = mode;
     if (mode === 'title') {
       this.roomState = null;
@@ -1027,6 +1038,7 @@ export class MahjongSceneController {
     while (this.tilesRoot.children.length > 0) {
       this.tilesRoot.remove(this.tilesRoot.children[0]);
     }
+    this.tileShadows.setTiles(this.tilesRoot);
     this.clearHover();
     this.hoverTargets = [];
     this.publicFaces = [];
@@ -1457,6 +1469,7 @@ export class MahjongSceneController {
     if (faceCount > 0) {
       this.hoverTargets.push(this.staticFaceInst);
     }
+    this.tileShadows.setTiles(this.tilesRoot);
   }
 
   private spawnParabolicDraw(localSeat: number, code: TileCode | null, slot: number): void {
@@ -1950,7 +1963,13 @@ export class MahjongSceneController {
 
   /** 计算每只猫咪看向最新弃牌或当前行动座位的自然视线偏转角（先看刚落桌的最新弃牌，随后回看行动位） */
   private computeGazeYaw(localSeat: number, nowMs: number): number {
-    if (!this.roomState || this.mode !== 'game') return 0;
+    // 大厅里偶尔跟随环绕镜头，入局后继续盯牌。
+    if (this.mode === 'title') {
+      const side = Math.sin(this.elapsed * 0.14 - SEAT_FACING_Y[localSeat]);
+      const interest = 0.5 + 0.5 * Math.cos(this.elapsed * 0.81 + localSeat * 1.3);
+      return side * (0.12 + 0.24 * interest);
+    }
+    if (!this.roomState) return 0;
     if (this.latestDiscardWorld && nowMs - this.lastDiscardAt < 2400 && localSeat >= 0 && localSeat < 4) {
       const catPos = SEAT_POSITIONS[localSeat];
       const dx = this.latestDiscardWorld.x - catPos[0];
@@ -2002,6 +2021,9 @@ export class MahjongSceneController {
     for (let i = 0; i < 4; i++) {
       const rig = this.seatRigs[i];
       if (!rig || this.choreographer.isSeatBusy(i)) continue;
+      if (this.mode === 'title') {
+        rig.root.rotation.y += 0.28 * Math.sin(this.elapsed * 0.14 - SEAT_FACING_Y[i]);
+      }
       const activeMood = this.seatMoods[i].until > nowMs ? this.seatMoods[i].mood : 'neutral';
       updateCatIdleAnimation(
         rig,
@@ -2010,6 +2032,9 @@ export class MahjongSceneController {
         true,
         this.computeGazeYaw(i, nowMs),
         activeMood,
+        Infinity,
+        this.diceRitualTimers[i] > 0 ? 'dice' : this.drawAnimTimers[i] > 0 ? 'draw'
+          : this.discardAnimTimers[i] > 0 ? 'discard' : this.meldAnimTimers[i] > 0 ? 'meld' : 'idle',
       );
     }
 
@@ -2185,6 +2210,7 @@ export class MahjongSceneController {
       }
     }
 
+    this.tileShadows.update();
     this.updateCamera(dt);
 
     if (nowMs - this.lastLabelEmit > 85) {
@@ -2205,6 +2231,7 @@ export class MahjongSceneController {
       const slot = this._specSlotCounters.get(localWatched) ?? 0;
       this._specSlotCounters.set(localWatched, slot + 1);
 
+      const phase = 0.85 + localWatched * 1.47 + slot * 2.41;
       const pose = getSpectatorSeatPose(localWatched, slot);
       entry.homePos.set(pose.x, pose.y, pose.z);
       this._specHomes.set(id, entry.homePos);
@@ -2215,7 +2242,7 @@ export class MahjongSceneController {
       }
 
       if (this.choreographer.isSpectatorBusy(id)) {
-        updateCatIdleAnimation(entry.rig, this.elapsed, id.length * 0.7, false);
+        updateCatIdleAnimation(entry.rig, this.elapsed, phase, true);
         continue;
       }
 
@@ -2223,9 +2250,6 @@ export class MahjongSceneController {
       entry.rig.bodyPivot.position.set(0, 0, 0);
       entry.rig.bodyPivot.rotation.set(0, 0, 0);
       entry.rig.torsoGroup.rotation.set(0, 0, 0);
-      entry.rig.headGroup.rotation.set(0, 0, 0);
-      entry.rig.leftArm.rotation.set(0.15, 0, 0.12);
-      entry.rig.rightArm.rotation.set(0.15, 0, -0.12);
       entry.rig.angerMark.visible = false;
       entry.rig.heartMark.visible = false;
 
@@ -2253,7 +2277,7 @@ export class MahjongSceneController {
       entry.rig.root.position.y = pose.y + extraJump;
       entry.rig.root.rotation.set(0, pose.rotY, 0);
 
-      updateCatIdleAnimation(entry.rig, this.elapsed, id.length * 0.7, true);
+      updateCatIdleAnimation(entry.rig, this.elapsed, phase, true);
       if (entry.punchTimer > 0) {
         entry.punchTimer = Math.max(0, entry.punchTimer - dt);
         entry.rig.leftArm.rotation.x = -1.55 + Math.sin(this.elapsed * 26) * 0.8;
@@ -2264,11 +2288,23 @@ export class MahjongSceneController {
   }
 
   private updateCamera(dt: number): void {
+    const overview = this.mode === 'title' && this.titleOverview;
+    const targetZoom = overview
+      ? Math.min(1, Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)) / Math.max(0.47, 0.57 / this.camera.aspect))
+      : 1;
+    if (this.camera.zoom !== targetZoom) {
+      const zoom = THREE.MathUtils.damp(this.camera.zoom, targetZoom, 6, dt);
+      this.camera.zoom = this.mode !== 'title' || Math.abs(zoom - targetZoom) < 0.001 ? targetZoom : zoom;
+      this.camera.updateProjectionMatrix();
+    }
     if (this.mode === 'title') {
-      // 大厅镜头轻向右偏置焦点，让完整牌桌与四猫居中偏左通透展现，1280×720 下三花猫亦清晰不被右侧面板遮挡
+      // 大厅镜头轻向右偏置焦点，让完整牌桌与四猫居中偏左通透展现，1280×720 下狸花加白亦清晰不被右侧面板遮挡
       const angle = this.elapsed * 0.14;
-      this._camPosTarget.set(Math.sin(angle) * 4.5 + 0.55, 3.3, Math.cos(angle) * 4.5);
-      this._camLookTarget.set(0.68, 1.12, 0);
+      const radius = 4.62;
+      const offset = this.isPortrait || overview ? 0 : Math.min(0.64, 0.64 * this.camera.aspect - 0.42);
+      this._camPosTarget.set(Math.sin(angle) * radius + offset * Math.cos(angle),
+        this.isPortrait ? 4.8 : 3.68, Math.cos(angle) * radius - offset * Math.sin(angle));
+      this._camLookTarget.set(offset * Math.cos(angle), overview ? 0.96 : 1.06, -offset * Math.sin(angle));
     } else {
       switch (this.cameraPreset) {
         case 'classic':
@@ -2283,7 +2319,7 @@ export class MahjongSceneController {
           }
           break;
         case 'panoramic':
-          // 参考图同款正向斜侧四猫全景：大橘在左下、三花在右下、暹罗在右上、黑猫在左上，零遮挡 14 张手牌！
+          // 参考图同款正向斜侧四猫全景：大橘在左下、狸花加白在右下、暹罗在右上、黑猫在左上，零遮挡 14 张手牌！
           this._camPosTarget.set(1.68, 3.74, 3.92);
           this._camLookTarget.set(-0.06, 1.06, 0.04);
           break;
@@ -2579,6 +2615,7 @@ export class MahjongSceneController {
     this.wallBackInst.dispose();
     this.staticFaceInst.dispose();
     this.staticFaceMat.dispose();
+    this.tileShadows.dispose();
     this.tilePool.dispose();
     this.teahouse.dispose();
     this.environmentTarget?.dispose();

@@ -15,6 +15,7 @@ import {
 } from './engine/mahjongSceneController';
 import { voiceManager } from './engine/VoiceManager';
 import { teahouseAudio } from './engine/audio';
+import { TitlePanel } from './components/TitlePanel';
 import { AuthGatePanel } from './components/AuthGatePanel';
 import { CatAvatar } from './components/CatAvatar';
 import { RoomLobbyModal } from './components/RoomLobbyModal';
@@ -1094,15 +1095,16 @@ export default function App() {
 
           {/* 右下 / 右中主操作区：让茶馆牌桌居中通透呈现 */}
           <div className="flex flex-1 items-center justify-end">
-            <div className="pointer-events-auto max-h-[calc(100dvh-130px)] w-full max-w-[390px] overflow-y-auto teahouse-scroll">
+            <div className="th-title-actions pointer-events-auto max-h-[calc(100dvh-130px)] w-full max-w-[390px] overflow-y-auto teahouse-scroll">
               {/* 单人闯关独立于登录状态，进入时不携带房间与自动建房参数。 */}
               <a href="?mode=turbo" className="th-panel mb-3 flex items-center gap-2 rounded-xl px-5 py-3 text-[#ffe19a] transition-colors hover:border-[#f1cd80]">
                 <Zap className="h-5 w-5" />
                 <strong className="font-display">单人闯关</strong>
                 <span className="ml-auto text-xs font-bold tracking-widest">TURBO MAHJONG ›</span>
               </a>
+              <TitlePanel loggedIn={!!user} onCollapse={(collapsed) => sceneRef.current?.setTitleOverview(collapsed)}>
               {!authChecked ? (
-                <div className="th-panel rounded-xl p-6 text-center text-sm text-[#cbb38e]">
+                <div className="p-6 text-center text-sm text-[#cbb38e]">
                   正在推开岳麓茶馆木门...
                 </div>
               ) : !user ? (
@@ -1115,7 +1117,7 @@ export default function App() {
                   }}
                 />
               ) : (
-                <div className="th-panel th-animate-modal max-h-[calc(100vh-120px)] overflow-y-auto rounded-xl p-4 sm:p-5 teahouse-scroll">
+                <div className="p-4 sm:p-5">
                   {/* 快速开始单人局（最高优先级 CTA） */}
                   <button
                     type="button"
@@ -1318,6 +1320,7 @@ export default function App() {
                   )}
                 </div>
               )}
+              </TitlePanel>
             </div>
           </div>
 

@@ -1,5 +1,5 @@
 import * as THREE from 'three/webgpu';
-import type { CatRig } from './catModel';
+import { setCatRestPose, type CatRig } from './catModel';
 import { teahouseAudio } from './audio';
 import type { FightEvent, TauntId } from '../shared/types';
 
@@ -42,11 +42,13 @@ interface ComicBurst {
 }
 
 // Seat resting positions in local rotated coordinates (0=bottom, 1=right, 2=top, 3=left)
+// 圆凳座垫中心 0.675，厚 0.055。猫的原点在前爪和后腿的支撑面。
+const SEAT_Y = 0.675 + 0.055 / 2;
 export const SEAT_POSITIONS: [number, number, number][] = [
-  [0, 0.64, 1.98],
-  [1.98, 0.64, 0],
-  [0, 0.64, -1.98],
-  [-1.98, 0.64, 0],
+  [0, SEAT_Y, 1.98],
+  [1.98, SEAT_Y, 0],
+  [0, SEAT_Y, -1.98],
+  [-1.98, SEAT_Y, 0],
 ];
 
 export const SEAT_FACING_Y: number[] = [
@@ -422,20 +424,16 @@ export class FightChoreographer {
       rig.bodyPivot.position.set(0, 0, 0);
       rig.bodyPivot.rotation.set(0, 0, 0);
       rig.torsoGroup.rotation.set(0, 0, 0);
-      rig.torsoGroup.scale.set(1, 1, 1);
       rig.leftEar.rotation.x = 0;
       rig.rightEar.rotation.x = 0;
       rig.tailPivot.rotation.set(0, 0, 0);
       rig.tailTip.rotation.set(0, 0, 0);
-      rig.leftLeg.rotation.set(-1.15, 0, 0);
-      rig.rightLeg.rotation.set(-1.15, 0, 0);
       rig.angerMark.visible = false;
       rig.heartMark.visible = false;
 
       if (this.isSeatBusy(i)) {
         rig.headGroup.rotation.set(0, 0, 0);
-        rig.leftArm.rotation.set(0.15, 0, 0.12);
-        rig.rightArm.rotation.set(0.15, 0, -0.12);
+        setCatRestPose(rig);
       }
 
       // 眩晕与甩水计时倒数（实际姿态在待机动画之后叠加，避免被待机覆写）
@@ -484,14 +482,18 @@ export class FightChoreographer {
       if (!rig) continue;
 
       const t = taunt.elapsed;
+      // 嘲讽、庆祝会暂时代替待机，表情和动作共用同一时间轴。
+      const emphasis = Math.sin(Math.PI * t / taunt.duration);
       switch (taunt.tauntId) {
         case 'wiggle_butt':
+          rig.express(0.35, 0.6);
           rig.root.rotation.y += Math.PI;
           rig.bodyPivot.position.y = Math.abs(Math.sin(t * 14)) * 0.14;
           rig.torsoGroup.rotation.z = Math.sin(t * 16) * 0.28;
           rig.tailPivot.rotation.y = Math.sin(t * 20) * 0.7;
           break;
         case 'hiss_arch':
+          rig.express(0.18, -0.7, 0.85);
           rig.angerMark.visible = true;
           rig.bodyPivot.position.y = 0.12;
           rig.torsoGroup.rotation.x = 0.28;
@@ -501,47 +503,54 @@ export class FightChoreographer {
           rig.rightArm.rotation.x = -1.2;
           break;
         case 'laugh_cover':
+          rig.express(1, 1, 0.65 + 0.27 * Math.sin(t * 16));
           rig.leftArm.rotation.set(-1.35, 0.35, -0.35);
           rig.rightArm.rotation.set(-1.35, -0.35, 0.35);
           rig.bodyPivot.position.y = Math.abs(Math.sin(t * 16)) * 0.08;
           rig.headGroup.rotation.x = -0.15 + Math.sin(t * 16) * 0.1;
           break;
         case 'tap_table':
+          rig.express(0.2, -0.4);
           rig.rightArm.rotation.x = -0.75 + Math.sin(t * 18) * 0.45;
           rig.headGroup.rotation.x = 0.18;
           break;
         case 'yawn_eyeroll':
           rig.headGroup.rotation.x = -0.32;
-          rig.leftEyelid.rotation.x = -0.15;
-          rig.rightEyelid.rotation.x = -0.15;
+          rig.express(emphasis, 0, emphasis);
           rig.leftArm.rotation.x = -1.1;
           break;
         case 'sip_tea':
+          rig.express(0.72, 0.19, 0.22);
           rig.rightArm.rotation.set(-1.2, -0.25, 0.2);
           rig.headGroup.rotation.x = -0.18;
           break;
         case 'scorn_paws':
+          rig.express(0.6, -0.32);
           rig.leftArm.rotation.set(-0.5, 0, 0.85);
           rig.rightArm.rotation.set(-0.5, 0, -0.85);
           rig.headGroup.rotation.y = Math.sin(t * 6) * 0.35;
           break;
         case 'cry_crouch':
+          rig.express(0.76, -0.96, 0.68);
           rig.bodyPivot.position.y = -0.18;
           rig.torsoGroup.rotation.x = 0.42;
           rig.leftArm.rotation.set(-1.5, 0.25, -0.2);
           rig.rightArm.rotation.set(-1.5, -0.25, 0.2);
           break;
         case 'win_spin':
+          rig.express(1, 1, 0.83);
           rig.root.rotation.y += t * 8.5;
           rig.bodyPivot.position.y = Math.abs(Math.sin(t * 10)) * 0.28;
           rig.leftArm.rotation.x = -2.1;
           rig.rightArm.rotation.x = -2.1;
           break;
         case 'lick_innocent':
+          rig.express(0.46, 0.53, 0.6);
           rig.rightArm.rotation.set(-1.4, -0.3, 0.35);
           rig.headGroup.rotation.z = 0.22 + Math.sin(t * 10) * 0.12;
           break;
         case 'heart_pose':
+          rig.express(1, 1, 0.42);
           rig.heartMark.visible = true;
           rig.heartMark.position.y = 0.48 + Math.sin(t * 6) * 0.06;
           rig.leftArm.rotation.set(-2.2, 0, -0.45);
@@ -549,6 +558,7 @@ export class FightChoreographer {
           break;
         case 'cheer_confetti':
         case 'whistle_hype':
+          rig.express(0.9, 1, 0.75);
           rig.bodyPivot.position.y = Math.abs(Math.sin(t * 12)) * 0.24;
           rig.leftArm.rotation.x = -2.2 + Math.sin(t * 14) * 0.3;
           rig.rightArm.rotation.x = -2.2 - Math.sin(t * 14) * 0.3;
@@ -579,6 +589,8 @@ export class FightChoreographer {
         continue;
       }
 
+      attRig.express(0.27, -0.32);
+      tgtRig.express(-0.1, 0, 0.54);
       const move = f.event.move;
       const outcome = f.event.outcome;
 

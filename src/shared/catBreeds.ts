@@ -10,8 +10,6 @@ export interface CatBreedSpec {
   defaultPattern: CatPattern;
   defaultBlush: boolean;
   defaultColors: CatColorPalette;
-  /** 是否默认佩戴中式瓜皮小帽（三花款标志造型） */
-  hasMandarinCap?: boolean;
   /** 是否默认佩戴细金丝圆框眼镜（暹罗款标志造型） */
   hasGlasses?: boolean;
   /** 独立领口撞色（如黑礼服猫姜黄唐装配朱红立领） */
@@ -38,7 +36,7 @@ export const DEFAULT_CAT_BREED: CatBreedId = 'orange';
  * 保留既有 5 大品种 ID（完全兼容云端存档与 Firestore 规则），
  * 前四位按参考图打造四只茶馆招牌猫咪：
  * 1. orange：大橘猫（朱红铜钱团纹唐装）
- * 2. ragdoll：三花茶客（雪白三花 + 瓜皮小帽 + 青碧铜钱唐装）
+ * 2. ragdoll：狸花加白（金眼、白鼻梁、明黄铜钱唐装）
  * 3. siamese：暹罗茶客（暖奶重点色 + 贴面金丝圆框眼镜 + 紫罗兰唐装）
  * 4. american_shorthair：黑礼服猫（炭黑配白嘴套与白胡须 + 姜黄唐装朱红领）
  * 5. sphynx：斯芬克斯无毛猫（招风大耳 + 靛青锦缎唐装）
@@ -115,33 +113,32 @@ export const CAT_BREEDS: CatBreedSpec[] = [
   },
   {
     id: 'ragdoll',
-    name: '三花茶客',
-    subtitle: '雪白三花 · 青碧唐装瓜皮帽',
-    description: '雪白毛色配墨黑橘金三花颊斑，头戴小红顶瓜皮小帽，身着青碧铜钱团纹唐装。',
+    name: '狸花加白',
+    subtitle: '金眼白鼻梁 · 明黄唐装',
+    description: '从额头延伸到鼻尖的白纹，鼻子两旁各有一小撮棕毛。穿着明黄唐装，仰着脸好奇地看你。',
     defaultPattern: 'calico',
-    defaultBlush: true,
-    hasMandarinCap: true,
+    defaultBlush: false,
     defaultColors: {
-      body: '#f6f4ee',
-      belly: '#ffffff',
-      ears: '#f4f1ea',
-      innerEars: '#f0b6b2',
-      limbs: '#f5f2ec',
-      paws: '#ffffff',
-      pads: '#f1a3ad',
-      tail: '#f4f2ec',
-      eyes: '#486d5c',
-      outfitPrimary: '#2d7a72',
-      outfitTrim: '#e6c877',
+      body: '#fcfaf4',
+      belly: '#fffdf6',
+      ears: '#716659',
+      innerEars: '#d6af96',
+      limbs: '#a99a88',
+      paws: '#fffdf6',
+      pads: '#bc765c',
+      tail: '#61594f',
+      eyes: '#dda12a',
+      outfitPrimary: '#ffda32',
+      outfitTrim: '#97421e',
     },
     morphology: {
-      headScale: [1.04, 1.0, 1.0],
-      bodyScale: [1.05, 1.0, 1.04],
-      earHeight: 0.24,
-      earWidth: 0.175,
-      earTuft: false,
-      earFlare: 0.15,
-      neckFluff: 0,
+      headScale: [0.98, 1, 1.01],
+      bodyScale: [1, 1, 1],
+      earHeight: 0.308,
+      earWidth: 0.195,
+      earTuft: true,
+      earFlare: 0.126,
+      neckFluff: 0.12,
       tailLength: 0.92,
       tailThickness: 0.064,
       limbThickness: 0.98,
@@ -222,6 +219,29 @@ export const CAT_BREEDS: CatBreedSpec[] = [
 export const BREED_MAP: Record<CatBreedId, CatBreedSpec> = Object.fromEntries(
   CAT_BREEDS.map((b) => [b.id, b]),
 ) as Record<CatBreedId, CatBreedSpec>;
+
+// 沿用存档和房间协议里的品种、花纹编号；其他品种仍能选择普通三花。
+export function isTabbyWhite(cat: Pick<CatConfig, 'breed' | 'pattern' | 'isWhiteMold'>): boolean {
+  return cat.breed === 'ragdoll' && cat.pattern === 'calico' && !cat.isWhiteMold;
+}
+
+/** 旧版房间和存档可能仍带着原三花的整套底色。保留名字、画笔和单独选配的衣服及眼色。 */
+export function resolveCatAppearance(cat: CatConfig): CatConfig {
+  const c = cat.colors;
+  if (!isTabbyWhite(cat) || c.body !== '#f6f4ee' || c.belly !== '#ffffff'
+    || c.ears !== '#f4f1ea' || c.innerEars !== '#f0b6b2' || c.limbs !== '#f5f2ec'
+    || c.paws !== '#ffffff' || c.pads !== '#f1a3ad' || c.tail !== '#f4f2ec') return cat;
+  const colors = BREED_MAP.ragdoll.defaultColors;
+  const defaultSuit = c.outfitPrimary === '#2d7a72' && c.outfitTrim === '#e6c877';
+  return {
+    ...cat, blush: false,
+    colors: {
+      ...colors, eyes: c.eyes === '#486d5c' ? colors.eyes : c.eyes,
+      outfitPrimary: defaultSuit ? colors.outfitPrimary : c.outfitPrimary,
+      outfitTrim: defaultSuit ? colors.outfitTrim : c.outfitTrim,
+    },
+  };
+}
 
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 const VALID_PATTERNS = new Set<CatPattern>(['solid', 'tabby', 'calico', 'cow', 'point', 'tuxedo']);
@@ -424,7 +444,7 @@ export function normalizeCatConfig(input: unknown, fallbackName = '岳麓橘座'
     }
   }
 
-  return {
+  return resolveCatAppearance({
     name,
     breed,
     pattern,
@@ -444,18 +464,18 @@ export function normalizeCatConfig(input: unknown, fallbackName = '岳麓橘座'
       outfitTrim: pickHex(rawColors.outfitTrim, def.colors.outfitTrim),
     },
     paintStrokes,
-  };
+  });
 }
 
 const AI_CAT_NAMES: Record<CatBreedId, string[]> = {
   orange: ['橘座阿胖', '坡子街大橘', '岳麓橘爷'],
   siamese: ['暹罗墨墨', '煤球公子', '岳麓书生'],
-  ragdoll: ['花花掌柜', '三花茶客', '湘江小花'],
+  ragdoll: ['花花掌柜', '狸花茶客', '湘江小花'],
   american_shorthair: ['黑猫警长', '墨羽大当家', '潇湘黑喵'],
   sphynx: ['无毛大圣', '招风霸总', '光头潮猫'],
 };
 
-/** 招牌四猫顺序：优先凑齐橘猫、三花、暹罗、黑礼服四位经典茶馆牌搭子。 */
+/** 招牌四猫顺序：优先凑齐橘猫、狸花加白、暹罗、黑礼服四位经典茶馆牌搭子。 */
 const FEATURED_AI_ORDER: CatBreedId[] = ['ragdoll', 'siamese', 'american_shorthair', 'orange'];
 
 export function createRandomAICat(excludeBreeds: CatBreedId[] = []): CatConfig {

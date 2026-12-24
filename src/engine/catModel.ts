@@ -1,6 +1,9 @@
 import * as THREE from 'three/webgpu';
-import { getBreedSpec } from '../shared/catBreeds';
+import { paintTabbyWhite } from './tabbyWhite';
+import { getBreedSpec, isTabbyWhite, resolveCatAppearance } from '../shared/catBreeds';
 import { compactStaticChildren } from './geometryBatch';
+import { buildCatLimbs } from './catLimbs';
+import { createEyes, createIrisTexture, createMouth, sculptEar, sculptHead } from './catFace';
 import type { CatConfig, CatPaintStroke } from '../shared/types';
 
 export interface CatPaintSurface {
@@ -21,8 +24,7 @@ export interface CatRig {
   rightLeg: THREE.Group;
   tailPivot: THREE.Group;
   tailTip: THREE.Group;
-  leftEyelid: THREE.Mesh;
-  rightEyelid: THREE.Mesh;
+  express: (blink: number, smile?: number, openMouth?: number) => void;
   cheekPawPrint: THREE.Mesh;
   dizzyStars: THREE.Group;
   angerMark: THREE.Group;
@@ -56,44 +58,36 @@ function paintCoatCanvas(
   ctx.fillRect(0, 0, 512, 512);
 
   if (!config.isWhiteMold) {
-    // 细腻柔绒质感微笔触
-    ctx.fillStyle = 'rgba(0,0,0,0.024)';
-    for (let i = 0; i < 360; i++) {
-      const x = (i * 89) % 512;
-      const y = (i * 151) % 512;
-      ctx.fillRect(x, y, 3, 10);
-    }
-
-    if (config.pattern === 'tabby') {
+    if (isTabbyWhite(config)) {
+      paintTabbyWhite(ctx, config.colors, part);
+    } else if (config.pattern === 'tabby') {
       if (part === 'head') {
-        // 柔和的橘猫/虎斑额头三道毛纹与淡暖下颌
-        const chinGrad = ctx.createRadialGradient(256, 338, 12, 256, 338, 92);
-        chinGrad.addColorStop(0, 'rgba(255, 246, 230, 0.72)');
-        chinGrad.addColorStop(1, 'rgba(255, 246, 230, 0)');
-        ctx.fillStyle = chinGrad;
-        ctx.fillRect(0, 0, 512, 512);
-
-        ctx.fillStyle = 'rgba(130, 62, 16, 0.34)';
-        for (const [fx, fw, fh, rot] of [
-          [256, 16, 56, 0],
-          [224, 14, 48, -0.2],
-          [288, 14, 48, 0.2],
-        ] as const) {
+        // 额头山形虎斑和顺着颧骨收尖的两道侧纹
+        ctx.fillStyle = 'rgba(130,62,16,0.34)';
+        ctx.beginPath();
+        ctx.moveTo(256, 196);
+        ctx.bezierCurveTo(245, 161, 244, 111, 256, 62);
+        ctx.bezierCurveTo(268, 111, 267, 161, 256, 196);
+        ctx.fill();
+        for (const side of [-1, 1]) {
           ctx.save();
-          ctx.translate(fx, 148);
-          ctx.rotate(rot);
+          ctx.translate(256, 0);
+          ctx.scale(side, 1);
           ctx.beginPath();
-          ctx.roundRect(-fw / 2, -fh / 2, fw, fh, fw / 2);
+          ctx.moveTo(12, 200);
+          ctx.bezierCurveTo(12, 166, 20, 128, 54, 98);
+          ctx.quadraticCurveTo(36, 135, 38, 174);
+          ctx.lineTo(29, 161);
+          ctx.quadraticCurveTo(20, 173, 12, 200);
           ctx.fill();
+          for (const y of [252, 281]) {
+            ctx.beginPath();
+            ctx.moveTo(55, y + 12);
+            ctx.quadraticCurveTo(91, y + 5, 144, y - 23);
+            ctx.bezierCurveTo(130, y + 1, 96, y + 21, 55, y + 12);
+            ctx.fill();
+          }
           ctx.restore();
-        }
-        // 两侧脸颊轻淡虎斑短纹
-        ctx.fillStyle = 'rgba(120, 58, 18, 0.26)';
-        for (const dy of [258, 286]) {
-          ctx.beginPath();
-          ctx.roundRect(110, dy, 54, 10, 5);
-          ctx.roundRect(348, dy, 54, 10, 5);
-          ctx.fill();
         }
       } else if (part === 'tail') {
         // TubeGeometry 的 U 方向沿尾巴长度延伸，竖向条纹才能呈现真实的横环橘猫尾纹
@@ -107,19 +101,22 @@ function paintCoatCanvas(
       if (part === 'head') {
         ctx.fillStyle = '#2a282c';
         ctx.beginPath();
-        ctx.ellipse(202, 168, 66, 56, -0.22, 0, Math.PI * 2);
+        ctx.moveTo(112, 144);
+        ctx.bezierCurveTo(131, 87, 228, 63, 287, 97);
+        ctx.bezierCurveTo(323, 129, 295, 156, 264, 160);
+        ctx.bezierCurveTo(228, 169, 244, 216, 193, 225);
+        ctx.bezierCurveTo(137, 236, 106, 196, 112, 144);
         ctx.fill();
-        ctx.beginPath();
-        ctx.ellipse(268, 128, 52, 34, 0.16, 0, Math.PI * 2);
-        ctx.fill();
-
-        // 柔和收敛的侧脸橘金腮斑（避免拉长成横条）
         ctx.fillStyle = '#ea973c';
         ctx.beginPath();
-        ctx.ellipse(322, 286, 46, 40, -0.18, 0, Math.PI * 2);
+        ctx.moveTo(298, 266);
+        ctx.bezierCurveTo(321, 214, 397, 199, 372, 269);
+        ctx.bezierCurveTo(359, 331, 292, 350, 298, 266);
         ctx.fill();
         ctx.beginPath();
-        ctx.ellipse(178, 288, 38, 34, 0.2, 0, Math.PI * 2);
+        ctx.moveTo(126, 291);
+        ctx.bezierCurveTo(124, 251, 186, 248, 199, 279);
+        ctx.bezierCurveTo(222, 342, 113, 350, 126, 291);
         ctx.fill();
       } else if (part === 'body') {
         ctx.fillStyle = '#2a282c';
@@ -171,6 +168,37 @@ function paintCoatCanvas(
       }
     }
 
+    if (part === 'head') {
+      // 口鼻垫与下颌的浅毛顺着曲面晕开，保留各自品种的底色。
+      if (config.pattern === 'tabby' || config.pattern === 'solid' || config.pattern === 'point') {
+        for (const side of [-1, 1]) {
+          ctx.save();
+          ctx.translate(256 + side * 10, 313);
+          ctx.scale(0.64, 1);
+          const mask = ctx.createRadialGradient(0, 0, 13, 0, 0, 42);
+          const opacity = config.pattern === 'point' ? 0.09 : 0.73;
+          mask.addColorStop(0, config.colors.belly);
+          mask.addColorStop(1, config.colors.belly + '00');
+          ctx.fillStyle = mask;
+          ctx.globalAlpha = opacity;
+          ctx.fillRect(-44, -44, 88, 88);
+          ctx.restore();
+        }
+      }
+      // 与眼窝相接的短毛暗部，眨眼时保留。
+      for (const x of [226, 286]) {
+        ctx.save();
+        ctx.translate(x, 246);
+        ctx.scale(0.61, 1);
+        const shadow = ctx.createRadialGradient(0, 0, 18, 0, 0, 45);
+        shadow.addColorStop(0, 'rgba(58,29,16,0.32)');
+        shadow.addColorStop(1, 'rgba(58,29,16,0)');
+        ctx.fillStyle = shadow;
+        ctx.fillRect(-46, -46, 92, 92);
+        ctx.restore();
+      }
+    }
+
     if (part === 'head' && config.blush) {
       const drawBlush = (bx: number, by: number) => {
         const g = ctx.createRadialGradient(bx, by, 4, bx, by, 38);
@@ -181,8 +209,25 @@ function paintCoatCanvas(
         ctx.arc(bx, by, 38, 0, Math.PI * 2);
         ctx.fill();
       };
-      drawBlush(172, 304);
-      drawBlush(340, 304);
+      drawBlush(196, 302);
+      drawBlush(316, 302);
+    }
+
+    // 固定分布的顺毛笔触，撤销和重绘时毛纹不会跳动。
+    if (part === 'head' && !getBreedSpec(config.breed).morphology.hairless) {
+      for (let pass = 0; pass < 2; pass++) {
+        ctx.strokeStyle = pass === 0 ? 'rgba(47,23,10,0.036)' : 'rgba(255,253,242,0.044)';
+        ctx.lineWidth = 0.85;
+        ctx.beginPath();
+        for (let i = 0; i < 3200; i++) {
+          const x = (i * 173.19 + pass * 69) % 512;
+          const y = (i * i * 0.0571 + 367 * i + pass * 139) % 512;
+          const a = (x - 256) * Math.PI / 128;
+          ctx.moveTo(x, y);
+          ctx.lineTo(x + Math.sin(a) * 2.3, y + (y < 244 ? -5 : 4) * (0.5 + i % 5 / 8));
+        }
+        ctx.stroke();
+      }
     }
   }
 
@@ -194,7 +239,7 @@ function paintCoatCanvas(
 
 /**
  * 512×512 高清毛发纹理：
- * 头部 UV 正面居中于 (256, 256)（因 headMesh.rotation.y = -PI/2）。
+ * 头部 UV 正面居中于 (256, 256)。
  */
 function renderCoatTexture(
   config: CatConfig,
@@ -328,28 +373,34 @@ function createContactShadowTexture(): THREE.CanvasTexture {
   c.width = 128;
   c.height = 128;
   const ctx = c.getContext('2d')!;
-  const grad = ctx.createRadialGradient(64, 64, 10, 64, 64, 60);
-  grad.addColorStop(0, 'rgba(10, 6, 3, 0.62)');
-  grad.addColorStop(0.65, 'rgba(10, 6, 3, 0.24)');
-  grad.addColorStop(1, 'rgba(10, 6, 3, 0)');
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, 128, 128);
+  const shade = (x: number, y: number, width: number, height: number) => {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(width, height);
+    const grad = ctx.createRadialGradient(0, 0, 0.18, 0, 0, 1);
+    grad.addColorStop(0, 'rgba(10,6,3,0.86)');
+    grad.addColorStop(0.6, 'rgba(10,6,3,0.45)');
+    grad.addColorStop(1, 'rgba(10,6,3,0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(-1, -1, 2, 2);
+    ctx.restore();
+  };
+  shade(64, 59, 60, 50);
+  for (const side of [-1, 1]) {
+    shade(64 + side * 15, 98, 21, 24);
+    shade(64 + side * 34, 75, 19, 29);
+  }
   return new THREE.CanvasTexture(c);
 }
 
+const TORSO_Y = 0.43;
 let sharedShadowTex: THREE.CanvasTexture | null = null;
 let sharedPawPrintTex: THREE.CanvasTexture | null = null;
 
-/**
- * 按参考图全面重塑的 3D 治愈系唐装拟人猫咪：
- * - 贴合面廓的微曲眼眸（彻底消除侧面/3/4视角眼球凸出问题）
- * - 紧贴鼻梁与鬓角的金丝圆框眼镜（暹罗款，含镜腿不悬空）
- * - 三花款专属中式小红顶瓜皮小帽
- * - 饱满柔和的梨形锦缎唐装、利落立领与三粒金盘扣
- * - 柔和锥形衣袖与白净四趾猫山竹前爪，自然轻搭桌沿不穿模
- * - 纤细灵动的 S 形卷尾
- */
 export function buildCatRig(config: CatConfig): CatRig {
+  config = resolveCatAppearance(config);
+  const tabbyWhite = isTabbyWhite(config);
+  const calico = !config.isWhiteMold && !tabbyWhite && config.pattern === 'calico';
   const spec = getBreedSpec(config.breed);
   const m = spec.morphology;
 
@@ -396,33 +447,13 @@ export function buildCatRig(config: CatConfig): CatRig {
       envMapIntensity: 0.18,
     }),
   );
-  const bellyMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: config.colors.belly,
-      roughness: furRoughness + 0.04,
-      metalness: 0.0,
-      envMapIntensity: 0.14,
-    }),
-  );
-  const earMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: config.colors.ears,
-      roughness: furRoughness,
-      metalness: 0.0,
-      envMapIntensity: 0.18,
-    }),
-  );
-  const innerEarMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: config.colors.innerEars,
-      roughness: 0.86,
-      metalness: 0.0,
-      envMapIntensity: 0.14,
-    }),
-  );
+  const earMat = trackMat(new THREE.MeshStandardMaterial({
+    vertexColors: true, roughness: furRoughness, envMapIntensity: 0.18,
+  }));
   const limbMat = trackMat(
     new THREE.MeshStandardMaterial({
       color: config.colors.limbs,
+      vertexColors: tabbyWhite,
       roughness: furRoughness,
       metalness: 0.0,
       envMapIntensity: 0.18,
@@ -482,12 +513,16 @@ export function buildCatRig(config: CatConfig): CatRig {
         )
       : trimMat;
 
-  const scleraMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xfbf8f2, roughness: 0.26 }));
-  const irisMat = trackMat(
-    new THREE.MeshStandardMaterial({ color: config.colors.eyes, roughness: 0.22, metalness: 0.06 }),
-  );
-  const pupilMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x161316, roughness: 0.14 }));
-  const catchlightMat = trackMat(new THREE.MeshBasicMaterial({ color: 0xffffff }));
+  const irisTexture = createIrisTexture(config.colors.eyes, tabbyWhite);
+  textures.push(irisTexture);
+  const eyesMat = trackMat(new THREE.MeshStandardMaterial({
+    map: irisTexture,
+    emissive: 0xffffff,
+    emissiveMap: irisTexture,
+    emissiveIntensity: tabbyWhite ? 0.21 : 0.36,
+    roughness: 0.36,
+    envMapIntensity: 0.085,
+  }));
   const noseMat = trackMat(new THREE.MeshStandardMaterial({ color: config.colors.pads, roughness: 0.46 }));
   const darkLineMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x2a1d18, roughness: 0.62 }));
 
@@ -501,245 +536,233 @@ export function buildCatRig(config: CatConfig): CatRig {
       map: sharedShadowTex,
       transparent: true,
       depthWrite: false,
-      opacity: 0.5,
+      opacity: 0.8,
     }),
   );
-  const shadowDisc = new THREE.Mesh(trackGeo(new THREE.CircleGeometry(0.52, 24)), shadowMat);
+  const shadowDisc = new THREE.Mesh(trackGeo(new THREE.CircleGeometry(0.38, 32)), shadowMat);
   shadowDisc.rotation.x = -Math.PI / 2;
-  shadowDisc.position.y = 0.014;
+  shadowDisc.position.y = 0.0015;
   root.add(shadowDisc);
 
-  // ==================== 饱满梨形锦缎唐装身躯 ====================
+  // 侧看从后坐的髋部向胸口前倾。截面依次为高度、左右半径、前后半径和脊线偏移。
   const torsoGroup = new THREE.Group();
-  torsoGroup.position.set(0, 0.43, 0);
+  torsoGroup.position.y = TORSO_Y;
   bodyPivot.add(torsoGroup);
-
   const [bx, by, bz] = m.bodyScale;
-  const jacketPoints = [
-    new THREE.Vector2(0.0, -0.32 * by),
-    new THREE.Vector2(0.22 * bx, -0.31 * by),
-    new THREE.Vector2(0.325 * bx, -0.22 * by),
-    new THREE.Vector2(0.35 * bx, -0.08 * by),
-    new THREE.Vector2(0.325 * bx, 0.07 * by),
-    new THREE.Vector2(0.265 * bx, 0.19 * by),
-    new THREE.Vector2(0.195 * bx, 0.26 * by),
-    new THREE.Vector2(0.0, 0.27 * by),
+  const profile = [
+    [-0.235, 0.0, 0.0, -0.072],
+    [-0.232, 0.216, 0.193, -0.072],
+    [-0.215, 0.228, 0.203, -0.069],
+    [-0.18, 0.224, 0.197, -0.065],
+    [-0.124, 0.209, 0.185, -0.054],
+    [-0.065, 0.195, 0.174, -0.036],
+    [-0.025, 0.193, 0.171, -0.014],
+    [0.022, 0.198, 0.174, 0.007],
+    [0.068, 0.21, 0.181, 0.023],
+    [0.115, 0.216, 0.181, 0.038],
+    [0.16, 0.205, 0.174, 0.048],
+    [0.196, 0.184, 0.161, 0.054],
+    [0.228, 0.158, 0.151, 0.057],
+    [0.25, 0, 0, 0.057],
   ];
-  const jacketGeo = trackGeo(new THREE.LatheGeometry(jacketPoints, 30));
+  const jacketGeo = trackGeo(new THREE.LatheGeometry(
+    profile.map(([y, width]) => new THREE.Vector2(width * bx, y * by)), 32, Math.PI,
+  ));
+  const jacketPositions = jacketGeo.getAttribute('position');
+  for (let i = 0; i < jacketPositions.count; i++) {
+    const [y, width, depth, center] = profile[i % profile.length];
+    const z = width === 0 ? 0 : jacketPositions.getZ(i) * depth / (width * bx);
+    jacketPositions.setZ(i, (z + center) * bz);
+    jacketGeo.attributes.uv.setY(i, (y + 0.235) / 0.485);
+  }
+  jacketGeo.computeVertexNormals();
   const jacketMesh = new THREE.Mesh(jacketGeo, outfitMat);
-  jacketMesh.scale.set(1, 1, bz / bx);
-  jacketMesh.castShadow = true;
-  jacketMesh.receiveShadow = true;
+  jacketMesh.castShadow = jacketMesh.receiveShadow = true;
   torsoGroup.add(jacketMesh);
 
-  // 可涂装肩颈毛发底托（兼容涂装工坊 body 笔刷）
-  const torsoFurDome = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.21, 18, 14)), bodyMat);
-  torsoFurDome.scale.set(bx * 0.9, by * 0.68, bz * 0.9);
-  torsoFurDome.position.set(0, 0.22 * by, 0);
+  // 短衣下方露出的腹毛与臀部仍可在工坊上色。
+  const torsoFurDome = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(1, 28, 18)), bodyMat);
+  torsoFurDome.scale.set(0.223 * bx, 0.178, 0.195 * bz);
+  torsoFurDome.position.set(0, -0.252, -0.078 * bz);
   torsoGroup.add(torsoFurDome);
   paintTargets.push({ mesh: torsoFurDome, part: 'body' });
 
-  // 利落中式立领与平滑滚边（去掉臃肿球体围脖）
   const collarBase = new THREE.Mesh(
-    trackGeo(new THREE.CylinderGeometry(0.188 * bx, 0.215 * bx, 0.075, 24, 1, true)),
+    trackGeo(new THREE.CylinderGeometry(0.158 * bx, 0.18 * bx, 0.065, 32, 1, true)),
     collarMat === trimMat ? outfitMat : collarMat,
   );
-  collarBase.position.set(0, 0.245 * by, 0);
-  torsoGroup.add(collarBase);
-
+  collarBase.scale.z = bz / bx;
+  collarBase.position.set(0, 0.245 * by, 0.057 * bz);
   const collarRim = new THREE.Mesh(
-    trackGeo(new THREE.TorusGeometry(0.192 * bx, 0.022, 12, 28)),
-    collarMat,
+    trackGeo(new THREE.TorusGeometry(0.169 * bx, 0.012, 8, 32)), collarMat,
   );
   collarRim.rotation.x = Math.PI / 2;
-  collarRim.scale.set(1, bz / bx, 1);
-  collarRim.position.set(0, 0.268 * by, 0);
-  torsoGroup.add(collarRim);
+  collarRim.scale.y = bz / bx;
+  collarRim.position.set(0, 0.249 * by, 0.057 * bz);
+  torsoGroup.add(collarBase, collarRim);
 
-  // 前襟滚边与三粒精致横排金盘扣
-  const placket = new THREE.Mesh(
-    trackGeo(new THREE.CapsuleGeometry(0.012, 0.36 * by, 6, 8)),
-    trimMat,
-  );
-  placket.position.set(0, -0.02 * by, 0.332 * bz);
-  placket.rotation.x = -0.09;
-  torsoGroup.add(placket);
-
-  const frogYs = [0.12 * by, 0.005 * by, -0.11 * by];
-  const frogZs = [0.315 * bz, 0.344 * bz, 0.338 * bz];
-  for (let i = 0; i < 3; i++) {
-    const frogGroup = new THREE.Group();
-    frogGroup.position.set(0, frogYs[i], frogZs[i]);
-    const bar = new THREE.Mesh(trackGeo(new THREE.CapsuleGeometry(0.0095, 0.078, 4, 8)), trimMat);
-    bar.rotation.z = Math.PI / 2;
-    const knotBead = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.016, 10, 8)), trimMat);
-    knotBead.position.z = 0.006;
-    const leftLoop = new THREE.Mesh(trackGeo(new THREE.TorusGeometry(0.012, 0.0048, 6, 10)), trimMat);
-    leftLoop.position.x = -0.039;
-    const rightLoop = new THREE.Mesh(trackGeo(new THREE.TorusGeometry(0.012, 0.0048, 6, 10)), trimMat);
-    rightLoop.position.x = 0.039;
-    frogGroup.add(bar, knotBead, leftLoop, rightLoop);
-    torsoGroup.add(frogGroup);
+  // 从领口探出的白胸毛，收尖在第一粒盘扣上方。
+  if (tabbyWhite) {
+    const bib = trackGeo(new THREE.SphereGeometry(1, 32, 16));
+    const pos = bib.getAttribute('position');
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+      const edge = Math.max(0, -y) * Math.cos(x * 13);
+      pos.setXYZ(i, x * m.neckFluff * (1 + 0.45 * y), 0.273 + 0.085 * y - edge * 0.009,
+        0.219 + z * 0.047 - 0.046 * x * x - 0.014 * y);
+    }
+    bib.computeVertexNormals();
+    const bibMat = trackMat(new THREE.MeshStandardMaterial({ color: config.colors.belly, roughness: furRoughness }));
+    torsoGroup.add(new THREE.Mesh(bib, bibMat));
   }
 
-  // ==================== 参考图风格圆润猫头与贴面五官 ====================
+  // 前襟和盘扣共用衣身截面，随着胸腹曲线贴合。
+  const seam = profile.slice(2, -1).map(([y, , depth, center]) =>
+    new THREE.Vector3(0, y * by, (center + depth) * bz + 0.002));
+  const placket = new THREE.Mesh(
+    trackGeo(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(seam), 20, 0.0065, 6)), trimMat,
+  );
+  torsoGroup.add(placket);
+  const loopGeo = trackGeo(new THREE.TorusGeometry(0.009, 0.0035, 6, 10));
+  const beadGeo = trackGeo(new THREE.SphereGeometry(0.013, 10, 8));
+  for (const index of [8, 6, 4]) {
+    const frog = new THREE.Group();
+    frog.position.copy(seam[index]);
+    frog.position.z += 0.005;
+    const knot = new THREE.Mesh(beadGeo, trimMat);
+    knot.position.z = 0.006;
+    frog.add(knot);
+    for (const side of [-1, 1]) {
+      const loop = new THREE.Mesh(loopGeo, trimMat);
+      loop.position.x = side * 0.024;
+      loop.scale.x = 1.95;
+      loop.rotation.y = side * 0.13;
+      frog.add(loop);
+    }
+    torsoGroup.add(frog);
+  }
+
   const headGroup = new THREE.Group();
-  headGroup.position.set(0, 0.44 * by + 0.045, 0.015);
+  headGroup.position.set(0, 0.44 * by + 0.048, 0.084);
   torsoGroup.add(headGroup);
 
-  const [hx, hy, hz] = m.headScale;
-  const headRx = 0.285 * hx * 1.1;
-  const headRy = 0.285 * hy * 0.94;
-  const headRz = 0.285 * hz * 0.98;
-
-  const headMesh = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.285, 32, 24)), headMat);
-  // 注意：rotation.y = -PI/2 会将局部 X 映射到世界 +Z（纵深），局部 Z 映射到世界 -X（脸宽）！
-  // 因此必须将局部缩放设为 (hz*0.98, hy*0.94, hx*1.1)，才能让猫头圆润宽颊且与 headRx/headRz 精确一致！
-  headMesh.scale.set(hz * 0.98, hy * 0.94, hx * 1.1);
-  headMesh.rotation.y = -Math.PI / 2;
+  const head = sculptHead(spec);
+  const { rx: headRx, ry: headRy, rz: headRz, eyeX: eyeOffsetX, eyeY: eyeOffsetY, surfaceZ } = head;
+  const headMesh = new THREE.Mesh(trackGeo(head.geometry), headMat);
   headMesh.castShadow = true;
   headGroup.add(headMesh);
   paintTargets.push({ mesh: headMesh, part: 'head' });
 
-  // 贴面微凸口鼻枕（柔和融入脸颊轮廓）
-  const muzzleMat = config.pattern === 'point' ? earMat : bellyMat;
-  for (const side of [-1, 1]) {
-    const muzzle = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.056, 14, 12)), muzzleMat);
-    muzzle.position.set(side * 0.048 * hx, -0.056 * hy, headRz * 0.91);
-    muzzle.scale.set(1.12, 0.78, 0.54);
-    headGroup.add(muzzle);
-  }
+  const { geometry: eyeGeometry, blink } = createEyes(head);
+  const eyes = new THREE.Mesh(trackGeo(eyeGeometry), eyesMat);
+  headGroup.add(eyes);
 
-  // 精致小巧倒三角鼻尖（紧贴脸面清晰可见）
-  const nose = new THREE.Mesh(trackGeo(new THREE.ConeGeometry(0.023, 0.02, 3)), noseMat);
-  nose.rotation.x = Math.PI * 0.5;
-  nose.rotation.z = Math.PI;
-  nose.position.set(0, -0.026 * hy, headRz + 0.012);
+  const pointOnFace = (x: number, y: number, offset = 0.003) =>
+    new THREE.Vector3(x, y, surfaceZ(x, y) + offset);
+  const line = (points: THREE.Vector3[], radius: number, material: THREE.Material = darkLineMat) => {
+    const curve = new THREE.CatmullRomCurve3(points);
+    const geo = trackGeo(new THREE.TubeGeometry(curve, 12, radius, 6));
+    headGroup.add(new THREE.Mesh(geo, material));
+    return geo;
+  };
+
+  // 圆角倒三角鼻镜，鼻翼略宽，下端接人中和沿口鼻垫弯曲的唇线。
+  const noseY = -headRy * 0.185;
+  const noseGeo = trackGeo(new THREE.SphereGeometry(1, 20, 12));
+  const nosePos = noseGeo.getAttribute('position');
+  for (let i = 0; i < nosePos.count; i++) {
+    const y = nosePos.getY(i);
+    const x = nosePos.getX(i) * (0.029 + y * 0.017);
+    nosePos.setXYZ(i, x, 0.019 * y - 0.003 * Math.exp(-((x * 95) ** 2)), 0.017 * nosePos.getZ(i));
+  }
+  noseGeo.computeVertexNormals();
+  const nose = new THREE.Mesh(noseGeo, noseMat);
+  nose.position.copy(pointOnFace(0, noseY, 0.008));
   headGroup.add(nose);
+  const mouthY = -headRy * 0.325;
+  line([pointOnFace(0, noseY), pointOnFace(0, noseY - 0.024), pointOnFace(0, mouthY)], 0.0028);
 
-  // 柔和 ':3' 微笑唇线
-  for (const side of [-1, 1]) {
-    const smileArc = new THREE.Mesh(
-      trackGeo(new THREE.TorusGeometry(0.024, 0.0052, 6, 12, Math.PI * 0.8)),
-      darkLineMat,
-    );
-    smileArc.position.set(side * 0.024 * hx, -0.058 * hy, headRz + 0.006);
-    smileArc.rotation.z = Math.PI * 1.1;
-    smileArc.rotation.y = side * 0.16;
-    headGroup.add(smileArc);
-  }
+  const mouth = createMouth(head, tabbyWhite);
+  const lips = new THREE.Mesh(trackGeo(mouth.geometry), trackMat(new THREE.MeshBasicMaterial({ vertexColors: true })));
+  headGroup.add(lips);
+  const express = (closed: number, smile = 0, openMouth = 0) => {
+    blink(THREE.MathUtils.clamp(closed, -0.12, 1), smile);
+    mouth.pose(openMouth, smile);
+  };
 
-  // 纤细自然胡须（深色猫配雪白胡须，浅色猫配暖炭胡须）
-  const isDarkCoat =
-    !config.isWhiteMold &&
-    (config.colors.body.toLowerCase().startsWith('#1') ||
-      config.colors.body.toLowerCase().startsWith('#2') ||
-      config.colors.body.toLowerCase().startsWith('#3'));
-  const whiskerMat = trackMat(
-    new THREE.MeshBasicMaterial({ color: isDarkCoat ? 0xf5f2ea : 0x4b3b30 }),
-  );
-  const whiskerGeo = trackGeo(new THREE.CylinderGeometry(0.0028, 0.0014, 0.135, 5));
+  const coat = new THREE.Color(config.colors.body);
+  const darkCoat = coat.r * 0.3 + coat.g * 0.6 + coat.b * 0.1 < 0.12 || config.pattern === 'point' || tabbyWhite;
+  const whiskerMat = trackMat(new THREE.MeshStandardMaterial({
+    color: darkCoat ? 0xf5f2ea : 0x614d3b, roughness: 0.8,
+  }));
+  const follicleGeo = trackGeo(new THREE.SphereGeometry(0.0024, 6, 4));
   for (const side of [-1, 1]) {
+    const nostril = new THREE.Mesh(follicleGeo, darkLineMat);
+    nostril.position.copy(nose.position).add(new THREE.Vector3(side * 0.016, 0.0005, 0.013));
+    nostril.scale.set(2.3, 1.15, 0.75);
+    nostril.rotation.z = side * 0.32;
+    headGroup.add(nostril);
+    if (m.hairless) continue;
     for (let w = -1; w <= 1; w++) {
-      const wh = new THREE.Mesh(whiskerGeo, whiskerMat);
-      wh.position.set(side * headRx * 0.66, -0.052 * hy + w * 0.022, headRz * 0.78);
-      wh.rotation.z = side * (Math.PI / 2 + w * 0.14);
-      wh.rotation.y = -side * 0.34;
-      headGroup.add(wh);
+      const wx = side * (0.098 + 0.006 * w);
+      const wy = mouthY + 0.009 + w * 0.014;
+      for (let i = 0; i < 2; i++) {
+        const dot = new THREE.Mesh(follicleGeo, tabbyWhite ? darkLineMat : whiskerMat);
+        dot.position.copy(pointOnFace(wx - side * i * 0.014, wy + i * 0.005, 0.001));
+        headGroup.add(dot);
+      }
+      const start = pointOnFace(wx, wy);
+      const whisker = line([
+        start,
+        new THREE.Vector3(side * headRx * 0.54, wy + 0.011 + 0.014 * w, start.z + 0.018),
+        new THREE.Vector3(side * headRx * 0.91, wy + 0.004 + 0.032 * w, start.z - 0.012),
+        new THREE.Vector3(side * headRx * (1.24 - 0.09 * w * w), wy - 0.043 + 0.055 * w, start.z - 0.082),
+      ], tabbyWhite ? 0.00235 : 0.00165, whiskerMat);
+      const positions = whisker.getAttribute('position');
+      const uvs = whisker.getAttribute('uv');
+      const center = new THREE.Vector3();
+      const vertex = new THREE.Vector3();
+      for (let i = 0; i < positions.count; i++) {
+        const t = uvs.getX(i);
+        whisker.parameters.path.getPointAt(t, center);
+        vertex.fromBufferAttribute(positions, i).lerp(center, 0.84 * t);
+        positions.setXYZ(i, vertex.x, vertex.y, vertex.z);
+      }
     }
   }
 
-  // 核心重塑：严密贴合椭球脸廓的治愈系圆眸（零深埋、零凸球！）
-  const eyeOffsetX = 0.106 * hx;
-  const eyeOffsetY = 0.026 * hy;
-  const eyeNormSq = Math.min(
-    0.85,
-    (eyeOffsetX / headRx) ** 2 + (eyeOffsetY / headRy) ** 2,
-  );
-  const eyeSurfaceZ = headRz * Math.sqrt(1 - eyeNormSq);
-
-  const buildEye = (side: number) => {
-    const eyeGroup = new THREE.Group();
-    eyeGroup.position.set(side * eyeOffsetX, eyeOffsetY, eyeSurfaceZ - 0.001);
-    eyeGroup.rotation.y = side * 0.34;
-    eyeGroup.rotation.x = -0.07;
-
-    const rim = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.056, 18, 14)), darkLineMat);
-    rim.scale.set(1.06, 1.08, 0.16);
-    rim.position.z = 0.001;
-    eyeGroup.add(rim);
-
-    const sclera = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.051, 18, 14)), scleraMat);
-    sclera.scale.set(1.02, 1.05, 0.19);
-    sclera.position.z = 0.003;
-    eyeGroup.add(sclera);
-
-    const iris = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.04, 16, 12)), irisMat);
-    iris.scale.set(1.0, 1.06, 0.17);
-    iris.position.z = 0.009;
-    eyeGroup.add(iris);
-
-    const pupil = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.025, 14, 10)), pupilMat);
-    pupil.scale.set(0.86, 1.1, 0.14);
-    pupil.position.z = 0.0135;
-    eyeGroup.add(pupil);
-
-    const shineBig = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.011, 8, 8)), catchlightMat);
-    shineBig.scale.set(1, 1, 0.32);
-    shineBig.position.set(0.013, 0.016, 0.0175);
-    const shineSmall = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.0052, 6, 6)), catchlightMat);
-    shineSmall.scale.set(1, 1, 0.32);
-    shineSmall.position.set(-0.012, -0.013, 0.017);
-    eyeGroup.add(shineBig, shineSmall);
-
-    const lidGeo = trackGeo(
-      new THREE.SphereGeometry(0.059, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.54),
-    );
-    const lid = new THREE.Mesh(lidGeo, headMat);
-    lid.scale.set(1.06, 1.08, 0.28);
-    lid.position.z = 0.006;
-    lid.rotation.x = -Math.PI * 0.58;
-    eyeGroup.add(lid);
-
-    headGroup.add(eyeGroup);
-    return lid;
-  };
-  const leftEyelid = buildEye(-1);
-  const rightEyelid = buildEye(1);
-
-  // 暹罗款贴面金丝圆框眼镜（紧贴鼻梁与鬓角，不埋头也不悬空）
+  // 镜桥和镜腿跟随每个品种的眼距、鼻梁高度。
   if (!config.isWhiteMold && (spec.hasGlasses || spec.id === 'siamese')) {
     const glassesMat = trackMat(
       new THREE.MeshStandardMaterial({ color: 0xe2bb62, roughness: 0.26, metalness: 0.84 }),
     );
-    const glassZ = eyeSurfaceZ + 0.024;
-    const leftLens = new THREE.Mesh(trackGeo(new THREE.TorusGeometry(0.065, 0.0056, 8, 28)), glassesMat);
-    leftLens.position.set(-eyeOffsetX, eyeOffsetY, glassZ);
-    leftLens.rotation.y = -0.24;
-    const rightLens = new THREE.Mesh(trackGeo(new THREE.TorusGeometry(0.065, 0.0056, 8, 28)), glassesMat);
-    rightLens.position.set(eyeOffsetX, eyeOffsetY, glassZ);
-    rightLens.rotation.y = 0.24;
-
-    const bridge = new THREE.Mesh(
-      trackGeo(new THREE.TorusGeometry(0.036, 0.0048, 6, 14, Math.PI * 0.72)),
-      glassesMat,
-    );
-    bridge.position.set(0, eyeOffsetY - 0.004, glassZ + 0.015);
-    bridge.rotation.z = Math.PI * 0.14;
-
-    const templeGeo = trackGeo(new THREE.CylinderGeometry(0.0042, 0.0036, 0.18, 6));
-    templeGeo.rotateX(Math.PI / 2);
+    const glassZ = surfaceZ(eyeOffsetX, eyeOffsetY) + 0.064;
+    const lensRadius = head.eyeWidth + 0.022;
+    const frame = trackGeo(new THREE.TorusGeometry(lensRadius, 0.0048, 8, 36));
+    const tilt = 0.42;
+    const bridgeX = eyeOffsetX - lensRadius * Math.cos(tilt);
+    const bridgeZ = glassZ + lensRadius * Math.sin(tilt);
+    line([
+      new THREE.Vector3(-bridgeX, eyeOffsetY, bridgeZ),
+      new THREE.Vector3(0, eyeOffsetY + 0.016, bridgeZ + 0.012),
+      new THREE.Vector3(bridgeX, eyeOffsetY, bridgeZ),
+    ], 0.0045, glassesMat);
     for (const side of [-1, 1]) {
-      const temple = new THREE.Mesh(templeGeo, glassesMat);
-      temple.position.set(side * (eyeOffsetX + 0.064), eyeOffsetY + 0.006, glassZ - 0.095);
-      temple.rotation.y = -side * 0.18;
-      headGroup.add(temple);
+      const rim = new THREE.Mesh(frame, glassesMat);
+      rim.position.set(side * eyeOffsetX, eyeOffsetY, glassZ);
+      rim.rotation.y = side * tilt;
+      headGroup.add(rim);
+      line([
+        new THREE.Vector3(side * (eyeOffsetX + lensRadius * Math.cos(tilt)), eyeOffsetY, glassZ - lensRadius * Math.sin(tilt)),
+        new THREE.Vector3(side * headRx * 0.83, eyeOffsetY + 0.008, 0.208),
+        new THREE.Vector3(side * headRx * 0.99, eyeOffsetY + 0.018, 0.08),
+        new THREE.Vector3(side * headRx * 0.94, eyeOffsetY + 0.032, -0.01),
+      ], 0.0045, glassesMat);
     }
-    headGroup.add(leftLens, rightLens, bridge);
   }
 
   // 三花款专属中式瓜皮小帽（更饱满精致的深靛帽身 + 金边 + 朱红顶珠）
-  if (!config.isWhiteMold && (spec.hasMandarinCap || config.pattern === 'calico')) {
+  if (calico) {
     const capMat = trackMat(
       new THREE.MeshStandardMaterial({ color: 0x242736, roughness: 0.58, metalness: 0.08 }),
     );
@@ -747,7 +770,7 @@ export function buildCatRig(config: CatConfig): CatRig {
       new THREE.MeshStandardMaterial({ color: 0xd13328, roughness: 0.34, metalness: 0.12 }),
     );
     const capGroup = new THREE.Group();
-    capGroup.position.set(0, headRy * 0.72, -0.008);
+    capGroup.position.set(0, headRy * 0.86, 0.008);
 
     const capDome = new THREE.Mesh(
       trackGeo(new THREE.SphereGeometry(0.132, 24, 14, 0, Math.PI * 2, 0, Math.PI * 0.46)),
@@ -764,35 +787,18 @@ export function buildCatRig(config: CatConfig): CatRig {
     headGroup.add(capGroup);
   }
 
-  // 自然融合于颅骨的俏皮尖耳（三花款按参考图左黑右白配耳！）
-  const calicoLeftEarMat =
-    !config.isWhiteMold && config.pattern === 'calico'
-      ? trackMat(new THREE.MeshStandardMaterial({ color: 0x2a282c, roughness: furRoughness }))
-      : earMat;
-
+  const baseEarZ = 0.13 + m.earFlare;
   const buildEar = (side: number) => {
-    const earPivot = new THREE.Group();
-    earPivot.position.set(side * headRx * 0.56, headRy * 0.68, -0.012);
-    earPivot.rotation.z = -side * (0.24 + m.earFlare);
-
-    const outer = new THREE.Mesh(
-      trackGeo(new THREE.ConeGeometry(m.earWidth * 0.58, m.earHeight * 0.96, 16)),
-      side === -1 ? calicoLeftEarMat : earMat,
-    );
-    outer.position.y = m.earHeight * 0.4;
-    outer.scale.set(1, 1, 0.58);
-    earPivot.add(outer);
-
-    const inner = new THREE.Mesh(
-      trackGeo(new THREE.ConeGeometry(m.earWidth * 0.34, m.earHeight * 0.66, 12)),
-      innerEarMat,
-    );
-    inner.position.set(0, m.earHeight * 0.36, 0.032);
-    inner.scale.set(1, 1, 0.38);
-    earPivot.add(inner);
-
-    headGroup.add(earPivot);
-    return earPivot;
+    const pivot = new THREE.Group();
+    pivot.position.set(side * headRx * 0.57, headRy * 0.585, -0.014);
+    pivot.rotation.z = -side * baseEarZ;
+    const color = side < 0 && calico
+      ? '#2a282c' : config.colors.ears;
+    const ear = new THREE.Mesh(trackGeo(sculptEar(spec, side, color, config.colors.innerEars)), earMat);
+    ear.castShadow = true;
+    pivot.add(ear);
+    headGroup.add(pivot);
+    return pivot;
   };
   const leftEar = buildEar(-1);
   const rightEar = buildEar(1);
@@ -807,9 +813,14 @@ export function buildCatRig(config: CatConfig): CatRig {
       opacity: 0.92,
     }),
   );
-  const cheekPawPrint = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(0.16, 0.16)), pawPrintMat);
-  cheekPawPrint.position.set(headRx * 0.62, -0.02 * hy, headRz * 0.9);
-  cheekPawPrint.rotation.y = 0.52;
+  const printGeo = trackGeo(new THREE.PlaneGeometry(0.132, 0.14, 8, 8));
+  const printPos = printGeo.attributes.position;
+  for (let i = 0; i < printPos.count; i++) {
+    const x = headRx * 0.59 + printPos.getX(i);
+    const y = -0.078 + printPos.getY(i);
+    printPos.setXYZ(i, x, y, surfaceZ(x, y) + 0.005);
+  }
+  const cheekPawPrint = new THREE.Mesh(printGeo, pawPrintMat);
   cheekPawPrint.visible = false;
   headGroup.add(cheekPawPrint);
 
@@ -851,139 +862,10 @@ export function buildCatRig(config: CatConfig): CatRig {
   heartMark.add(hLeft, hRight, hTip);
   headGroup.add(heartMark);
 
-  // ==================== 柔和锥形唐装衣袖与圆润猫山竹白爪 ====================
-  const buildArm = (side: number) => {
-    const armPivot = new THREE.Group();
-    armPivot.position.set(side * (0.29 * bx), 0.125 * by, 0.05);
-
-    // 柔和圆肩衔接，消除僵硬硬柱感
-    const shoulder = new THREE.Mesh(
-      trackGeo(new THREE.SphereGeometry(0.088 * m.limbThickness, 14, 12)),
-      outfitMat,
-    );
-    armPivot.add(shoulder);
-
-    const sleeve = new THREE.Mesh(
-      trackGeo(new THREE.CylinderGeometry(0.076 * m.limbThickness, 0.096 * m.limbThickness, 0.22, 16)),
-      outfitMat,
-    );
-    sleeve.position.set(0, -0.065, 0.085);
-    sleeve.rotation.x = -0.92;
-    sleeve.castShadow = true;
-    armPivot.add(sleeve);
-
-    const cuff = new THREE.Mesh(
-      trackGeo(new THREE.TorusGeometry(0.093 * m.limbThickness, 0.016, 8, 20)),
-      trimMat,
-    );
-    cuff.position.set(0, -0.132, 0.172);
-    cuff.rotation.x = Math.PI / 2 - 0.92;
-    armPivot.add(cuff);
-
-    const forearm = new THREE.Mesh(
-      trackGeo(new THREE.CylinderGeometry(0.058 * m.limbThickness, 0.064 * m.limbThickness, 0.085, 12)),
-      limbMat,
-    );
-    forearm.position.set(0, -0.155, 0.21);
-    forearm.rotation.x = -1.04;
-    armPivot.add(forearm);
-
-    const pawGroup = new THREE.Group();
-    pawGroup.position.set(0, -0.178, 0.262);
-    armPivot.add(pawGroup);
-
-    const palm = new THREE.Mesh(
-      trackGeo(new THREE.SphereGeometry(0.076 * m.limbThickness, 14, 12)),
-      pawMat,
-    );
-    palm.scale.set(1.06, 0.82, 1.1);
-    pawGroup.add(palm);
-
-    const toeOffsets = [-0.044, -0.015, 0.015, 0.044];
-    const toeGeo = trackGeo(new THREE.SphereGeometry(0.025 * m.limbThickness, 10, 8));
-    const toePadGeo = trackGeo(new THREE.SphereGeometry(0.014 * m.limbThickness, 8, 6));
-    for (let i = 0; i < 4; i++) {
-      const tx = toeOffsets[i] * m.limbThickness;
-      const tz = (i === 1 || i === 2 ? 0.062 : 0.045) * m.limbThickness;
-      const toe = new THREE.Mesh(toeGeo, pawMat);
-      toe.position.set(tx, -0.01, tz);
-      toe.scale.set(0.95, 0.86, 1.12);
-      pawGroup.add(toe);
-
-      const tPad = new THREE.Mesh(toePadGeo, padMat);
-      tPad.position.set(tx, -0.03, tz + 0.007);
-      pawGroup.add(tPad);
-    }
-
-    const mainPad = new THREE.Mesh(
-      trackGeo(new THREE.SphereGeometry(0.034 * m.limbThickness, 10, 8)),
-      padMat,
-    );
-    mainPad.scale.set(1.12, 0.52, 0.92);
-    mainPad.position.set(0, -0.045, 0.006);
-    pawGroup.add(mainPad);
-
-    torsoGroup.add(armPivot);
-    return armPivot;
-  };
-  const leftArm = buildArm(-1);
-  const rightArm = buildArm(1);
-
-  // ==================== 后腿坐姿 ====================
-  const buildLeg = (side: number) => {
-    const legPivot = new THREE.Group();
-    legPivot.position.set(side * 0.15 * bx, 0.21, 0.03);
-
-    const thigh = new THREE.Mesh(
-      trackGeo(new THREE.CapsuleGeometry(0.066 * m.limbThickness, 0.13, 6, 10)),
-      limbMat,
-    );
-    thigh.position.set(0, -0.085, 0.02);
-    legPivot.add(thigh);
-
-    const foot = new THREE.Mesh(
-      trackGeo(new THREE.SphereGeometry(0.072 * m.limbThickness, 12, 10)),
-      pawMat,
-    );
-    foot.scale.set(0.94, 0.62, 1.24);
-    foot.position.set(0, -0.18, 0.065);
-    legPivot.add(foot);
-
-    bodyPivot.add(legPivot);
-    return legPivot;
-  };
-  const leftLeg = buildLeg(-1);
-  const rightLeg = buildLeg(1);
-
-  // ==================== 纤细灵动 S 形弯尾（参考图比例） ====================
-  const tailPivot = new THREE.Group();
-  tailPivot.position.set(0, -0.2 * by, -0.3 * bz);
-  torsoGroup.add(tailPivot);
-
-  const tLen = m.tailLength;
-  const tailCurve = new THREE.CatmullRomCurve3([
-    new THREE.Vector3(0, 0, 0),
-    new THREE.Vector3(0.02, 0.02, -tLen * 0.34),
-    new THREE.Vector3(0.06, tLen * 0.2, -tLen * 0.64),
-    new THREE.Vector3(0.03, tLen * 0.48, -tLen * 0.72),
-    new THREE.Vector3(-0.02, tLen * 0.62, -tLen * 0.66),
-  ]);
-  const tailTube = new THREE.Mesh(
-    trackGeo(new THREE.TubeGeometry(tailCurve, 22, m.tailThickness * 0.72, 10, false)),
-    tailMat,
+  const { leftArm, rightArm, leftLeg, rightLeg, tailPivot, tailTip, tailTube } = buildCatLimbs(
+    m, torsoGroup, bodyPivot, { outfitMat, trimMat, limbMat, pawMat, padMat, tailMat }, trackGeo, tabbyWhite,
   );
-  tailPivot.add(tailTube);
   paintTargets.push({ mesh: tailTube, part: 'tail' });
-
-  const tailTip = new THREE.Group();
-  tailTip.position.set(-0.02, tLen * 0.62, -tLen * 0.66);
-  tailPivot.add(tailTip);
-
-  const tailTipCap = new THREE.Mesh(
-    trackGeo(new THREE.SphereGeometry(m.tailThickness * 0.76, 10, 10)),
-    tailMat,
-  );
-  tailTip.add(tailTipCap);
 
   const hitProxy = new THREE.Mesh(
     trackGeo(new THREE.CylinderGeometry(0.42, 0.42, 1.38, 10)),
@@ -999,8 +881,8 @@ export function buildCatRig(config: CatConfig): CatRig {
     trackGeo,
     new Set<THREE.Object3D>([
       headMesh,
-      leftEyelid,
-      rightEyelid,
+      eyes,
+      lips,
       leftEar,
       rightEar,
       cheekPawPrint,
@@ -1012,12 +894,10 @@ export function buildCatRig(config: CatConfig): CatRig {
   compactStaticChildren(
     torsoGroup,
     trackGeo,
-    new Set<THREE.Object3D>([jacketMesh, torsoFurDome, headGroup, leftArm, rightArm, tailPivot]),
+    new Set<THREE.Object3D>([jacketMesh, torsoFurDome, headGroup, leftArm, rightArm]),
   );
   compactStaticChildren(leftArm, trackGeo);
   compactStaticChildren(rightArm, trackGeo);
-  compactStaticChildren(leftEar, trackGeo);
-  compactStaticChildren(rightEar, trackGeo);
   compactStaticChildren(leftLeg, trackGeo);
   compactStaticChildren(rightLeg, trackGeo);
   compactStaticChildren(dizzyStars, trackGeo);
@@ -1037,14 +917,13 @@ export function buildCatRig(config: CatConfig): CatRig {
     rightLeg,
     tailPivot,
     tailTip,
-    leftEyelid,
-    rightEyelid,
+    express,
     cheekPawPrint,
     dizzyStars,
     angerMark,
     heartMark,
     hitProxy,
-    baseEarZ: 0.24 + m.earFlare,
+    baseEarZ,
     paintTargets,
     paintCanvases: {
       head: headSurface,
@@ -1062,9 +941,15 @@ export function disposeCatRig(rig: CatRig): void {
   rig.disposables.textures.forEach((t) => t.dispose());
 }
 
-/**
- * 赋予猫咪更自然的生命感：错峰呼吸、随机感眨眼、偶发轻抖耳尖、温和视线追踪与坐姿松弛感。
- */
+/** 带缓入缓出的独立动作，结束后严格回到静止值。 */
+function pulse(t: number, start: number, duration: number) {
+  if (t <= start || t >= start + duration) return 0;
+  return Math.sin((t - start) * Math.PI / duration) ** 2;
+}
+
+const TEMPO = { orange: 0.93, siamese: 1.02, ragdoll: 1, american_shorthair: 0.97, sphynx: 1.09 };
+
+/** 坐姿待机、牌局情绪与轻点回应共享骨骼。摸牌/出牌时前爪交给牌桌的动作编排。 */
 export function updateCatIdleAnimation(
   rig: CatRig,
   elapsed: number,
@@ -1072,66 +957,74 @@ export function updateCatIdleAnimation(
   seated: boolean,
   gazeYaw = 0,
   mood: 'neutral' | 'happy' | 'sad' | 'alert' = 'neutral',
+  petTime = Infinity,
+  action: 'idle' | 'draw' | 'discard' | 'meld' | 'dice' = 'idle',
 ): void {
-  const t = elapsed + phaseOffset;
+  const t = elapsed * TEMPO[rig.config.breed] + phaseOffset;
+  const tabby = isTabbyWhite(rig.config);
+  const playing = action !== 'idle';
+  const happy = mood === 'happy';
+  const sad = mood === 'sad';
+  const alert = mood === 'alert' || action === 'draw';
+  const cycle = t % 14;
+  const free = !playing && mood === 'neutral' && petTime > 1.7;
+  const listen = free ? pulse(cycle, 1.5, 2.2) : 0;
+  const stretch = free ? pulse(cycle, 5.6, 1.9) : 0;
+  const call = free ? pulse(cycle, 6.02, 0.95) : 0;
+  const drowse = free ? pulse(cycle, 10.2, 1.95) : 0;
+  const pet = pulse(petTime, 0, 1.68);
+  const delight = pulse(petTime, 0.05, 1.25);
+  const gaze = Math.sin(t * 1.22) * Math.max(0, Math.cos(t * 0.69)) ** 4;
+  const yaw = THREE.MathUtils.clamp(gazeYaw + gaze * 0.1 + listen * 0.23, -0.36, 0.36);
+  const lift = (tabby ? -0.127 : -0.03) + (seated ? 0.067 : 0);
+  const pitch = (sad ? 0.19 : lift) - (happy ? 0.09 : 0) + 0.09 * drowse
+    - 0.16 * stretch - 0.105 * pet - 0.055 * listen + (action === 'discard' ? 0.11 : 0);
 
-  // 柔和呼吸起伏（每次重设前倾角，避免动作结束后残余歪斜）
-  rig.torsoGroup.scale.y = 1 + Math.sin(t * 1.95) * 0.014;
+  setCatRestPose(rig, 1 + Math.sin(t * 1.95) * 0.009 + 0.019 * stretch);
   rig.torsoGroup.rotation.x = 0;
-  rig.headGroup.rotation.z = Math.sin(t * 0.92) * 0.022;
+  rig.headGroup.rotation.z = (tabby ? -0.075 : 0) + Math.sin(t * 0.92) * 0.024
+    + 0.21 * listen - 0.15 * stretch + 0.19 * pet;
+  rig.headGroup.rotation.y += (yaw - rig.headGroup.rotation.y) * 0.11;
+  rig.headGroup.rotation.x = pitch + 0.014 * Math.sin(t * 1.95 + 0.8);
 
-  // 平滑视线跟随（克制小幅转头，绝不机械摇头）
-  const clampedGaze = Math.max(-0.32, Math.min(0.32, gazeYaw));
-  rig.headGroup.rotation.y += (clampedGaze - rig.headGroup.rotation.y) * 0.08;
-
-  // 情绪低头/抬头微反馈（放炮略垂耳低头、起胡轻扬头）
-  const targetHeadX = mood === 'sad' ? 0.16 : mood === 'happy' ? -0.08 : 0.02;
-  rig.headGroup.rotation.x += (targetHeadX - rig.headGroup.rotation.x) * 0.08;
-
-  // 自然错峰眨眼（含偶发二次轻眨）
   const period = 3.7 + (phaseOffset % 1.3);
-  const blinkCycle = t % period;
-  let blinkAmt = 0;
-  if (blinkCycle > period - 0.17) {
-    blinkAmt = Math.sin(((blinkCycle - (period - 0.17)) / 0.17) * Math.PI);
-  } else if (phaseOffset > 2 && blinkCycle > period - 0.42 && blinkCycle < period - 0.28) {
-    blinkAmt = Math.sin(((blinkCycle - (period - 0.42)) / 0.14) * Math.PI) * 0.85;
+  const blinkTime = t % period;
+  const blink = pulse(blinkTime, period - 0.24, 0.24)
+    + (phaseOffset > 2 ? pulse(blinkTime, period - 0.53, 0.19) : 0);
+  const joy = happy ? 0.88 + 0.12 * Math.cos(5 * t) : 0;
+  const smile = sad ? -0.8 : Math.max(joy, delight, 0.38 * call);
+  const close = sad ? 0.33 : alert ? -0.11 : action === 'discard' ? 0.23 : 0;
+  const lids = Math.max(close + (1 - close) * blink, joy, 1.23 * delight, 1.14 * drowse, 0.36 * call);
+  const meow = Math.max(call, pulse(petTime, 0.16, 0.63), 0.58 * pulse(petTime, 0.8, 0.43));
+  rig.express(alert && blink === 0 ? close : lids, smile,
+    happy ? 0.48 + 0.19 * Math.sin(t * 8) : alert ? 0.31 : meow);
+
+  // 先转耳听声，再跟着歪头。两耳各自轻弹，失落时向外放平。
+  const earTime = (t + phaseOffset * 1.7) % 6.2;
+  const left = pulse(earTime, 0.23, 0.27) * 0.24 - pulse(earTime, 0.5, 0.19) * 0.08;
+  const right = pulse(earTime, 3.1, 0.27) * 0.23 - pulse(earTime, 3.37, 0.19) * 0.08;
+  const spread = rig.baseEarZ + (sad ? 0.4 : alert ? -0.125 : 0) + 0.16 * (drowse + pet);
+  rig.leftEar.rotation.set(-0.15 * pet, -0.08 + 0.15 * gaze + left, spread + left);
+  rig.rightEar.rotation.set(-0.22 * listen, 0.08 + 0.15 * gaze - right - listen * 0.3, -spread - right - 0.16 * listen);
+
+  if (free || pet > 0) {
+    const reach = pulse(petTime, 0.05, 1.46);
+    const paw = stretch * (seated ? 0.55 : 0.84) + reach * 1.77;
+    rig.leftArm.rotation.x -= paw;
+    rig.leftArm.rotation.z -= 0.31 * paw;
+    if (reach > 0) rig.leftArm.rotation.z += 0.16 * Math.sin(petTime * 14) * reach;
   }
-  const lidAngle = -Math.PI * 0.56 + blinkAmt * Math.PI * 0.52;
-  rig.leftEyelid.rotation.x = lidAngle;
-  rig.rightEyelid.rotation.x = lidAngle;
+  const swish = t * (happy ? 3.8 : alert ? 3 : 1.9);
+  rig.tailPivot.rotation.set(0, Math.sin(swish) * (sad ? 0.012 : 0.032), 0);
+  rig.tailTip.rotation.z = Math.sin(swish - 0.55) * 0.16 + (listen + pet) * 0.21;
+}
 
-  // 左右耳错峰独立微颤（使用构建期缓存的 baseEarZ，消除每帧 getBreedSpec 查表开销）
-  const baseEarZ = rig.baseEarZ;
-  const earCycle = (t * 0.8 + phaseOffset * 1.7) % 6.2;
-  const leftTwitch = earCycle < 0.22 ? Math.sin((earCycle / 0.22) * Math.PI * 2) * 0.11 : 0;
-  const rightTwitch =
-    earCycle > 3.1 && earCycle < 3.32
-      ? Math.sin(((earCycle - 3.1) / 0.22) * Math.PI * 2) * 0.11
-      : 0;
-  const droop = mood === 'sad' ? 0.22 : mood === 'alert' ? -0.08 : 0;
-  rig.leftEar.rotation.z = baseEarZ + droop + leftTwitch;
-  rig.rightEar.rotation.z = -(baseEarZ + droop) - rightTwitch;
-
-  // 优雅 S 尾慢摆（归位 X/Z 轴防止惊吓后抬头残留）
-  const tailSpeed = mood === 'happy' ? 3.8 : mood === 'alert' ? 3.0 : 1.9;
-  rig.tailPivot.rotation.set(0, Math.sin(t * tailSpeed) * (mood === 'sad' ? 0.12 : 0.26), 0);
-  rig.tailTip.rotation.z = Math.sin(t * tailSpeed - 0.55) * 0.18;
-
-  if (seated) {
-    rig.leftLeg.rotation.x = -1.15;
-    rig.rightLeg.rotation.x = -1.15;
-    // 前爪微抬轻落于桌沿上方，绝不穿插进红木桌框
-    rig.leftArm.rotation.x = -0.26 + Math.sin(t * 1.7) * 0.03;
-    rig.rightArm.rotation.x = -0.26 + Math.cos(t * 1.7) * 0.03;
-    rig.leftArm.rotation.z = 0.06;
-    rig.rightArm.rotation.z = -0.06;
-  } else {
-    rig.leftLeg.rotation.x = 0;
-    rig.rightLeg.rotation.x = 0;
-    rig.leftArm.rotation.x = 0.22;
-    rig.rightArm.rotation.x = 0.22;
-    rig.leftArm.rotation.z = 0;
-    rig.rightArm.rotation.z = 0;
-  }
+/** 待机和动作编排都从同一坐姿开始，缩放时以脚掌支撑面为原点。 */
+export function setCatRestPose(rig: CatRig, breathScale = 1): void {
+  rig.torsoGroup.scale.set(1, breathScale, 1);
+  rig.torsoGroup.position.y = TORSO_Y * breathScale;
+  rig.leftLeg.rotation.set(0, 0, 0);
+  rig.rightLeg.rotation.set(0, 0, 0);
+  rig.leftArm.rotation.set(-0.26, 0, 0.06);
+  rig.rightArm.rotation.set(-0.26, 0, -0.06);
 }

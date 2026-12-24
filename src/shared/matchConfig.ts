@@ -143,5 +143,6 @@ export function getSpectatorSeatPose(localSeat: number, slotIndex = 0): Spectato
   // Face toward the watched player & table center
   const rotY = Number(Math.atan2(-x * 0.85, -z * 0.85).toFixed(4));
 
-  return { x, y: 0.56, z, rotY };
+  // 与看客方凳的软垫上表面齐平。
+  return { x, y: 0.562 + 0.042 / 2, z, rotY };
 }

@@ -143,7 +143,7 @@ export const CatWorkshopModal: React.FC<CatWorkshopModalProps> = ({
               3D 猫咪白模与涂装工坊
             </h2>
             <span className="hidden text-xs text-[#b59c7b] sm:inline">
-              5 大品种独立建模 · 360° 旋转缩放 · 核心配色与自由画笔涂鸦
+              {toolMode === 'orbit' ? '拖动旋转 · 滚轮或双指缩放 · 轻点猫咪互动' : '拖动涂鸦 · 切回旋转视角可与猫咪互动'}
             </span>
           </div>
           <div className="flex items-center gap-2">
@@ -179,12 +179,13 @@ export const CatWorkshopModal: React.FC<CatWorkshopModalProps> = ({
                 {config.name || activeBreedSpec.name}
               </div>
               <div className="text-xs text-[#cfb48c]">
-                {activeBreedSpec.name} · {activeBreedSpec.subtitle}
+                {activeBreedSpec.name} · <span className="hidden sm:inline">{activeBreedSpec.subtitle}</span>
+                <span className="sm:hidden">{toolMode === 'orbit' ? '轻点猫咪互动' : activeBreedSpec.subtitle}</span>
               </div>
             </div>
 
             {/* Bottom studio toolbar */}
-            <div className="absolute bottom-4 left-1/2 flex -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-lg border border-[#c9a25c]/35 bg-[#160d08]/92 px-3 py-2">
+            <div className="absolute bottom-4 left-1/2 flex w-max max-w-[calc(100%-2rem)] -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-lg border border-[#c9a25c]/35 bg-[#160d08]/92 px-3 py-2">
               <button
                 type="button"
                 onClick={() => setToolMode('orbit')}
@@ -387,7 +388,7 @@ export const CatWorkshopModal: React.FC<CatWorkshopModalProps> = ({
                         : 'border-[#3d281a] bg-[#140c07] text-[#bfa786] hover:border-[#6e4c2e]'
                     }`}
                   >
-                    {pat.label}
+                    {pat.id === 'calico' && config.breed === 'ragdoll' ? '狸花加白' : pat.label}
                   </button>
                 ))}
               </div>

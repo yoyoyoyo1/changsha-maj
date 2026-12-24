@@ -538,7 +538,7 @@ export function getTileFaceDataUrl(code: TileCode): string {
   return url;
 }
 
-/** 绘制带细腻倒角、中式回纹暗框与玉石光泽的牌背纹理。 */
+/** 与 2D 手牌共用的玉色牌背。四周留出纯色边，供倒角和侧壁采样。 */
 export function renderTileBackCanvas(style: TileBackStyle): HTMLCanvasElement {
   const cached = backCanvasCache.get(style);
   if (cached) return cached;
@@ -549,43 +549,61 @@ export function renderTileBackCanvas(style: TileBackStyle): HTMLCanvasElement {
   canvas.height = 336;
   const ctx = canvas.getContext('2d')!;
 
-  const grad = ctx.createLinearGradient(0, 0, 256, 336);
+  ctx.fillStyle = c.deep;
+  ctx.fillRect(0, 0, 256, 336);
+  const grad = ctx.createRadialGradient(90, 90, 14, 116, 144, 202);
   grad.addColorStop(0, c.inner);
-  grad.addColorStop(0.5, c.main);
+  grad.addColorStop(0.64, c.main);
   grad.addColorStop(1, c.deep);
   ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, 256, 336);
+  ctx.beginPath();
+  ctx.roundRect(9, 9, 238, 318, 20);
+  ctx.fill();
 
-  // 牌边清晰深缝，让牌墙堆叠呈现清晰单张分隔感
+  // 内凹边框，底部留一道反光。
   ctx.strokeStyle = c.rim;
-  ctx.lineWidth = 10;
-  ctx.strokeRect(5, 5, 246, 326);
-
-  // 内嵌精致菱纹暗框
+  ctx.lineWidth = 5;
+  ctx.beginPath();
+  ctx.roundRect(10, 10, 236, 316, 18);
+  ctx.stroke();
   ctx.strokeStyle = c.highlight;
   ctx.lineWidth = 3;
   ctx.beginPath();
-  ctx.roundRect(22, 22, 212, 292, 14);
+  ctx.roundRect(14, 15, 228, 308, 15);
   ctx.stroke();
 
-  // 中央典雅中式菱形徽饰
-  ctx.strokeStyle = c.highlight;
-  ctx.lineWidth = 2.6;
+  // 茶馆猫爪印。单色阴刻，牌墙缩小时仍能看清外轮廓。
+  ctx.translate(128, 168);
+  ctx.lineWidth = 5;
   ctx.beginPath();
-  ctx.moveTo(128, 108);
-  ctx.lineTo(176, 168);
-  ctx.lineTo(128, 228);
-  ctx.lineTo(80, 168);
-  ctx.closePath();
+  ctx.arc(0, 0, 65, 0, Math.PI * 2);
   ctx.stroke();
 
+  ctx.fillStyle = c.highlight;
   ctx.beginPath();
-  ctx.moveTo(128, 134);
-  ctx.lineTo(154, 168);
-  ctx.lineTo(128, 202);
-  ctx.lineTo(102, 168);
+  ctx.moveTo(0, -6);
+  ctx.bezierCurveTo(20, -6, 44, 32, 25, 39);
+  ctx.bezierCurveTo(16, 43, 8, 36, 0, 36);
+  ctx.bezierCurveTo(-8, 36, -16, 43, -25, 39);
+  ctx.bezierCurveTo(-44, 32, -20, -6, 0, -6);
   ctx.closePath();
-  ctx.stroke();
+  ctx.fill();
+  for (const sign of [-1, 1]) {
+    ctx.beginPath();
+    ctx.ellipse(sign * 15, -29, 11, 16, sign * 0.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(sign * 39, -7, 10, 14, sign * 0.46, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.moveTo(0, sign * 78);
+    ctx.lineTo(8, sign * 91);
+    ctx.lineTo(0, sign * 104);
+    ctx.lineTo(-8, sign * 91);
+    ctx.closePath();
+    ctx.fill();
+  }
 
   backCanvasCache.set(style, canvas);
   return canvas;
@@ -691,16 +709,99 @@ const ATLAS_PAD_Y = (ATLAS_CELL_H - ATLAS_TILE_H) / 2;
 
 export type TileAtlasUvRect = readonly [number, number, number, number];
 
+const TILE_SIZE = { w: 0.136, h: 0.184, d: 0.092 };
+const FACE_OFFSET = 0.0005;
+
+/** 用同一组圆角轮廓生成牌身和背板，接缝共边，省去两片不可见的内盖。 */
+export function createTileGeometry() {
+  const { w, h, d } = TILE_SIZE;
+  const radius = 0.018;
+  const bevel = 0.0065;
+  const seamZ = -d * 0.18;
+  const steps = 3;
+  const ringSize = 4 * (steps + 1);
+
+  function surface(part: 'body' | 'back' | 'face') {
+    const positions: number[] = [];
+    const normals: number[] = [];
+    const uvs: number[] = [];
+    const colors: number[] = [];
+    const indices: number[] = [];
+    // 背板绕 Y 轴转半圈，保证从背面看 UV 及三角形绕序均为正向。
+    const side = part === 'back' ? -1 : 1;
+
+    function ring(z: number, inset: number, slope: number, shade = 1) {
+      const start = positions.length / 3;
+      const r = radius - inset;
+      for (let corner = 0; corner < 4; corner++) {
+        const cx = (corner === 0 || corner === 3 ? 1 : -1) * (w / 2 - radius);
+        const cy = (corner < 2 ? 1 : -1) * (h / 2 - radius);
+        for (let i = 0; i <= steps; i++) {
+          const angle = (corner + i / steps) * Math.PI / 2;
+          const dx = Math.cos(angle);
+          const dy = Math.sin(angle);
+          const x = cx + r * dx;
+          const y = cy + r * dy;
+          positions.push(side * x, y, z);
+          normals.push(side * dx * Math.cos(slope), dy * Math.cos(slope), side * Math.sin(slope));
+          colors.push(shade, shade, shade);
+          uvs.push(0.5 + x / (w - 2 * inset), 0.5 + y / (h - 2 * inset));
+        }
+      }
+      if (start > 0) {
+        for (let i = 0; i < ringSize; i++) {
+          const a = start + i;
+          const b = start + (i + 1) % ringSize;
+          indices.push(a - ringSize, b - ringSize, a, a, b - ringSize, b);
+        }
+      }
+    }
+
+    const endZ = part === 'face' ? 0 : side * d / 2;
+    if (part === 'face') {
+      ring(0, bevel, Math.PI / 2);
+    } else {
+      // 两层材料向拼缝微收，在沟底烘入一线暗色。
+      ring(seamZ, 0.0018, -Math.PI / 3, 0.58);
+      ring(seamZ + side * 0.0024, 0, 0, 0.94);
+      // 1/4 圆倒角，使用解析法线让高光连续经过直边和圆角。
+      for (let i = 0; i <= steps; i++) {
+        const slope = (i / steps) * Math.PI / 2;
+        ring(endZ - side * bevel * (1 - Math.sin(slope)), bevel * (1 - Math.cos(slope)), slope);
+      }
+    }
+
+    const center = positions.length / 3;
+    positions.push(0, 0, endZ);
+    normals.push(0, 0, side);
+    colors.push(1, 1, 1);
+    uvs.push(0.5, 0.5);
+    const last = center - ringSize;
+    for (let i = 0; i < ringSize; i++) {
+      indices.push(center, last + i, last + (i + 1) % ringSize);
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setIndex(indices);
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+    if (part !== 'body') geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    if (part !== 'face') geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+    return geometry;
+  }
+
+  return { body: surface('body'), back: surface('back'), face: surface('face') };
+}
+
 export class TileResourcePool {
-  readonly tileW = 0.136;
-  readonly tileH = 0.184;
-  readonly tileD = 0.092;
+  readonly tileW = TILE_SIZE.w;
+  readonly tileH = TILE_SIZE.h;
+  readonly tileD = TILE_SIZE.d;
   /** 实测几何组合外包围盒尺寸（确保与排版步长严格吻合、零穿插） */
   readonly actualBounds: { w: number; h: number; d: number };
 
   readonly bodyGeometry: THREE.BufferGeometry;
   readonly backCapGeometry: THREE.BufferGeometry;
-  readonly facePlateGeometry: THREE.PlaneGeometry;
+  readonly facePlateGeometry: THREE.BufferGeometry;
 
   readonly bodyMaterial: THREE.MeshStandardMaterial;
   readonly backMaterials: Record<TileBackStyle, THREE.MeshStandardMaterial>;
@@ -711,78 +812,16 @@ export class TileResourcePool {
 
   private aniso: number;
   private readonly uvRects: TileAtlasUvRect[] = [];
-  private readonly faceGeometries: THREE.PlaneGeometry[] = [];
+  private readonly faceGeometries: THREE.BufferGeometry[] = [];
   private textures: THREE.Texture[] = [];
 
   constructor(maxAnisotropy: number) {
     this.aniso = Math.min(16, Math.max(4, maxAnisotropy));
 
-    // 1. 内收式倒角象牙牌身：保持实测外包围盒严格等于 (tileW, tileH, tileD)，精简细分降低约 40% 面数
-    const w = this.tileW;
-    const h = this.tileH;
-    const d = this.tileD;
-    const bodyBevelSize = 0.006;
-    const bodyBevelThick = 0.0065;
-    const bwInner = w - bodyBevelSize * 2;
-    const bhInner = h - bodyBevelSize * 2;
-    const r = 0.012;
-    const shape = new THREE.Shape();
-    shape.moveTo(-bwInner / 2 + r, -bhInner / 2);
-    shape.lineTo(bwInner / 2 - r, -bhInner / 2);
-    shape.quadraticCurveTo(bwInner / 2, -bhInner / 2, bwInner / 2, -bhInner / 2 + r);
-    shape.lineTo(bwInner / 2, bhInner / 2 - r);
-    shape.quadraticCurveTo(bwInner / 2, bhInner / 2, bwInner / 2 - r, bhInner / 2);
-    shape.lineTo(-bwInner / 2 + r, bhInner / 2);
-    shape.quadraticCurveTo(-bwInner / 2, bhInner / 2, -bwInner / 2, bhInner / 2 - r);
-    shape.lineTo(-bwInner / 2, -bhInner / 2 + r);
-    shape.quadraticCurveTo(-bwInner / 2, -bhInner / 2, -bwInner / 2 + r, -bhInner / 2);
-
-    const bodyTotalZ = d * 0.706; // 0.065m 象牙身，前面精准落于 +d/2
-    const bodyDepth = Math.max(0.01, bodyTotalZ - bodyBevelThick * 2);
-    const bodyGeo = new THREE.ExtrudeGeometry(shape, {
-      depth: bodyDepth,
-      bevelEnabled: true,
-      bevelThickness: bodyBevelThick,
-      bevelSize: bodyBevelSize,
-      bevelSegments: 2,
-      curveSegments: 4,
-    });
-    // 挤出+倒角后 z 范围为 [-bodyBevelThick, bodyDepth + bodyBevelThick]，平移使其前表面落于 +d/2
-    bodyGeo.translate(0, 0, d / 2 - (bodyDepth + bodyBevelThick));
+    const { body: bodyGeo, back: backGeo, face } = createTileGeometry();
     this.bodyGeometry = bodyGeo;
-
-    // 2. 内收式倒角彩色背板（微内缩 1mm 保留两色接缝，外背表面精准落于 -d/2）
-    const backBevelSize = 0.0055;
-    const backBevelThick = 0.0055;
-    const cwInner = w - 0.002 - backBevelSize * 2;
-    const chInner = h - 0.002 - backBevelSize * 2;
-    const br = 0.011;
-    const backShape = new THREE.Shape();
-    backShape.moveTo(-cwInner / 2 + br, -chInner / 2);
-    backShape.lineTo(cwInner / 2 - br, -chInner / 2);
-    backShape.quadraticCurveTo(cwInner / 2, -chInner / 2, cwInner / 2, -chInner / 2 + br);
-    backShape.lineTo(cwInner / 2, chInner / 2 - br);
-    backShape.quadraticCurveTo(cwInner / 2, chInner / 2, cwInner / 2 - br, chInner / 2);
-    backShape.lineTo(-cwInner / 2 + br, chInner / 2);
-    backShape.quadraticCurveTo(-cwInner / 2, chInner / 2, -cwInner / 2, chInner / 2 - br);
-    backShape.lineTo(-cwInner / 2, -chInner / 2 + br);
-    backShape.quadraticCurveTo(-cwInner / 2, -chInner / 2, -cwInner / 2 + br, -chInner / 2);
-
-    const backTotalZ = d * 0.337; // 与前身微咬合 4mm 无隙缝
-    const backDepth = Math.max(0.008, backTotalZ - backBevelThick * 2);
-    const backGeo = new THREE.ExtrudeGeometry(backShape, {
-      depth: backDepth,
-      bevelEnabled: true,
-      bevelThickness: backBevelThick,
-      bevelSize: backBevelSize,
-      bevelSegments: 2,
-      curveSegments: 4,
-    });
-    backGeo.translate(0, 0, -d / 2 + backBevelThick);
     this.backCapGeometry = backGeo;
-
-    // 3. 严谨落入平面导角内圈的 90% 高清牌面面片，零悬浮零溢出倒角
-    this.facePlateGeometry = new THREE.PlaneGeometry(w * 0.90, h * 0.90);
+    this.facePlateGeometry = face;
 
     // 测量组合实体精确包围盒
     bodyGeo.computeBoundingBox();
@@ -795,13 +834,15 @@ export class TileResourcePool {
     this.actualBounds = {
       w: Number(boxSize.x.toFixed(4)),
       h: Number(boxSize.y.toFixed(4)),
-      d: Number((boxSize.z + 0.0005).toFixed(4)),
+      d: Number((boxSize.z + FACE_OFFSET).toFixed(4)),
     };
 
-    // 温润象牙骨质牌身（保留侧面真实受光立体感，无廉价塑料反光）
+    // 牌墙只用牌身投影。两色交界没有内盖，双面投影能覆盖平放和翻转的牌。
     this.bodyMaterial = new THREE.MeshStandardMaterial({
       color: 0xf1eadb,
-      roughness: 0.56,
+      vertexColors: true,
+      shadowSide: THREE.DoubleSide,
+      roughness: 0.38,
       metalness: 0.0,
       envMapIntensity: 0.24,
     });
@@ -817,8 +858,9 @@ export class TileResourcePool {
       return new THREE.MeshStandardMaterial({
         color: 0xffffff,
         map: tex,
-        roughness: 0.42,
-        metalness: 0.04,
+        vertexColors: true,
+        roughness: 0.32,
+        metalness: 0,
         envMapIntensity: 0.34,
       });
     };
@@ -829,8 +871,7 @@ export class TileResourcePool {
       azure: createBackMat('azure'),
     };
 
-    // 4. 一次性将全部 27 张 3D 麻将牌面打包为单张 4096×2048 POT 高清图集（9×3 + 充裕象牙白留白防 Mipmap 渗色）
-    //    显存从 ~189-288MB（27 张独立 1024×1344）直降至 ~42.7MB，且彻底消除局中首次出牌懒加载卡顿！
+    // 全部 27 张牌面打包为单张 4096×2048 图集（9×3），留出象牙白边防止 Mipmap 渗色。
     const atlasCanvas = document.createElement('canvas');
     atlasCanvas.width = ATLAS_W;
     atlasCanvas.height = ATLAS_H;
@@ -862,8 +903,8 @@ export class TileResourcePool {
       const rect: TileAtlasUvRect = [uOffset, vOffset, uScale, vScale];
       this.uvRects.push(rect);
 
-      // 为手牌与飞牌预建轻量 4 顶点 UV 映射平面，27 种牌共享 3 个材质
-      const geo = new THREE.PlaneGeometry(w * 0.90, h * 0.90);
+      // 手牌、飞牌与实例化的牌河使用相同的圆角轮廓及 UV。
+      const geo = this.facePlateGeometry.clone();
       const uvAttr = geo.attributes.uv;
       for (let i = 0; i < uvAttr.count; i++) {
         const u = uvAttr.getX(i);
@@ -937,7 +978,7 @@ export class TileResourcePool {
     return this.uvRects[safe];
   }
 
-  getFaceGeometry(code: TileCode): THREE.PlaneGeometry {
+  getFaceGeometry(code: TileCode): THREE.BufferGeometry {
     const safe = Math.max(0, Math.min(26, Math.floor(code)));
     return this.faceGeometries[safe];
   }
@@ -992,7 +1033,7 @@ export class TileResourcePool {
 
     if (code !== null && code >= 0 && code < 27) {
       const face = new THREE.Mesh(this.getFaceGeometry(code), this.faceMaterial);
-      face.position.z = this.tileD / 2 + 0.0005;
+      face.position.z = this.tileD / 2 + FACE_OFFSET;
       face.name = 'tile_face';
       face.userData.code = code;
       group.add(face);

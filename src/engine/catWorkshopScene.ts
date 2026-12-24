@@ -32,6 +32,8 @@ export class CatWorkshopScene {
   private brushColor = '#d86528';
   private brushRadius = 0.055;
   private isPainting = false;
+  private pendingPet: PointerEvent | null = null;
+  private petStartedAt = -Infinity;
   private onPaintStroke: (stroke: CatPaintStroke) => void;
 
   private raycaster = new THREE.Raycaster();
@@ -72,10 +74,8 @@ export class CatWorkshopScene {
     this.scene.background = new THREE.Color(0x21150e);
 
     this.camera = new THREE.PerspectiveCamera(36, w / h, 0.1, 30);
-    this.camera.position.set(0, 1.35, 2.55);
-
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
-    this.controls.target.set(0, 0.78, 0);
+    this.resetCamera();
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.07;
     this.controls.minDistance = 1.45;
@@ -114,6 +114,7 @@ export class CatWorkshopScene {
     this.renderer.domElement.addEventListener('pointerdown', this.onPointerDown);
     window.addEventListener('pointermove', this.onPointerMove);
     window.addEventListener('pointerup', this.onPointerUp);
+    window.addEventListener('pointercancel', this.onPointerUp);
 
     this.resizeObserver = new ResizeObserver(() => this.handleResize());
     this.resizeObserver.observe(container);
@@ -194,6 +195,7 @@ export class CatWorkshopScene {
     this.catRig = buildCatRig(config);
     this.catRig.root.position.set(0, 0, 0);
     this.scene.add(this.catRig.root);
+    this.resetInteraction();
     this.catBaseFingerprint = baseFp;
     this.appliedStrokeCount = config.paintStrokes.length;
     this.appliedLastStroke =
@@ -202,6 +204,8 @@ export class CatWorkshopScene {
 
   setToolMode(mode: 'orbit' | 'paint'): void {
     this.toolMode = mode;
+    this.isPainting = false;
+    this.resetInteraction();
     this.controls.enabled = mode === 'orbit';
     this.renderer.domElement.style.cursor = mode === 'paint' ? 'crosshair' : 'grab';
   }
@@ -212,18 +216,33 @@ export class CatWorkshopScene {
   }
 
   resetCamera(): void {
-    this.camera.position.set(0, 1.35, 2.55);
-    this.controls.target.set(0, 0.78, 0);
+    // 坐姿重心更低，给绕到前爪的尾巴和底部画笔工具栏留出空间。
+    this.camera.position.set(0, 1.06, 2.78);
+    this.controls.target.set(0, 0.575, 0);
     this.controls.update();
   }
 
-  private tryPaintAt(e: PointerEvent): void {
-    if (!this.catRig) return;
+  private resetInteraction(): void {
+    this.pendingPet = null;
+    this.petStartedAt = -Infinity;
+    if (this.toolMode === 'paint' && this.catRig) {
+      // 只在切换工具或重建模型时复位，涂装过程中不让头部和尾巴跟着待机动画移动。
+      this.catRig.headGroup.rotation.set(0, 0, 0);
+      updateCatIdleAnimation(this.catRig, 0, 0, false, 0, 'neutral', Infinity);
+      this.catRig.root.updateMatrixWorld(true);
+    }
+  }
+
+  private setPointerRay(e: PointerEvent): void {
     const rect = this.renderer.domElement.getBoundingClientRect();
     this.ndc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
     this.ndc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
     this.raycaster.setFromCamera(this.ndc, this.camera);
+  }
 
+  private tryPaintAt(e: PointerEvent): void {
+    if (!this.catRig) return;
+    this.setPointerRay(e);
     const targets = this.catRig.paintTargets.map((t) => t.mesh);
     const hits = this.raycaster.intersectObjects(targets, false);
     if (hits.length > 0 && hits[0].uv) {
@@ -245,17 +264,34 @@ export class CatWorkshopScene {
     if (this.toolMode === 'paint') {
       this.isPainting = true;
       this.tryPaintAt(e);
+    } else {
+      // 第二根手指加入时撤销轻点候选，缩放手势交给 OrbitControls。
+      this.pendingPet = e.isPrimary && e.button === 0 ? e : null;
     }
   };
 
+  private isShortTap(e: PointerEvent): boolean {
+    const start = this.pendingPet;
+    return !!start && start.pointerId === e.pointerId && e.timeStamp - start.timeStamp <= 350
+      && Math.hypot(e.clientX - start.clientX, e.clientY - start.clientY) <= 6;
+  }
+
   private onPointerMove = (e: PointerEvent) => {
+    if (this.pendingPet && !this.isShortTap(e)) this.pendingPet = null;
     if (this.toolMode === 'paint' && this.isPainting) {
       this.tryPaintAt(e);
     }
   };
 
-  private onPointerUp = () => {
+  private onPointerUp = (e: PointerEvent) => {
     this.isPainting = false;
+    const tap = e.type === 'pointerup' && this.isShortTap(e);
+    this.pendingPet = null;
+    if (!tap || this.toolMode !== 'orbit' || !this.catRig || !this.rendererReady) return;
+    this.setPointerRay(e);
+    if (this.raycaster.intersectObject(this.catRig.hitProxy, false).length) {
+      this.petStartedAt = performance.now();
+    }
   };
 
   private handleResize(): void {
@@ -273,12 +309,13 @@ export class CatWorkshopScene {
     if (this.isSoftwareRenderer && now - this.lastRenderTime < 55) return;
     this.lastRenderTime = now;
 
-    const dt = Math.min(0.05, Math.max(0.001, (now - this.lastTime) / 1000));
+    const dt = Math.min(0.22, Math.max(0.001, (now - this.lastTime) / 1000));
     this.lastTime = now;
     this.elapsed += dt;
 
-    if (this.catRig) {
-      updateCatIdleAnimation(this.catRig, this.elapsed, 0, false);
+    if (this.catRig && this.toolMode === 'orbit') {
+      const petTime = (now - this.petStartedAt) / 1000;
+      updateCatIdleAnimation(this.catRig, this.elapsed, 0, false, 0, 'neutral', petTime);
     }
     this.controls.update();
     this.renderer.render(this.scene, this.camera);
@@ -295,6 +332,7 @@ export class CatWorkshopScene {
     this.renderer.domElement.removeEventListener('pointerdown', this.onPointerDown);
     window.removeEventListener('pointermove', this.onPointerMove);
     window.removeEventListener('pointerup', this.onPointerUp);
+    window.removeEventListener('pointercancel', this.onPointerUp);
     this.controls.dispose();
     if (this.catRig) disposeCatRig(this.catRig);
     this.pedestal.traverse((obj) => {

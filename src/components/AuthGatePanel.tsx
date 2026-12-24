@@ -88,7 +88,7 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
   };
 
   return (
-    <div className="th-panel th-animate-modal max-h-[calc(100vh-40px)] w-full max-w-[390px] overflow-y-auto rounded-xl p-5 teahouse-scroll">
+    <div className="p-4 sm:p-5">
       {pendingRoomCode && (
         <div className="mb-3.5 rounded-lg border border-[#d6b262]/45 bg-[#331e11] px-3 py-2 text-xs text-[#f7dfa6]">
           您正受邀进入包厢{' '}

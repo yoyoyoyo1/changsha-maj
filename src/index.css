@@ -93,6 +93,31 @@
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.38);
 }
 
+/* 收起大厅面板后，两个入口靠右下并排放置，中间的空隙仍可操作牌桌。 */
+.th-title-actions:has(> .th-title-compact) {
+  display: flex;
+  align-self: flex-end;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  width: fit-content;
+  overflow: visible;
+  pointer-events: none;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+.th-title-actions:has(> .th-title-compact) > * {
+  pointer-events: auto;
+}
+.th-title-actions:has(> .th-title-compact) > a {
+  min-height: 2.75rem;
+  margin: 0;
+  padding: 0 0.875rem;
+  font-size: 0.875rem;
+}
+.th-title-actions:has(> .th-title-compact) > a span {
+  display: none;
+}
+
 .th-btn-primary {
   background: linear-gradient(180deg, #b83429 0%, #96251d 100%);
   border: 1px solid rgba(232, 198, 128, 0.45);
