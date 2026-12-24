@@ -604,7 +604,8 @@ export const GameHud: React.FC<GameHudProps> = ({
 
   useEffect(() => {
     if (!discard) return;
-    const timer = window.setTimeout(() => setDiscard(null), discard.dice ? 2500 : 1450);
+    // 1.45 秒一闪而过看不清，留到 3.5 秒；下一张牌打出时会直接替换
+    const timer = window.setTimeout(() => setDiscard(null), discard.dice ? 4000 : 3500);
     return () => clearTimeout(timer);
   }, [discard]);
 

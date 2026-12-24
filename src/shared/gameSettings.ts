@@ -23,7 +23,10 @@ export interface GameSettings {
 }
 
 const STORAGE_KEY = 'yuelu_teahouse_settings_v1';
-const SETTINGS_VERSION = 2;
+const SETTINGS_VERSION = 3;
+// 各开关的迁移版本：早于该版本的存档按新默认值打开一次，之后尊重玩家自己的选择
+const TING_HELPER_VERSION = 2;
+const DISCARD_PREVIEW_VERSION = 3;
 const IS_DEV_ENV = Boolean((import.meta as { env?: { DEV?: boolean } }).env?.DEV);
 
 /** 根据当前设备性能智能选择首开画质，高性能设备维持高清，老旧设备适当降特效保 60 帧。 */
@@ -42,7 +45,7 @@ export const DEFAULT_GAME_SETTINGS: GameSettings = {
   voiceVolume: 0.9,
   muted: false,
   dialect: 'changsha',
-  showDiscardPreview: false,
+  showDiscardPreview: true,
   showTingHelper: true,
   trainingMode: false,
   sameTileHighlight: true,
@@ -86,12 +89,19 @@ export function loadGameSettings(): GameSettings {
       };
     }
     const parsed = JSON.parse(raw) as Partial<GameSettings> & { settingsVersion?: number };
-    const migratedTingHelper =
-      typeof parsed.settingsVersion === 'number' && parsed.settingsVersion >= SETTINGS_VERSION
-        ? typeof parsed.showTingHelper === 'boolean'
-          ? parsed.showTingHelper
-          : DEFAULT_GAME_SETTINGS.showTingHelper
-        : true;
+    const savedSince = (version: number) =>
+      typeof parsed.settingsVersion === 'number' && parsed.settingsVersion >= version;
+    const migratedTingHelper = savedSince(TING_HELPER_VERSION)
+      ? typeof parsed.showTingHelper === 'boolean'
+        ? parsed.showTingHelper
+        : DEFAULT_GAME_SETTINGS.showTingHelper
+      : true;
+    // 出牌提示原先默认关闭，老存档里都存着 false；升级时统一打开一次
+    const migratedDiscardPreview = savedSince(DISCARD_PREVIEW_VERSION)
+      ? typeof parsed.showDiscardPreview === 'boolean'
+        ? parsed.showDiscardPreview
+        : DEFAULT_GAME_SETTINGS.showDiscardPreview
+      : true;
     return {
       masterVolume: clamp01(parsed.masterVolume, DEFAULT_GAME_SETTINGS.masterVolume),
       sfxVolume: clamp01(parsed.sfxVolume, DEFAULT_GAME_SETTINGS.sfxVolume),
@@ -100,10 +110,7 @@ export function loadGameSettings(): GameSettings {
       dialect: VALID_DIALECT.has(parsed.dialect as VoiceDialect)
         ? (parsed.dialect as VoiceDialect)
         : DEFAULT_GAME_SETTINGS.dialect,
-      showDiscardPreview:
-        typeof parsed.showDiscardPreview === 'boolean'
-          ? parsed.showDiscardPreview
-          : DEFAULT_GAME_SETTINGS.showDiscardPreview,
+      showDiscardPreview: migratedDiscardPreview,
       showTingHelper: migratedTingHelper,
       trainingMode:
         typeof parsed.trainingMode === 'boolean'
