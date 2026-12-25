@@ -1,7 +1,7 @@
 {
   "arch": "gen41",
   "teacher": "gen4-u32-ppo",
-  "epoch": 124,
+  "epoch": 574,
   "channels": 108,
   "tiles": 27,
   "featureVersion": 4,
@@ -42,7 +42,7 @@
   ],
   "opset": 17,
   "smoke": false,
-  "sha256": "2756ca1a3f61a2bf0fdbc858fc7d6d5f40cad9e08ce1ee2c39f59f036621189c",
+  "sha256": "e1e5bd992a2fa48b6cc5d869e80cbe19513ffa620e5699877e5d84b152f488e3",
   "verifiedBatchSizes": [
     1,
     16
@@ -50,57 +50,57 @@
   "evaluation": {
     "gen4_1": {
       "rounds": 512,
-      "meanNet": 0.1816,
-      "ci95": 0.4711,
-      "winRate": 0.2305,
-      "dahuRate": 0.0547,
-      "dealInRate": 0.1191,
-      "drawRate": 0.0391
+      "meanNet": 0.4824,
+      "ci95": 0.5072,
+      "winRate": 0.2617,
+      "dahuRate": 0.0605,
+      "dealInRate": 0.127,
+      "drawRate": 0.0371
     },
     "gen4_3": {
       "rounds": 512,
-      "meanNet": -0.056,
-      "ci95": 0.1409,
-      "winRate": 0.237,
-      "dahuRate": 0.0566,
-      "dealInRate": 0.1217,
-      "drawRate": 0.0469
+      "meanNet": 0.1621,
+      "ci95": 0.1547,
+      "winRate": 0.25,
+      "dahuRate": 0.0664,
+      "dealInRate": 0.1296,
+      "drawRate": 0.0352
     },
     "gen35_1": {
       "rounds": 512,
-      "meanNet": -0.0723,
-      "ci95": 0.4915,
-      "winRate": 0.2422,
-      "dahuRate": 0.0684,
-      "dealInRate": 0.1152,
-      "drawRate": 0.043
+      "meanNet": 0.7578,
+      "ci95": 0.4924,
+      "winRate": 0.2715,
+      "dahuRate": 0.0801,
+      "dealInRate": 0.1074,
+      "drawRate": 0.0391
     },
     "gen35_3": {
       "rounds": 512,
-      "meanNet": 0.0026,
-      "ci95": 0.2028,
-      "winRate": 0.2402,
-      "dahuRate": 0.0579,
-      "dealInRate": 0.1165,
-      "drawRate": 0.0488
+      "meanNet": 0.181,
+      "ci95": 0.1514,
+      "winRate": 0.2507,
+      "dahuRate": 0.0658,
+      "dealInRate": 0.1198,
+      "drawRate": 0.0508
     },
     "gen3_1": {
       "rounds": 512,
-      "meanNet": -0.1074,
-      "ci95": 0.5709,
-      "winRate": 0.209,
-      "dahuRate": 0.0664,
-      "dealInRate": 0.1172,
-      "drawRate": 0.041
+      "meanNet": 0.4414,
+      "ci95": 0.6855,
+      "winRate": 0.2559,
+      "dahuRate": 0.0703,
+      "dealInRate": 0.1074,
+      "drawRate": 0.043
     },
     "gen3_3": {
       "rounds": 512,
-      "meanNet": 0.0833,
-      "ci95": 0.2622,
-      "winRate": 0.2409,
-      "dahuRate": 0.0658,
-      "dealInRate": 0.1146,
-      "drawRate": 0.043
+      "meanNet": 0.14,
+      "ci95": 0.1913,
+      "winRate": 0.2448,
+      "dahuRate": 0.0645,
+      "dealInRate": 0.1237,
+      "drawRate": 0.0547
     }
   }
 }
