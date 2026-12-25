@@ -1224,13 +1224,14 @@ export default function App() {
                               )?.description ?? ''}
                         </span>
                       </div>
-                      <div className="grid grid-cols-4 gap-1">
+                      <div className="grid grid-cols-5 gap-1">
                         {aiProfiles
                           .filter((p) => p.available)
                           .map((profile) => {
                             const active =
                               isUniformSeatAIProfiles(quickSeatAIProfiles) &&
                               quickSeatAIProfiles[0] === profile.id;
+                            const isSaobi = profile.id === 'saobi';
                             return (
                               <button
                                 key={profile.id}
@@ -1241,10 +1242,14 @@ export default function App() {
                                   setQuickSeatAIProfiles([id, id, id, id]);
                                 }}
                                 title={profile.description}
-                                className={`flex flex-col items-center justify-center rounded px-1.5 py-1.5 text-center transition-colors ${
+                                className={`flex flex-col items-center justify-center rounded px-1 py-1.5 text-center transition-colors ${
                                   active
-                                    ? 'border border-[#e6c37a]/80 bg-[#3a2613] text-[#ffe8ad]'
-                                    : 'border border-transparent bg-[#261810] text-[#baa282] hover:bg-[#362216]'
+                                    ? isSaobi
+                                      ? 'border border-[#f287c5]/85 bg-[#461b39] text-[#ffd4ef]'
+                                      : 'border border-[#e6c37a]/80 bg-[#3a2613] text-[#ffe8ad]'
+                                    : isSaobi
+                                      ? 'border border-[#6a2c53]/60 bg-[#2c1524] text-[#e6a6cd] hover:bg-[#3f1c33]'
+                                      : 'border border-transparent bg-[#261810] text-[#baa282] hover:bg-[#362216]'
                                 }`}
                               >
                                 <span className="text-[11px] font-bold leading-tight">
@@ -1252,7 +1257,13 @@ export default function App() {
                                 </span>
                                 <span
                                   className={`mt-0.5 text-[9px] leading-none ${
-                                    active ? 'text-[#7ce6b3]' : 'text-[#8c7559]'
+                                    active
+                                      ? isSaobi
+                                        ? 'text-[#ff9ed8]'
+                                        : 'text-[#7ce6b3]'
+                                      : isSaobi
+                                        ? 'text-[#d882b8]'
+                                        : 'text-[#8c7559]'
                                   }`}
                                 >
                                   {profile.badge}

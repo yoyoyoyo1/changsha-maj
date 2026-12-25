@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ACTION_ID, RuleAdapter } from '../engine/RuleAdapter.ts';
+import { ACTION_COUNT, ACTION_ID, RuleAdapter } from '../engine/RuleAdapter.ts';
 import { auditState } from '../engine/state.ts';
-import { loadOrBuildSuitTable } from '../inference/nodePolicy.ts';
+import { loadNodePolicy, loadOrBuildSuitTable } from '../inference/nodePolicy.ts';
 import { chooseGen0 } from './gen0.ts';
 import {
   buildTileReadingRadar,
   determinizeFromView,
   runMonteCarloSearch,
+  shouldTriggerGen50MonteCarlo,
   shouldTriggerMonteCarlo,
   type SearchPolicyLike,
 } from './monteCarlo.ts';
@@ -184,4 +185,163 @@ test('buildTileReadingRadar 零透视且能正常汇总三家风格与手牌危�
     r1.opponents.map((o) => o.relLabel),
     ['下家', '对家', '上家'],
   );
+});
+
+test('MC 三项升级：波次批量神经对手推演 + worldQ CVaR 尾风险规避 + Gen 5.0 收紧触发器 + gen2.4 实跑', async () => {
+  const table = loadOrBuildSuitTable();
+  const engine = new RuleAdapter(20261229, { dealerSeat: 0, kamoMode: true, birdCount: 2 }, table);
+  while (!engine.isTerminal() && engine.getPublicState(engine.getDecisionSeat()).turnPhase !== 'discard') {
+    const s = engine.getDecisionSeat();
+    const v = engine.getPublicState(s);
+    engine.stepById(chooseGen0(v, table, 0), s);
+  }
+  const seat = engine.getDecisionSeat();
+  const view = engine.getPublicState(seat);
+  const discardIds = view.legalActionIds.filter((id) => id < ACTION_ID.an_gang);
+  assert.ok(discardIds.length >= 3);
+
+  // 1) Gen 5.0 收紧触发器：常规笃定手跳过，真正 50/50 或 actionQ 胶着或高危分歧才触发
+  const lowDanger = new Float32Array(27).fill(0.02);
+  const highDanger = new Float32Array(27).fill(0.02);
+  highDanger[view.hand[0]] = 0.22;
+  const qClear = new Float32Array(ACTION_COUNT).fill(-1);
+  qClear[discardIds[0]] = 1.5;
+  qClear[discardIds[1]] = 0.2;
+  const qTight = new Float32Array(ACTION_COUNT).fill(-1);
+  qTight[discardIds[0]] = 1.0;
+  qTight[discardIds[1]] = 0.78;
+
+  assert.equal(
+    shouldTriggerGen50MonteCarlo(
+      view,
+      [
+        { id: discardIds[0], prob: 0.78, logit: 2.2 },
+        { id: discardIds[1], prob: 0.22, logit: 0.9 },
+      ],
+      lowDanger,
+      qClear,
+    ),
+    false,
+    'Gen 5.0 概率 78% 且 Q 差 1.3 分的清晰局应跳过搜索',
+  );
+  assert.equal(
+    shouldTriggerGen50MonteCarlo(
+      view,
+      [
+        { id: discardIds[0], prob: 0.49, logit: 1.1 },
+        { id: discardIds[1], prob: 0.45, logit: 1.0 },
+      ],
+      lowDanger,
+      qClear,
+    ),
+    true,
+    'Gen 5.0 首选概率 < 55% 应触发搜索',
+  );
+  assert.equal(
+    shouldTriggerGen50MonteCarlo(
+      view,
+      [
+        { id: discardIds[0], prob: 0.74, logit: 2.0 },
+        { id: discardIds[1], prob: 0.26, logit: 1.0 },
+      ],
+      lowDanger,
+      qTight,
+    ),
+    true,
+    'Gen 5.0 actionQ 前二差距 < 0.40 应触发搜索',
+  );
+  assert.equal(
+    shouldTriggerGen50MonteCarlo(
+      view,
+      [
+        { id: discardIds[0], prob: 0.92, logit: 4.0 },
+        { id: discardIds[1], prob: 0.08, logit: 1.5 },
+      ],
+      highDanger,
+      qClear,
+    ),
+    false,
+    '高危局面下 Gen 5.0 已有 >85% 把握且 Q 优势明显时不应多此一举',
+  );
+  assert.equal(
+    shouldTriggerGen50MonteCarlo(
+      view,
+      [
+        { id: discardIds[0], prob: 0.72, logit: 2.0 },
+        { id: discardIds[1], prob: 0.28, logit: 1.0 },
+      ],
+      highDanger,
+      qClear,
+    ),
+    true,
+    '高危且概率 < 85% 的攻防分歧局应触发搜索',
+  );
+
+  // 2) worldQ CVaR 桶 3 尾风险规避 + 波次批量神经对手推演
+  const cands = [
+    { id: discardIds[0], prob: 0.52, logit: 1.1, actionQ: 0.5 },
+    { id: discardIds[1], prob: 0.48, logit: 1.0, actionQ: 0.5 },
+  ];
+  const tieLeafPolicy: SearchPolicyLike = {
+    async predict(views) {
+      return views.map((v) => ({ id: v.legalActionIds[0] ?? 0, value: 0.5 }));
+    },
+  };
+  let oppBatchCalls = 0;
+  let oppTotalViews = 0;
+  const mockOpp: SearchPolicyLike = {
+    async predict(views) {
+      oppBatchCalls++;
+      oppTotalViews += views.length;
+      return views.map((v) => ({ id: chooseGen0(v, table, 0), value: 0 }));
+    },
+  };
+  const worldQ = new Float32Array(4 * ACTION_COUNT).fill(0);
+  // 候选 0 在最惨 20% CVaR 世界会大亏 -6 分，候选 1 稳健为 0 分
+  worldQ[3 * ACTION_COUNT + discardIds[0]] = -6.0;
+  worldQ[3 * ACTION_COUNT + discardIds[1]] = 0.0;
+  const worldWeights = new Float32Array([0.35, 0.25, 0.2, 0.2]);
+
+  const resCvar = await runMonteCarloSearch(tieLeafPolicy, view, table, cands, 0.5, {
+    worlds: 16,
+    topK: 2,
+    selectionMode: 'expected_value',
+    priorWeight: 4.5,
+    opponentPolicy: mockOpp,
+    handEstimate: new Float32Array(81).fill(0.08),
+    waitEstimate: new Float32Array(81).fill(0.02),
+    oppTenpai: new Float32Array([0.4, 0.2, 0.1]),
+    oppThreat: new Float32Array([0.5, 0.2, 0.1]),
+    worldWeights,
+    worldQ,
+    includeRadar: false,
+    seed: 202612,
+  });
+  assert.equal(resCvar.used, true);
+  assert.equal(resCvar.simulations, 32);
+  assert.ok(oppBatchCalls >= 1 && oppBatchCalls <= 4, `神经对手推演应按波次批量调用 (实际 ${oppBatchCalls} 次)`);
+  assert.ok(oppTotalViews >= 16, `应批量覆盖 16 个暗牌世界的对手动作 (实际 ${oppTotalViews} 步)`);
+  assert.equal(resCvar.bestId, discardIds[1], '均值持平时 CVaR 桶 3 尾风险更低的候选 1 应胜出');
+
+  // 3) 真实加载 models/gen2.4 端到端实跑 16 信念世界推演
+  const gen24 = await loadNodePolicy('models/gen2.4', { table });
+  try {
+    const resRealOpp = await runMonteCarloSearch(tieLeafPolicy, view, table, cands, 0.5, {
+      worlds: 16,
+      topK: 2,
+      selectionMode: 'expected_value',
+      priorWeight: 4.5,
+      maxBudgetMs: 1200,
+      opponentPolicy: gen24,
+      handEstimate: new Float32Array(81).fill(0.08),
+      worldWeights,
+      worldQ,
+      includeRadar: false,
+      seed: 202613,
+    });
+    assert.equal(resRealOpp.used, true, '挂载真实 models/gen2.4 对手应顺利完成 16 世界推演');
+    assert.equal(resRealOpp.simulations, 32);
+  } finally {
+    await gen24.release();
+  }
 });

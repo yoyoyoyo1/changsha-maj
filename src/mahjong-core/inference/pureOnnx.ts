@@ -1,4 +1,15 @@
 import type { Runtime } from './onnx.ts';
+import { createWasmSessionArena, getWasmSimdKernel, type WasmSessionArena } from './wasmSimdKernel.ts';
+
+/** IEEE-754 float16 (uint16) 无依赖精确转 float32，供半精度 FP16 ONNX 权重解码。 */
+function float16ToFloat32(h: number): number {
+  const s = (h & 0x8000) >> 15;
+  const e = (h & 0x7c00) >> 10;
+  const f = h & 0x03ff;
+  if (e === 0) return (s ? -1 : 1) * Math.pow(2, -14) * (f / 1024);
+  if (e === 31) return f ? NaN : (s ? -Infinity : Infinity);
+  return (s ? -1 : 1) * Math.pow(2, e - 15) * (1 + f / 1024);
+}
 
 /** 零依赖纯 TypeScript ONNX 推理张量（兼容 loadPolicy Runtime 接口）。 */
 export class PureOnnxTensor {
@@ -175,6 +186,9 @@ function decodeTensorProto(buf: Uint8Array): { name: string; tensor: InternalTen
     } else if (dtype === 9) {
       data = new Float32Array(raw.byteLength);
       for (let i = 0; i < data.length; i++) data[i] = raw[i] ? 1 : 0;
+    } else if (dtype === 10) {
+      data = new Float32Array(raw.byteLength / 2);
+      for (let i = 0; i < data.length; i++) data[i] = float16ToFloat32(dv.getUint16(i * 2, true));
     } else if (dtype === 11) {
       data = new Float32Array(raw.byteLength / 8);
       for (let i = 0; i < data.length; i++) data[i] = dv.getFloat64(i * 8, true);
@@ -456,7 +470,78 @@ function whereOp(cond: InternalTensor, x: InternalTensor, y: InternalTensor): In
   return { data: out, dims, dtype: x.dtype };
 }
 
-function conv1dOp(x: InternalTensor, w: InternalTensor, b: InternalTensor | null, attrs: Record<string, OnnxAttr>): InternalTensor {
+interface PinnedWasmPlan {
+  arena: WasmSessionArena;
+  raw: Map<string, number>;
+  trans2D: Map<string, number>;
+}
+
+/** 会话创建时一次性将全部 Conv/Gemm/MatMul/LayerNorm 常量权重固定至 Wasm 静态区，推理零权重拷贝。 */
+function buildPinnedPlan(graph: OnnxGraph): PinnedWasmPlan | null {
+  const arena = createWasmSessionArena();
+  if (!arena) return null;
+  const raw = new Map<string, number>();
+  const trans2D = new Map<string, number>();
+  // 识别 Transpose(2D initializer, perm=[1,0]) 常量折叠，避免推理期重复转置大权重
+  const transposedInitSource = new Map<string, string>();
+  for (const node of graph.nodes) {
+    if (node.op === 'Transpose' && node.inputs.length === 1) {
+      const srcName = node.inputs[0];
+      const srcT = graph.initializers.get(srcName);
+      const perm = node.attrs.perm?.ints;
+      if (srcT && srcT.dtype === 1 && srcT.dims.length === 2 && (!perm || (perm.length === 2 && perm[0] === 1 && perm[1] === 0))) {
+        transposedInitSource.set(node.outputs[0], srcName);
+      }
+    }
+  }
+  const pinRaw = (name?: string) => {
+    if (!name || raw.has(name)) return;
+    const t = graph.initializers.get(name);
+    if (t && t.dtype === 1 && t.data.length > 0) raw.set(name, arena.pin(t.data));
+  };
+  const pinTrans = (name?: string) => {
+    if (!name || trans2D.has(name)) return;
+    const foldedSrc = transposedInitSource.get(name);
+    if (foldedSrc) {
+      pinRaw(foldedSrc);
+      const ptr = raw.get(foldedSrc);
+      if (ptr !== undefined) trans2D.set(name, ptr);
+      return;
+    }
+    const t = graph.initializers.get(name);
+    if (t && t.dtype === 1 && t.dims.length === 2 && t.data.length > 0) {
+      trans2D.set(name, arena.pinTransposed2D(t.data, t.dims[0], t.dims[1]));
+    }
+  };
+
+  for (const node of graph.nodes) {
+    if (node.op === 'Conv') {
+      pinRaw(node.inputs[1]);
+      pinRaw(node.inputs[2]);
+    } else if (node.op === 'Gemm') {
+      const transB = (node.attrs.transB?.i ?? 0) !== 0;
+      if (transB) pinRaw(node.inputs[1]);
+      else pinTrans(node.inputs[1]);
+      pinRaw(node.inputs[2]);
+    } else if (node.op === 'MatMul') {
+      pinTrans(node.inputs[1]);
+    } else if (node.op === 'LayerNormalization') {
+      pinRaw(node.inputs[1]);
+      pinRaw(node.inputs[2]);
+    }
+  }
+  return { arena, raw, trans2D };
+}
+
+function conv1dOp(
+  x: InternalTensor,
+  w: InternalTensor,
+  b: InternalTensor | null,
+  attrs: Record<string, OnnxAttr>,
+  plan: PinnedWasmPlan | null = null,
+  wName?: string,
+  bName?: string,
+): InternalTensor {
   const [N, Cin, Lin] = x.dims;
   const [Cout, wCin, K] = w.dims;
   const group = attrs.group?.i ?? 1;
@@ -495,7 +580,51 @@ function conv1dOp(x: InternalTensor, w: InternalTensor, b: InternalTensor | null
     return { data: out, dims: [N, Cout, 9], dtype: 1 };
   }
 
+  const simd = getWasmSimdKernel();
+  const wPtr = plan && wName ? (plan.raw.get(wName) ?? -1) : -1;
+  const bPtr = plan && bName ? (plan.raw.get(bName) ?? -1) : -1;
   if (K === 3 && stride === 1 && dilation === 1 && padL === 1 && padR === 1 && Lin === 9) {
+    // 零拷贝全 Wasm 路径：im2col + 4-row SIMD128 sgemm_nt + 转置加偏置全程留在 Wasm 线性内存中！
+    if (plan && wPtr >= 0 && (!b || bPtr >= 0) && N * Cout * Cin * 27 >= 16384) {
+      plan.arena.conv1dK3L9_pinned(N, Cin, Cout, xd, wPtr, bPtr, out);
+      return { data: out, dims: [N, Cout, 9], dtype: 1 };
+    }
+    // 兼容无 plan 回退路径
+    if (simd && N * Cout * Cin * 27 >= 32768) {
+      const kDim = Cin * 3;
+      const rows = N * 9;
+      const col = new Float32Array(rows * kDim);
+      for (let n = 0; n < N; n++) {
+        const xBase = n * Cin * 9;
+        for (let ci = 0; ci < Cin; ci++) {
+          const xc = xBase + ci * 9;
+          const x0 = xd[xc], x1 = xd[xc + 1], x2 = xd[xc + 2], x3 = xd[xc + 3], x4 = xd[xc + 4],
+            x5 = xd[xc + 5], x6 = xd[xc + 6], x7 = xd[xc + 7], x8 = xd[xc + 8];
+          const r0 = (n * 9) * kDim + ci * 3;
+          col[r0 + 1] = x0; col[r0 + 2] = x1;
+          const r1 = r0 + kDim; col[r1] = x0; col[r1 + 1] = x1; col[r1 + 2] = x2;
+          const r2 = r1 + kDim; col[r2] = x1; col[r2 + 1] = x2; col[r2 + 2] = x3;
+          const r3 = r2 + kDim; col[r3] = x2; col[r3 + 1] = x3; col[r3 + 2] = x4;
+          const r4 = r3 + kDim; col[r4] = x3; col[r4 + 1] = x4; col[r4 + 2] = x5;
+          const r5 = r4 + kDim; col[r5] = x4; col[r5 + 1] = x5; col[r5 + 2] = x6;
+          const r6 = r5 + kDim; col[r6] = x5; col[r6 + 1] = x6; col[r6 + 2] = x7;
+          const r7 = r6 + kDim; col[r7] = x6; col[r7 + 1] = x7; col[r7 + 2] = x8;
+          const r8 = r7 + kDim; col[r8] = x7; col[r8 + 1] = x8;
+        }
+      }
+      const outT = new Float32Array(rows * Cout);
+      simd.sgemmNT(rows, Cout, kDim, col, 0, wd, 0, outT, 0);
+      for (let n = 0; n < N; n++) {
+        const oBase = n * Cout * 9;
+        const tBase = n * 9 * Cout;
+        for (let co = 0; co < Cout; co++) {
+          const bias = bd ? bd[co] : 0;
+          const oc = oBase + co * 9;
+          for (let l = 0; l < 9; l++) out[oc + l] = outT[tBase + l * Cout + co] + bias;
+        }
+      }
+      return { data: out, dims: [N, Cout, 9], dtype: 1 };
+    }
     for (let n = 0; n < N; n++) {
       const xBase = n * Cin * 9;
       const oBase = n * Cout * 9;
@@ -530,6 +659,25 @@ function conv1dOp(x: InternalTensor, w: InternalTensor, b: InternalTensor | null
   }
 
   if (K === 1 && stride === 1 && padL === 0) {
+    if (plan && wPtr >= 0 && (!b || bPtr >= 0) && Cout * Lin * Cin >= 4096) {
+      plan.arena.conv1dK1_pinned(N, Cin, Cout, Lout, xd, wPtr, bPtr, out);
+      return { data: out, dims: [N, Cout, Lout], dtype: 1 };
+    }
+    if (simd && Cout * Lin * Cin >= 8192) {
+      for (let n = 0; n < N; n++) {
+        const xOff = n * Cin * Lin;
+        const oOff = n * Cout * Lout;
+        simd.sgemmNN(Cout, Lout, Cin, wd, 0, xd, xOff, out, oOff);
+        if (bd) {
+          for (let co = 0; co < Cout; co++) {
+            const bias = bd[co];
+            const ocBase = oOff + co * Lout;
+            for (let l = 0; l < Lout; l++) out[ocBase + l] += bias;
+          }
+        }
+      }
+      return { data: out, dims: [N, Cout, Lout], dtype: 1 };
+    }
     for (let n = 0; n < N; n++) {
       const xBase = n * Cin * Lin;
       const oBase = n * Cout * Lout;
@@ -573,7 +721,15 @@ function conv1dOp(x: InternalTensor, w: InternalTensor, b: InternalTensor | null
   return { data: out, dims: [N, Cout, Lout], dtype: 1 };
 }
 
-function gemmOp(a: InternalTensor, b: InternalTensor, c: InternalTensor | null, attrs: Record<string, OnnxAttr>): InternalTensor {
+function gemmOp(
+  a: InternalTensor,
+  b: InternalTensor,
+  c: InternalTensor | null,
+  attrs: Record<string, OnnxAttr>,
+  plan: PinnedWasmPlan | null = null,
+  bName?: string,
+  cName?: string,
+): InternalTensor {
   const transA = (attrs.transA?.i ?? 0) !== 0;
   const transB = (attrs.transB?.i ?? 0) !== 0;
   const alpha = attrs.alpha?.f ?? 1;
@@ -585,6 +741,55 @@ function gemmOp(a: InternalTensor, b: InternalTensor, c: InternalTensor | null, 
   const ad = a.data;
   const bd = b.data;
   const cd = c ? c.data : null;
+
+  // 零权重拷贝持久化 Wasm 路径（所有预固定的线性层直奔 4-row SIMD128 sgemm_nt）
+  if (plan && !transA && alpha === 1 && M * N * K >= 2048) {
+    const wPtr = transB
+      ? (bName ? (plan.raw.get(bName) ?? -1) : -1)
+      : (bName ? (plan.trans2D.get(bName) ?? -1) : -1);
+    if (wPtr >= 0) {
+      const canWasmBias = Boolean(cd && beta === 1 && cd.length === N && cName && plan.raw.has(cName));
+      const biasPtr = canWasmBias ? plan.raw.get(cName!)! : -1;
+      plan.arena.sgemmNT_pinned(M, N, K, ad, 0, wPtr, biasPtr, out, 0);
+      if (cd && beta !== 0 && !canWasmBias) {
+        if (cd.length === N) {
+          for (let m = 0; m < M; m++) {
+            const row = m * N;
+            for (let n = 0; n < N; n++) out[row + n] += beta * cd[n];
+          }
+        } else if (cd.length === 1) {
+          const b0 = beta * cd[0];
+          for (let i = 0; i < out.length; i++) out[i] += b0;
+        } else {
+          for (let i = 0; i < out.length; i++) out[i] += beta * cd[i];
+        }
+      }
+      return { data: out, dims: [M, N], dtype: 1 };
+    }
+  }
+
+  const simd = getWasmSimdKernel();
+  if (simd && !transA && M * N * K >= 4096) {
+    if (transB) simd.sgemmNT(M, N, K, ad, 0, bd, 0, out, 0);
+    else simd.sgemmNN(M, N, K, ad, 0, bd, 0, out, 0);
+    if (alpha !== 1) {
+      for (let i = 0; i < out.length; i++) out[i] *= alpha;
+    }
+    if (cd && beta !== 0) {
+      if (cd.length === N) {
+        for (let m = 0; m < M; m++) {
+          const row = m * N;
+          for (let n = 0; n < N; n++) out[row + n] += beta * cd[n];
+        }
+      } else if (cd.length === 1) {
+        const b0 = beta * cd[0];
+        for (let i = 0; i < out.length; i++) out[i] += b0;
+      } else {
+        for (let i = 0; i < out.length; i++) out[i] += beta * cd[i];
+      }
+    }
+    return { data: out, dims: [M, N], dtype: 1 };
+  }
 
   for (let m = 0; m < M; m++) {
     for (let n = 0; n < N; n++) {
@@ -613,13 +818,29 @@ function gemmOp(a: InternalTensor, b: InternalTensor, c: InternalTensor | null, 
   return { data: out, dims: [M, N], dtype: 1 };
 }
 
-function matmulOp(a: InternalTensor, b: InternalTensor): InternalTensor {
+function matmulOp(
+  a: InternalTensor,
+  b: InternalTensor,
+  plan: PinnedWasmPlan | null = null,
+  bName?: string,
+): InternalTensor {
   const aRank = a.dims.length;
   const bRank = b.dims.length;
-  if (aRank === 2 && bRank === 2) return gemmOp(a, b, null, {});
+  if (aRank === 2 && bRank === 2) return gemmOp(a, b, null, {}, plan, bName);
   const M = a.dims[aRank - 2];
   const K = a.dims[aRank - 1];
   const N = b.dims[bRank - 1];
+  // 高频 Transformer nn.Linear 路径: A[..., K] @ W_const[K, N] -> 展平所有前导维一次性零拷贝 4-row sgemm_nt！
+  if (plan && bRank === 2 && bName) {
+    const wTPtr = plan.trans2D.get(bName);
+    if (wTPtr !== undefined) {
+      const mTotal = a.data.length / K;
+      const outDims = [...a.dims.slice(0, -1), N];
+      const out = new Float32Array(mTotal * N);
+      plan.arena.sgemmNT_pinned(mTotal, N, K, a.data, 0, wTPtr, -1, out, 0);
+      return { data: out, dims: outDims, dtype: 1 };
+    }
+  }
   const batchDims = broadcastShape(a.dims.slice(0, -2), b.dims.slice(0, -2));
   const batchSize = totalSize(batchDims);
   const outDims = [...batchDims, M, N];
@@ -629,6 +850,8 @@ function matmulOp(a: InternalTensor, b: InternalTensor): InternalTensor {
   const so = stridesFor(batchDims);
   const ad = a.data;
   const bd = b.data;
+  const simd = getWasmSimdKernel();
+  const useSimd = Boolean(simd && M * N * K >= 4096);
   for (let bi = 0; bi < batchSize; bi++) {
     let rem = bi;
     let aBatch = 0;
@@ -642,6 +865,10 @@ function matmulOp(a: InternalTensor, b: InternalTensor): InternalTensor {
     const aBase = aBatch * M * K;
     const bBase = bBatch * K * N;
     const oBase = bi * M * N;
+    if (useSimd) {
+      simd!.sgemmNN(M, N, K, ad, aBase, bd, bBase, out, oBase);
+      continue;
+    }
     for (let m = 0; m < M; m++) {
       const aRow = aBase + m * K;
       const oRow = oBase + m * N;
@@ -834,6 +1061,9 @@ function layerNormOp(
   scale: InternalTensor,
   bias: InternalTensor | null,
   attrs: Record<string, OnnxAttr>,
+  plan: PinnedWasmPlan | null = null,
+  wName?: string,
+  bName?: string,
 ): InternalTensor {
   const rank = x.dims.length;
   let axis = attrs.axis?.i ?? -1;
@@ -844,6 +1074,12 @@ function layerNormOp(
   let normSize = 1;
   for (let i = axis; i < rank; i++) normSize *= x.dims[i];
   const out = new Float32Array(x.data.length);
+  if (plan && wName && plan.raw.has(wName) && (!bias || (bName && plan.raw.has(bName))) && outer * normSize >= 256) {
+    const wPtr = plan.raw.get(wName)!;
+    const bPtr = bias && bName ? plan.raw.get(bName)! : -1;
+    plan.arena.layerNorm_pinned(outer, normSize, x.data, wPtr, bPtr, out, eps);
+    return { data: out, dims: x.dims.slice(), dtype: 1 };
+  }
   const xd = x.data;
   const sd = scale.data;
   const bd = bias ? bias.data : null;
@@ -865,7 +1101,11 @@ function layerNormOp(
   return { data: out, dims: x.dims.slice(), dtype: 1 };
 }
 
-function executeGraph(graph: OnnxGraph, feeds: Record<string, PureOnnxTensor>): Record<string, PureOnnxTensor> {
+function executeGraph(
+  graph: OnnxGraph,
+  feeds: Record<string, PureOnnxTensor>,
+  plan: PinnedWasmPlan | null = null,
+): Record<string, PureOnnxTensor> {
   const values = new Map<string, InternalTensor>(graph.initializers);
   for (const [name, tensor] of Object.entries(feeds)) {
     values.set(name, { data: tensor.data, dims: tensor.dims.slice(), dtype: 1 });
@@ -884,14 +1124,53 @@ function executeGraph(graph: OnnxGraph, feeds: Record<string, PureOnnxTensor>): 
         if (!node.attrs.value?.t) throw new Error('Constant 节点缺少 value 张量');
         result = node.attrs.value.t;
         break;
+      case 'Identity':
+      case 'Dropout':
+        result = get(node.inputs[0]);
+        break;
+      case 'Neg': {
+        const x = get(node.inputs[0]);
+        const out = new Float32Array(x.data.length);
+        for (let i = 0; i < out.length; i++) out[i] = -x.data[i];
+        result = { data: out, dims: x.dims.slice(), dtype: x.dtype };
+        break;
+      }
+      case 'Abs': {
+        const x = get(node.inputs[0]);
+        const out = new Float32Array(x.data.length);
+        for (let i = 0; i < out.length; i++) out[i] = Math.abs(x.data[i]);
+        result = { data: out, dims: x.dims.slice(), dtype: x.dtype };
+        break;
+      }
+      case 'Exp': {
+        const x = get(node.inputs[0]);
+        const out = new Float32Array(x.data.length);
+        for (let i = 0; i < out.length; i++) out[i] = Math.exp(x.data[i]);
+        result = { data: out, dims: x.dims.slice(), dtype: 1 };
+        break;
+      }
+      case 'Log': {
+        const x = get(node.inputs[0]);
+        const out = new Float32Array(x.data.length);
+        for (let i = 0; i < out.length; i++) out[i] = Math.log(x.data[i]);
+        result = { data: out, dims: x.dims.slice(), dtype: 1 };
+        break;
+      }
+      case 'Not': {
+        const x = get(node.inputs[0]);
+        const out = new Float32Array(x.data.length);
+        for (let i = 0; i < out.length; i++) out[i] = x.data[i] ? 0 : 1;
+        result = { data: out, dims: x.dims.slice(), dtype: 9 };
+        break;
+      }
       case 'Conv':
-        result = conv1dOp(get(node.inputs[0]), get(node.inputs[1]), opt(node.inputs[2]), node.attrs);
+        result = conv1dOp(get(node.inputs[0]), get(node.inputs[1]), opt(node.inputs[2]), node.attrs, plan, node.inputs[1], node.inputs[2]);
         break;
       case 'Gemm':
-        result = gemmOp(get(node.inputs[0]), get(node.inputs[1]), opt(node.inputs[2]), node.attrs);
+        result = gemmOp(get(node.inputs[0]), get(node.inputs[1]), opt(node.inputs[2]), node.attrs, plan, node.inputs[1], node.inputs[2]);
         break;
       case 'MatMul':
-        result = matmulOp(get(node.inputs[0]), get(node.inputs[1]));
+        result = matmulOp(get(node.inputs[0]), get(node.inputs[1]), plan, node.inputs[1]);
         break;
       case 'Add':
         result = binaryOp(get(node.inputs[0]), get(node.inputs[1]), (a, b) => a + b);
@@ -911,6 +1190,18 @@ function executeGraph(graph: OnnxGraph, feeds: Record<string, PureOnnxTensor>): 
       case 'Less':
         result = binaryOp(get(node.inputs[0]), get(node.inputs[1]), (a, b) => (a < b ? 1 : 0), 9);
         break;
+      case 'Greater':
+        result = binaryOp(get(node.inputs[0]), get(node.inputs[1]), (a, b) => (a > b ? 1 : 0), 9);
+        break;
+      case 'GreaterOrEqual':
+        result = binaryOp(get(node.inputs[0]), get(node.inputs[1]), (a, b) => (a >= b ? 1 : 0), 9);
+        break;
+      case 'LessOrEqual':
+        result = binaryOp(get(node.inputs[0]), get(node.inputs[1]), (a, b) => (a <= b ? 1 : 0), 9);
+        break;
+      case 'Equal':
+        result = binaryOp(get(node.inputs[0]), get(node.inputs[1]), (a, b) => (a === b ? 1 : 0), 9);
+        break;
       case 'Where':
         result = whereOp(get(node.inputs[0]), get(node.inputs[1]), get(node.inputs[2]));
         break;
@@ -919,6 +1210,113 @@ function executeGraph(graph: OnnxGraph, feeds: Record<string, PureOnnxTensor>): 
         const out = new Float32Array(x.data.length);
         for (let i = 0; i < out.length; i++) out[i] = 1 / (1 + Math.exp(-x.data[i]));
         result = { data: out, dims: x.dims.slice(), dtype: 1 };
+        break;
+      }
+      case 'Tanh': {
+        const x = get(node.inputs[0]);
+        const out = new Float32Array(x.data.length);
+        for (let i = 0; i < out.length; i++) out[i] = Math.tanh(x.data[i]);
+        result = { data: out, dims: x.dims.slice(), dtype: 1 };
+        break;
+      }
+      case 'Relu': {
+        const x = get(node.inputs[0]);
+        const out = new Float32Array(x.data.length);
+        for (let i = 0; i < out.length; i++) out[i] = x.data[i] > 0 ? x.data[i] : 0;
+        result = { data: out, dims: x.dims.slice(), dtype: 1 };
+        break;
+      }
+      case 'Clip': {
+        const x = get(node.inputs[0]);
+        const lo = opt(node.inputs[1])?.data[0] ?? node.attrs.min?.f ?? -Infinity;
+        const hi = opt(node.inputs[2])?.data[0] ?? node.attrs.max?.f ?? Infinity;
+        const out = new Float32Array(x.data.length);
+        for (let i = 0; i < out.length; i++) {
+          const v = x.data[i];
+          out[i] = v < lo ? lo : v > hi ? hi : v;
+        }
+        result = { data: out, dims: x.dims.slice(), dtype: 1 };
+        break;
+      }
+      case 'ConstantOfShape': {
+        const shapeT = get(node.inputs[0]);
+        const dims = Array.from(shapeT.data, (v) => Math.trunc(v));
+        const fillVal = node.attrs.value?.t?.data[0] ?? 0;
+        const out = new Float32Array(totalSize(dims));
+        if (fillVal !== 0) out.fill(fillVal);
+        result = { data: out, dims, dtype: node.attrs.value?.t?.dtype ?? 1 };
+        break;
+      }
+      case 'ReduceSum': {
+        const x = get(node.inputs[0]);
+        const axesT = opt(node.inputs[1]);
+        const rank = x.dims.length;
+        const rawAxes = axesT ? Array.from(axesT.data, (v) => Math.trunc(v)) : (node.attrs.axes?.ints ?? []);
+        const axes = new Set(rawAxes.map((a) => (a < 0 ? a + rank : a)));
+        if (axes.size === 0) for (let i = 0; i < rank; i++) axes.add(i);
+        const keepdims = (node.attrs.keepdims?.i ?? 1) !== 0;
+        const outDims: number[] = [];
+        const reducedDims: number[] = [];
+        for (let i = 0; i < rank; i++) {
+          if (axes.has(i)) {
+            reducedDims.push(1);
+            if (keepdims) outDims.push(1);
+          } else {
+            reducedDims.push(x.dims[i]);
+            outDims.push(x.dims[i]);
+          }
+        }
+        const out = new Float32Array(totalSize(outDims));
+        const sx = stridesFor(x.dims);
+        const sr = stridesFor(reducedDims);
+        const xd = x.data;
+        for (let idx = 0; idx < xd.length; idx++) {
+          let rem = idx;
+          let oi = 0;
+          for (let d = 0; d < rank; d++) {
+            const c = (rem / sx[d]) | 0;
+            rem -= c * sx[d];
+            if (!axes.has(d)) oi += c * sr[d];
+          }
+          out[oi] += xd[idx];
+        }
+        result = { data: out, dims: outDims, dtype: 1 };
+        break;
+      }
+      case 'ReduceMax': {
+        const x = get(node.inputs[0]);
+        const axesT = opt(node.inputs[1]);
+        const rank = x.dims.length;
+        const rawAxes = axesT ? Array.from(axesT.data, (v) => Math.trunc(v)) : (node.attrs.axes?.ints ?? []);
+        const axes = new Set(rawAxes.map((a) => (a < 0 ? a + rank : a)));
+        if (axes.size === 0) for (let i = 0; i < rank; i++) axes.add(i);
+        const keepdims = (node.attrs.keepdims?.i ?? 1) !== 0;
+        const outDims: number[] = [];
+        const reducedDims: number[] = [];
+        for (let i = 0; i < rank; i++) {
+          if (axes.has(i)) {
+            reducedDims.push(1);
+            if (keepdims) outDims.push(1);
+          } else {
+            reducedDims.push(x.dims[i]);
+            outDims.push(x.dims[i]);
+          }
+        }
+        const out = new Float32Array(totalSize(outDims)).fill(-Infinity);
+        const sx = stridesFor(x.dims);
+        const sr = stridesFor(reducedDims);
+        const xd = x.data;
+        for (let idx = 0; idx < xd.length; idx++) {
+          let rem = idx;
+          let oi = 0;
+          for (let d = 0; d < rank; d++) {
+            const c = (rem / sx[d]) | 0;
+            rem -= c * sx[d];
+            if (!axes.has(d)) oi += c * sr[d];
+          }
+          if (xd[idx] > out[oi]) out[oi] = xd[idx];
+        }
+        result = { data: out, dims: outDims, dtype: 1 };
         break;
       }
       case 'Sqrt': {
@@ -1036,7 +1434,7 @@ function executeGraph(graph: OnnxGraph, feeds: Record<string, PureOnnxTensor>): 
         result = softmaxOp(get(node.inputs[0]), node.attrs);
         break;
       case 'LayerNormalization':
-        result = layerNormOp(get(node.inputs[0]), get(node.inputs[1]), opt(node.inputs[2]), node.attrs);
+        result = layerNormOp(get(node.inputs[0]), get(node.inputs[1]), opt(node.inputs[2]), node.attrs, plan, node.inputs[1], node.inputs[2]);
         break;
       default:
         throw new Error(`纯 TS ONNX 运行时不支持的算子: ${node.op}`);
@@ -1059,12 +1457,18 @@ export function createPureOnnxRuntime(): Runtime<PureOnnxTensor> {
     InferenceSession: {
       async create(bytes: Uint8Array) {
         const graph = parseOnnxModel(bytes);
+        let plan = buildPinnedPlan(graph);
         return {
           async run(feeds: Record<string, PureOnnxTensor>) {
-            return executeGraph(graph, feeds);
+            return executeGraph(graph, feeds, plan);
           },
           async release() {
             graph.initializers.clear();
+            if (plan) {
+              plan.raw.clear();
+              plan.trans2D.clear();
+              plan = null;
+            }
           },
         };
       },

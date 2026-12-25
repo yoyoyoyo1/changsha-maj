@@ -13,7 +13,7 @@ import type {
   TileCode,
   TileReadingRadar,
 } from '../../shared/types.ts';
-import { ACTION_ID, RuleAdapter, decodeAction } from '../engine/RuleAdapter.ts';
+import { ACTION_COUNT, ACTION_ID, RuleAdapter, decodeAction } from '../engine/RuleAdapter.ts';
 import { collectReactions } from '../engine/roundRules.ts';
 import { nextRandom, type OracleState, type Scores, type SeatState } from '../engine/state.ts';
 import type { PlayerView } from '../features/encoder.ts';
@@ -32,6 +32,10 @@ export interface SearchPolicyLike {
       danger?: Float32Array;
       handEstimate?: Float32Array;
       waitEstimate?: Float32Array;
+      oppTenpai?: Float32Array;
+      oppThreat?: Float32Array;
+      worldWeights?: Float32Array;
+      worldQ?: Float32Array;
     }>
   >;
 }
@@ -83,11 +87,19 @@ export interface MonteCarloOptions {
   dangerScoreScale?: number;
   /** 单步搜索时间预算上限（ms），超预算时优雅回退。 */
   maxBudgetMs?: number;
-  /** Gen 4.1 辅助输出：放铳风险 [27]、对手手牌估计 [81]、听口估计 [81]、动作 Q 值 [171]。 */
+  /** Gen 4.1 / Gen 5.0 辅助输出：放铳风险 [27]、对手手牌估计 [81]、听口估计 [81]、动作 Q 值 [171] 及 Gen 5 听牌/威胁/隐世界头。 */
   danger?: Float32Array;
   handEstimate?: Float32Array;
   waitEstimate?: Float32Array;
   actionQ?: Float32Array;
+  oppTenpai?: Float32Array;
+  oppThreat?: Float32Array;
+  worldWeights?: Float32Array;
+  worldQ?: Float32Array;
+  /** 可选轻量级神经网络对手策略（如 models/gen1.5），在推演中按波次批量替代弱规则 gen0。 */
+  opponentPolicy?: SearchPolicyLike;
+  /** 使用神经网对手时的最大批量推演波次（默认 4，覆盖一整圈响应与三家出牌）。 */
+  maxNeuralRolloutWaves?: number;
   /** 是否构建读牌雷达（房间 AI 实战可关闭以省 CPU，玩家提示默认开启）。 */
   includeRadar?: boolean;
   /** 可选确定性随机种子（测试与评测用）。 */
@@ -98,6 +110,64 @@ export interface Gen41TriggerOptions {
   dangerTrigger?: number;
   top1SkipProb?: number;
   top1SplitProb?: number;
+}
+
+export interface Gen50TriggerOptions {
+  dangerTrigger?: number;
+  top1SplitProb?: number;
+  top1DangerCapProb?: number;
+  callTop1Prob?: number;
+  qGapTrigger?: number;
+}
+
+export interface Gen51SearchMeta {
+  searchGain?: number;
+  searchFlipProb?: number;
+  thinkBudget?: number;
+  gainThreshold?: number;
+  flipThreshold?: number;
+  /** 是否已挂载神经网推演对手（决定合理的时间预算上限）。 */
+  hasNeuralOpponent?: boolean;
+}
+
+export interface Gen51SearchGateDecision {
+  trigger: boolean;
+  worlds: number;
+  budgetMs: number;
+}
+
+/**
+ * Gen 5.1 端到端元认知自适应搜索门控：
+ * - 当预测包含 Gen 5.1 学到的元认知三头（searchGain / searchFlipProb / thinkBudget）时，
+ *   按真实期望净分增益自主决定开/关及动态信念世界数（0 / 16 / 20 / 24）；
+ * - 若模型无 searchGain 字段（如 Gen 4.1 / Gen 5.0），返回 null 无缝回退旧启发式触发器。
+ */
+export function evaluateGen51SearchGate(
+  view: PlayerView,
+  candidates: readonly MonteCarloCandidateInput[],
+  meta?: Gen51SearchMeta,
+): Gen51SearchGateDecision | null {
+  if (!meta || meta.searchGain === undefined || !Number.isFinite(meta.searchGain)) return null;
+  if (candidates.length < 2 || view.legalActionIds.length <= 1) return { trigger: false, worlds: 0, budgetMs: 0 };
+  if (view.legal_action_mask[ACTION_ID.hu] > 0.5) return { trigger: false, worlds: 0, budgetMs: 0 };
+  if (view.turnPhase === 'qishou') return { trigger: false, worlds: 0, budgetMs: 0 };
+  if (view.turnPhase === 'react' && !view.lastDiscard) return { trigger: false, worlds: 0, budgetMs: 0 };
+
+  const gainThr = meta.gainThreshold ?? 0.06;
+  const flipThr = meta.flipThreshold ?? 0.12;
+  const flip = meta.searchFlipProb !== undefined && Number.isFinite(meta.searchFlipProb)
+    ? meta.searchFlipProb
+    : 1.0;
+  const trigger = meta.searchGain > gainThr && flip >= flipThr;
+  if (!trigger) return { trigger: false, worlds: 0, budgetMs: 0 };
+
+  const budget = meta.thinkBudget !== undefined && Number.isFinite(meta.thinkBudget)
+    ? meta.thinkBudget
+    : 0.5;
+  const neuralOpp = meta.hasNeuralOpponent === true;
+  if (budget >= 0.72) return { trigger: true, worlds: 24, budgetMs: neuralOpp ? 1800 : 720 };
+  if (budget >= 0.38) return { trigger: true, worlds: 20, budgetMs: neuralOpp ? 1400 : 560 };
+  return { trigger: true, worlds: 16, budgetMs: neuralOpp ? 1000 : 420 };
 }
 
 /** 仅在关键分歧步自动触发房间 AI 长考（保留兼容旧测试的轻量触发规则）。 */
@@ -173,6 +243,59 @@ export function shouldTriggerGen41MonteCarlo(
   return top1Prob < top1SplitProb;
 }
 
+/**
+ * Gen 5.0 收紧版搜索触发器（无 search_meta 时使用）：
+ * - Gen 5.0 主干已内化 64 世界 Q_bar 与 4 语义世界桶，只在真正胶着分歧/高危生死局/海底局触发，
+ *   避免在直觉已非常笃定的普通局面被浅推演噪声干扰。
+ */
+export function shouldTriggerGen50MonteCarlo(
+  view: PlayerView,
+  candidates: readonly MonteCarloCandidateInput[],
+  danger?: Float32Array,
+  actionQ?: Float32Array,
+  options: Gen50TriggerOptions = {},
+): boolean {
+  if (candidates.length < 2 || view.legalActionIds.length <= 1) return false;
+  if (view.legal_action_mask[ACTION_ID.hu] > 0.5) return false;
+  if (view.turnPhase === 'qishou') return false;
+  if (view.turnPhase === 'react' && !view.lastDiscard) return false;
+  if (view.turnPhase === 'haidi') return true;
+
+  const top1SplitProb = options.top1SplitProb ?? 0.55;
+  const top1DangerCapProb = options.top1DangerCapProb ?? 0.85;
+  const callTop1Prob = options.callTop1Prob ?? 0.72;
+  const dangerTrigger = options.dangerTrigger ?? 0.14;
+  const qGapTrigger = options.qGapTrigger ?? 0.40;
+
+  const top1 = candidates[0];
+  const top2 = candidates[1];
+  const top1Prob = top1?.prob ?? 1;
+  if (top1Prob < top1SplitProb) return true;
+
+  const q0 = top1?.actionQ ?? actionQ?.[top1.id];
+  const q1 = top2?.actionQ ?? actionQ?.[top2.id];
+  if (q0 !== undefined && q1 !== undefined && Number.isFinite(q0) && Number.isFinite(q1)) {
+    let bestRunnerQ = q1;
+    for (let i = 2; i < candidates.length; i++) {
+      const qi = candidates[i].actionQ ?? actionQ?.[candidates[i].id];
+      if (qi !== undefined && Number.isFinite(qi) && qi > bestRunnerQ) bestRunnerQ = qi;
+    }
+    if (q0 - bestRunnerQ < qGapTrigger) return true;
+  }
+
+  const isCallDecision =
+    view.turnPhase === 'react' &&
+    (view.legal_action_mask[ACTION_ID.chi_low] > 0.5 ||
+      view.legal_action_mask[ACTION_ID.chi_middle] > 0.5 ||
+      view.legal_action_mask[ACTION_ID.chi_high] > 0.5 ||
+      view.legal_action_mask[ACTION_ID.peng] > 0.5 ||
+      view.legal_action_mask[ACTION_ID.gang] > 0.5);
+  if (isCallDecision) return top1Prob < callTop1Prob;
+
+  const maxHandDanger = computeMaxHandDanger(view, danger);
+  return maxHandDanger >= dangerTrigger && top1Prob < top1DangerCapProb;
+}
+
 function shuffleInPlace(arr: number[], rng: { rng: number }): void {
   for (let i = arr.length - 1; i > 0; i--) {
     const j = Math.floor(nextRandom(rng) * (i + 1));
@@ -207,10 +330,10 @@ function sampleGuidedBuckets(
     let w1 = 0;
     let w2 = 0;
     let w3 = 0;
-    if (remCap[0] > 0) w0 = remCap[0] * (0.04 + Math.max(0, handEstimate[tile]));
-    if (remCap[1] > 0) w1 = remCap[1] * (0.04 + Math.max(0, handEstimate[27 + tile]));
-    if (remCap[2] > 0) w2 = remCap[2] * (0.04 + Math.max(0, handEstimate[54 + tile]));
-    if (remCap[3] > 0) w3 = remCap[3] * (0.04 + wallBaseRate * 0.25);
+    if (remCap[0] > 0) w0 = remCap[0] * (0.02 + Math.pow(Math.max(0, handEstimate[tile]), 1.15));
+    if (remCap[1] > 0) w1 = remCap[1] * (0.02 + Math.pow(Math.max(0, handEstimate[27 + tile]), 1.15));
+    if (remCap[2] > 0) w2 = remCap[2] * (0.02 + Math.pow(Math.max(0, handEstimate[54 + tile]), 1.15));
+    if (remCap[3] > 0) w3 = remCap[3] * (0.02 + wallBaseRate * 0.22);
 
     const sum = w0 + w1 + w2 + w3;
     let pick = 3;
@@ -246,8 +369,10 @@ function scoreWorldConsistency(
   kamoMode: boolean,
   handEstimate?: Float32Array,
   waitEstimate?: Float32Array,
+  oppTenpai?: Float32Array,
+  oppThreat?: Float32Array,
 ): number {
-  if (!handEstimate && !waitEstimate) return 1.0;
+  if (!handEstimate && !waitEstimate && !oppTenpai && !oppThreat) return 1.0;
   const st = world.getOracleState();
   let logScore = 0;
 
@@ -263,32 +388,52 @@ function scoreWorldConsistency(
       }
       const avgP = sumP / seat.hand.length;
       // 相对均匀基线 (~0.07) 的温和对数加权
-      logScore += Math.log(avgP / 0.07) * 0.35;
+      logScore += Math.log(avgP / 0.07) * 0.4;
     }
 
-    if (waitEstimate && waitEstimate.length >= 81 && seat.hand.length % 3 === 1) {
+    const tpPred = oppTenpai && oppTenpai.length >= 3 ? oppTenpai[rel - 1] : undefined;
+    const thPred = oppThreat && oppThreat.length >= 3 ? oppThreat[rel - 1] : undefined;
+    if (
+      ((waitEstimate && waitEstimate.length >= 81) || tpPred !== undefined || thPred !== undefined) &&
+      seat.hand.length % 3 === 1
+    ) {
       let maxWaitEst = 0;
-      for (let t = 0; t < 27; t++) {
-        const w = waitEstimate[base + t];
-        if (w > maxWaitEst) maxWaitEst = w;
+      if (waitEstimate && waitEstimate.length >= 81) {
+        for (let t = 0; t < 27; t++) {
+          const w = waitEstimate[base + t];
+          if (w > maxWaitEst) maxWaitEst = w;
+        }
       }
-      // 仅当模型认为该对手有一定听牌可能时计算听口匹配度，节省无听牌早巡开销
-      if (maxWaitEst >= 0.03) {
+      // 仅当模型认为该对手有一定听牌/大胡威胁可能时计算听口匹配度
+      if (
+        maxWaitEst >= 0.03 ||
+        (tpPred !== undefined && (tpPred >= 0.15 || tpPred <= 0.08)) ||
+        (thPred !== undefined && thPred >= 0.45)
+      ) {
         const waits = calculateTingInfo(seat.hand, seat.melds, [], kamoMode);
         if (waits.length > 0) {
-          let matched = 0;
-          for (const wt of waits) {
-            matched += Math.max(0, waitEstimate[base + wt.tile]);
+          if (waitEstimate && waitEstimate.length >= 81) {
+            let matched = 0;
+            for (const wt of waits) {
+              matched += Math.max(0, waitEstimate[base + wt.tile]);
+            }
+            logScore += Math.min(0.85, matched * 1.45);
           }
-          logScore += Math.min(0.8, matched * 1.4);
-        } else if (maxWaitEst >= 0.25) {
-          logScore -= 0.2;
+          if (tpPred !== undefined) {
+            logScore += tpPred >= 0.45 ? 0.35 : tpPred <= 0.08 ? -0.25 : 0;
+          }
+          if (thPred !== undefined && thPred >= 0.45 && waits.some((wt) => wt.isDaHu)) {
+            logScore += 0.25;
+          }
+        } else {
+          if (maxWaitEst >= 0.25) logScore -= 0.2;
+          if (tpPred !== undefined && tpPred >= 0.65) logScore -= 0.3;
         }
       }
     }
   }
 
-  return Math.max(0.4, Math.min(2.5, Math.exp(logScore)));
+  return Math.max(0.35, Math.min(2.8, Math.exp(logScore)));
 }
 
 /**
@@ -598,6 +743,8 @@ export async function runMonteCarloSearch(
           view.settings.kamoMode,
           options.handEstimate,
           options.waitEstimate,
+          options.oppTenpai,
+          options.oppThreat,
         ),
       );
     }
@@ -624,62 +771,170 @@ export async function runMonteCarloSearch(
   const cntWins = new Int32Array(activeCands.length);
   const cntDealIns = new Int32Array(activeCands.length);
 
+  const maxSteps = 16;
+  const opponentPolicy = options.opponentPolicy;
+  const maxNeuralWaves = Math.max(1, Math.min(8, options.maxNeuralRolloutWaves ?? 4));
   let completedWorlds = 0;
-  for (let w = 0; w < baseWorlds.length; w++) {
-    if (maxBudgetMs > 0 && completedWorlds >= 2 && performance.now() - t0 > maxBudgetMs * 0.68) {
-      timedOut = true;
-      break;
-    }
-    const worldW = worldWeights[w];
-    for (let c = 0; c < activeCands.length; c++) {
-      const sim = baseWorlds[w].clone();
-      const candId = activeCands[c].id;
-      try {
-        const action = decodeAction(view, candId);
-        sim.step(action);
-      } catch {
-        continue;
-      }
 
-      // 向前推进直到终局或回到本家下一次自主决策（最多 16 步，约 1~2 圈）
-      let steps = 0;
-      const maxSteps = 16;
-      while (!sim.isTerminal() && steps < maxSteps) {
-        const seat = sim.getDecisionSeat();
-        if (seat === viewer) {
-          const nextView = sim.getPublicState(viewer);
-          if (nextView.legalActions.length > 0) {
-            leafViews.push(nextView);
-            leafMeta.push({ candIdx: c, weight: worldW });
-            break;
-          }
+  if (opponentPolicy) {
+    // 波次批量神经网对手推演（用轻量级 gen1.5 替代弱规则 gen0，所有世界×候选同步推进并在预算紧张时优雅降级）
+    interface ActiveBranch {
+      sim: RuleAdapter;
+      worldIdx: number;
+      candIdx: number;
+      weight: number;
+      steps: number;
+    }
+    let activeBranches: ActiveBranch[] = [];
+    for (let w = 0; w < baseWorlds.length; w++) {
+      const worldW = worldWeights[w];
+      for (let c = 0; c < activeCands.length; c++) {
+        const sim = baseWorlds[w].clone();
+        const candId = activeCands[c].id;
+        try {
+          sim.step(decodeAction(view, candId));
+        } catch {
+          continue;
         }
-        const curView = sim.getPublicState(seat);
-        const oppId = chooseGen0(curView, table, (w + seat) % 5);
-        sim.step(decodeAction(curView, oppId));
-        steps++;
-      }
-
-      if (sim.isTerminal()) {
-        const res = sim.getResult()!;
-        const delta = res.scoreDeltas[viewer];
-        sumWeightedVal[c] += delta * worldW;
-        sumWeights[c] += worldW;
-        cntSamples[c]++;
-        if (res.wins.some((win) => win.winnerSeat === viewer)) cntWins[c]++;
-        if (res.loserSeat === viewer) cntDealIns[c]++;
-      } else if (steps >= maxSteps) {
-        sumWeightedVal[c] += baseExpectedValue * worldW;
-        sumWeights[c] += worldW;
-        cntSamples[c]++;
+        activeBranches.push({ sim, worldIdx: w, candIdx: c, weight: worldW, steps: 0 });
       }
     }
-    completedWorlds++;
+    completedWorlds = baseWorlds.length;
+
+    let neuralWaves = 0;
+    while (activeBranches.length > 0) {
+      const useNeuralThisWave =
+        neuralWaves < maxNeuralWaves &&
+        !(maxBudgetMs > 0 && performance.now() - t0 > maxBudgetMs * 0.55);
+      const pendingJobs: Array<{ branch: ActiveBranch; seat: number; curView: PlayerView }> = [];
+
+      for (const b of activeBranches) {
+        while (!b.sim.isTerminal() && b.steps < maxSteps) {
+          const seat = b.sim.getDecisionSeat();
+          if (seat === viewer) {
+            const nextView = b.sim.getPublicState(viewer);
+            if (nextView.legalActions.length > 0) {
+              leafViews.push(nextView);
+              leafMeta.push({ candIdx: b.candIdx, weight: b.weight });
+              break;
+            }
+          }
+          const curView = b.sim.getPublicState(seat);
+          if (curView.legalActionIds.length === 1) {
+            b.sim.step(decodeAction(curView, curView.legalActionIds[0]));
+            b.steps++;
+            continue;
+          }
+          if (!useNeuralThisWave) {
+            const oppId = chooseGen0(curView, table, (b.worldIdx + seat) % 5);
+            b.sim.step(decodeAction(curView, oppId));
+            b.steps++;
+            continue;
+          }
+          pendingJobs.push({ branch: b, seat, curView });
+          break;
+        }
+
+        if (b.sim.isTerminal()) {
+          const res = b.sim.getResult()!;
+          const delta = res.scoreDeltas[viewer];
+          sumWeightedVal[b.candIdx] += delta * b.weight;
+          sumWeights[b.candIdx] += b.weight;
+          cntSamples[b.candIdx]++;
+          if (res.wins.some((win) => win.winnerSeat === viewer)) cntWins[b.candIdx]++;
+          if (res.loserSeat === viewer) cntDealIns[b.candIdx]++;
+        } else if (b.steps >= maxSteps) {
+          sumWeightedVal[b.candIdx] += baseExpectedValue * b.weight;
+          sumWeights[b.candIdx] += b.weight;
+          cntSamples[b.candIdx]++;
+        }
+      }
+
+      if (pendingJobs.length === 0) break;
+
+      let oppPreds: Array<{ id: number }> | null = null;
+      try {
+        oppPreds = await opponentPolicy.predict(pendingJobs.map((j) => j.curView));
+      } catch {
+        oppPreds = null;
+      }
+      neuralWaves++;
+
+      const nextActive: ActiveBranch[] = [];
+      for (let i = 0; i < pendingJobs.length; i++) {
+        const job = pendingJobs[i];
+        const predId = oppPreds?.[i]?.id;
+        const actId =
+          predId !== undefined && job.curView.legal_action_mask[predId] > 0.5
+            ? predId
+            : chooseGen0(job.curView, table, (job.branch.worldIdx + job.seat) % 5);
+        try {
+          job.branch.sim.step(decodeAction(job.curView, actId));
+          job.branch.steps++;
+          nextActive.push(job.branch);
+        } catch {
+          // 防御性跳过异常分支，不影响其余世界统计
+        }
+      }
+      activeBranches = nextActive;
+    }
+  } else {
+    for (let w = 0; w < baseWorlds.length; w++) {
+      if (maxBudgetMs > 0 && completedWorlds >= 2 && performance.now() - t0 > maxBudgetMs * 0.68) {
+        timedOut = true;
+        break;
+      }
+      const worldW = worldWeights[w];
+      for (let c = 0; c < activeCands.length; c++) {
+        const sim = baseWorlds[w].clone();
+        const candId = activeCands[c].id;
+        try {
+          const action = decodeAction(view, candId);
+          sim.step(action);
+        } catch {
+          continue;
+        }
+
+        // 向前推进直到终局或回到本家下一次自主决策（最多 16 步，约 1~2 圈）
+        let steps = 0;
+        while (!sim.isTerminal() && steps < maxSteps) {
+          const seat = sim.getDecisionSeat();
+          if (seat === viewer) {
+            const nextView = sim.getPublicState(viewer);
+            if (nextView.legalActions.length > 0) {
+              leafViews.push(nextView);
+              leafMeta.push({ candIdx: c, weight: worldW });
+              break;
+            }
+          }
+          const curView = sim.getPublicState(seat);
+          const oppId = chooseGen0(curView, table, (w + seat) % 5);
+          sim.step(decodeAction(curView, oppId));
+          steps++;
+        }
+
+        if (sim.isTerminal()) {
+          const res = sim.getResult()!;
+          const delta = res.scoreDeltas[viewer];
+          sumWeightedVal[c] += delta * worldW;
+          sumWeights[c] += worldW;
+          cntSamples[c]++;
+          if (res.wins.some((win) => win.winnerSeat === viewer)) cntWins[c]++;
+          if (res.loserSeat === viewer) cntDealIns[c]++;
+        } else if (steps >= maxSteps) {
+          sumWeightedVal[c] += baseExpectedValue * worldW;
+          sumWeights[c] += worldW;
+          cntSamples[c]++;
+        }
+      }
+      completedWorlds++;
+    }
   }
 
   // 所有非终局叶子打包成 1 次批量神经网络推理；若已严重超预算则跳过叶子评估并回退
   if (leafViews.length > 0) {
-    if (maxBudgetMs > 0 && performance.now() - t0 > maxBudgetMs * 1.15) {
+    const leafCutoff = opponentPolicy ? maxBudgetMs * 1.35 : maxBudgetMs * 1.15;
+    if (maxBudgetMs > 0 && performance.now() - t0 > leafCutoff) {
       timedOut = true;
       return {
         used: false,
@@ -702,7 +957,24 @@ export async function runMonteCarloSearch(
     }
   }
 
-  // 严格先对多个暗牌世界的期望收益求加权平均，再根据平均期望收益选最优动作
+  // 解析 Gen 5 隐世界桶 3（最惨 20% CVaR 极端防守情景）下尾风险，防止均值掩盖大胡点炮陷阱
+  const hasWorldCvar = Boolean(options.worldQ && options.worldQ.length >= 4 * ACTION_COUNT);
+  const w2 = options.worldWeights && options.worldWeights.length >= 4 ? Math.max(0, options.worldWeights[2]) : 0;
+  const w3 = options.worldWeights && options.worldWeights.length >= 4 ? Math.max(0, options.worldWeights[3]) : 0.15;
+  const tailAlpha = Math.max(0.1, Math.min(0.35, w3 + 0.35 * w2));
+  const cvarOffset = 3 * ACTION_COUNT;
+  const qCvars = hasWorldCvar
+    ? activeCands.map((cand) => {
+        const qv = options.worldQ![cvarOffset + cand.id];
+        return Number.isFinite(qv) ? qv : 0;
+      })
+    : null;
+  let maxCvar = -Infinity;
+  if (qCvars) {
+    for (const qv of qCvars) if (qv > maxCvar) maxCvar = qv;
+  }
+
+  // 严格先对多个暗牌世界的期望收益求加权平均，再叠加上先验平滑与 CVaR 下尾防守风控
   const mcRawMeans = activeCands.map((_, c) =>
     sumWeights[c] > 0 ? sumWeightedVal[c] / sumWeights[c] : baseExpectedValue,
   );
@@ -718,7 +990,10 @@ export async function runMonteCarloSearch(
         ? (cand.danger ?? options.danger?.[cand.id % 27] ?? 0)
         : 0;
     const defPenalty = defBias !== 0 && tileDanger > 0 ? defBias * tileDanger * dangerScoreScale : 0;
-    return blended - defPenalty;
+    const cvarPenalty = qCvars
+      ? tailAlpha * Math.min(4.0, Math.max(0, maxCvar - qCvars[c])) * 0.65
+      : 0;
+    return blended - defPenalty - cvarPenalty;
   });
 
   const refVal = mcRawMeans[0];
@@ -738,15 +1013,18 @@ export async function runMonteCarloSearch(
     let combinedScore = Number((cand.logit + deltaBonus).toFixed(4));
     const first = activeCands[0];
     if (first.actionQ !== undefined && cand.actionQ !== undefined && c > 0) {
-      // 4.1 用分数比较收益。强偏好仅在共享世界足够、推演确有优势时允许翻盘。
+      // 4.1/5.0 用分数比较收益。强偏好仅在共享世界足够、推演确有优势时允许翻盘。
       const priorCost = 1.2 * Math.tanh(Math.max(0, first.logit - cand.logit) / 4);
       const qGain = Math.max(-2, Math.min(2, cand.actionQ - first.actionQ));
       const safer = first.danger !== undefined && cand.danger !== undefined
         ? Math.max(-0.25, Math.min(0.25, first.danger - cand.danger)) : 0;
+      const cvarGain = qCvars
+        ? Math.max(-3, Math.min(3, qCvars[c] - qCvars[0])) * tailAlpha * 0.5
+        : 0;
       const gain = mcRawMeans[c] - refVal;
       const reliable = cntSamples[c] === completedWorlds && cntSamples[0] === completedWorlds &&
         completedWorlds >= 4 && gain > 0;
-      const margin = 0.75 * gain + 0.25 * qGain + safer - priorCost;
+      const margin = 0.75 * gain + 0.25 * qGain + safer + cvarGain - priorCost;
       combinedScore = Number((first.logit + (reliable ? margin : Math.min(-0.01, margin))).toFixed(4));
     }
 
@@ -775,7 +1053,15 @@ export async function runMonteCarloSearch(
   };
 
   const radar = includeRadar
-    ? buildTileReadingRadarFromWorlds(view, baseWorlds.slice(0, completedWorlds), relLabels, t0)
+    ? buildTileReadingRadarFromWorlds(
+        view,
+        baseWorlds.slice(0, completedWorlds),
+        relLabels,
+        t0,
+        0,
+        options.oppTenpai,
+        options.oppThreat,
+      )
     : undefined;
 
   return {
@@ -811,6 +1097,8 @@ function buildTileReadingRadarFromWorlds(
   relLabels: Record<1 | 2 | 3, '下家' | '对家' | '上家'>,
   startTimeMs: number,
   turnId = 0,
+  oppTenpai?: Float32Array,
+  oppThreat?: Float32Array,
 ): TileReadingRadar {
   const viewer = view.seatIndex;
   const kamoMode = view.settings.kamoMode;
@@ -844,9 +1132,14 @@ function buildTileReadingRadarFromWorlds(
       }
     }
 
+    const mcTenpai = tenpaiWorlds / numWorlds;
+    const nnTenpai = oppTenpai && oppTenpai.length >= 3 ? oppTenpai[rel - 1] : undefined;
+    const nnThreat = oppThreat && oppThreat.length >= 3 ? oppThreat[rel - 1] : 0;
     const tenpaiProb = oppPublic.isKaiShaiLocked
       ? 1
-      : Number((tenpaiWorlds / numWorlds).toFixed(3));
+      : Number(
+          (nnTenpai !== undefined ? 0.65 * nnTenpai + 0.35 * mcTenpai : mcTenpai).toFixed(3),
+        );
     const topWaits = Array.from({ length: 27 }, (_, tile) => ({
       tile,
       score: waitScore[tile],
@@ -872,9 +1165,9 @@ function buildTileReadingRadarFromWorlds(
     }
 
     const threatLevel: OpponentRadarEntry['threatLevel'] =
-      oppPublic.isKaiShaiLocked || oppPublic.melds.length >= 3 || tenpaiProb >= 0.45
+      oppPublic.isKaiShaiLocked || oppPublic.melds.length >= 3 || tenpaiProb >= 0.45 || (tenpaiProb >= 0.25 && nnThreat >= 0.4)
         ? 'high'
-        : oppPublic.melds.length >= 2 || tenpaiProb >= 0.18
+        : oppPublic.melds.length >= 2 || tenpaiProb >= 0.18 || nnThreat >= 0.35
           ? 'medium'
           : 'low';
 

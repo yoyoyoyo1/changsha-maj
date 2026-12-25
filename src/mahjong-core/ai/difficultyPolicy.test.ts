@@ -319,8 +319,8 @@ test('雀圣 MC 智能触发器、按跨世界均值择优与超时优雅回退'
   assert.equal(mc.used, true);
   assert.equal(mc.bestId, discardIds[1], '跨世界平均期望收益更高的候选应被选为最优解');
 
-  // 5) 四档统一纯神经网极速决策：默认档位为雀豪（quehao）且不触发 MC，旧编号 quesheng/auto 自动映射为 quehao
-  assert.deepEqual(AI_DIFFICULTY_ORDER, ['chuxin', 'queshi', 'quejie', 'quehao']);
+  // 5) 五档统一纯神经网极速决策：默认档位为雀豪（quehao）且不触发 MC，新增骚比版（saobi），旧编号 quesheng/auto 自动映射为 quehao
+  assert.deepEqual(AI_DIFFICULTY_ORDER, ['chuxin', 'queshi', 'quejie', 'quehao', 'saobi']);
   for (const id of AI_DIFFICULTY_ORDER) {
     assert.equal(AI_DIFFICULTY_CONFIGS[id].enableMC, false);
   }
@@ -332,4 +332,95 @@ test('雀圣 MC 智能触发器、按跨世界均值择优与超时优雅回退'
   assert.equal(decision.id, discardIds[0]);
   assert.equal(normalizeAIDifficulty('auto'), 'quehao');
   assert.equal(normalizeAIDifficulty('quesheng'), 'quehao');
+  assert.equal(normalizeAIDifficulty('saobi'), 'saobi');
+});
+
+test('骚比版（saobi）：红线内留绝张、扣下家生张、过水憋大胡，且超 qGap 红线绝不犯蠢', () => {
+  // 1) 留绝张测试：牌 8（九万）场上已见 3 张、手里 1 张为绝张；牌 25 为普通孤张，两者 actionQ 仅差 0.10（在 0.35 红线内）
+  const baseView = makeMockView([8, 25], {
+    hand: [0, 1, 2, 10, 11, 12, 18, 19, 20, 4, 4, 7, 8],
+    drawnTile: 25,
+    players: [0, 1, 2, 3].map((s) => ({
+      seatIndex: s,
+      score: 100,
+      handCount: 13,
+      melds: [],
+      discards: s === 1 ? [8, 8] : s === 2 ? [8] : [],
+      discardTedashi: [],
+      qishouDeclared: [],
+      isKaiShaiLocked: false,
+      gangRevealTiles: [],
+      revealedTiles: [],
+    })),
+  });
+  const tiedPred = makePred(
+    { 8: 1.5, 25: 1.45 },
+    { 8: 1.0, 25: 0.9 },
+    { 8: 0.01, 25: 0.01 },
+  );
+  // 雀豪直接按 logit 打掉 8；骚比版应明显倾向留住绝张 8、改打 25
+  assert.equal(selectActionByDifficultySync(baseView, tiedPred, 'quehao'), 8);
+  const rngDead = createSeededRng(202601);
+  let keptDead = 0;
+  for (let i = 0; i < 300; i++) {
+    if (selectActionByDifficultySync(baseView, tiedPred, 'saobi', rngDead) === 25) keptDead++;
+  }
+  assert.ok(keptDead > 210, `骚比版在 Q 持平时应大概率留住绝张 8（实际保留 ${keptDead}/300）`);
+
+  // 2) 只骚不傻：若改打 25 会硬亏 1.2 分（远超 qGap=0.35 红线），骚比版必须 100% 果断打掉 8
+  const costlyPred = makePred(
+    { 8: 1.5, 25: 1.45 },
+    { 8: 1.0, 25: -0.2 },
+    { 8: 0.01, 25: 0.01 },
+  );
+  const rngSafe = createSeededRng(202602);
+  for (let i = 0; i < 50; i++) {
+    assert.equal(selectActionByDifficultySync(baseView, costlyPred, 'saobi', rngSafe), 8);
+  }
+
+  // 3) 扣下家同花色生张：下家有筒子副露（18,19,20），手里 22 为筒子生张（外见 0）、4 为万子熟张（外见 2）
+  const blockView = makeMockView([4, 22], {
+    hand: [0, 1, 2, 4, 10, 11, 12, 18, 19, 20, 7, 7, 22],
+    drawnTile: null,
+    players: [0, 1, 2, 3].map((s) => ({
+      seatIndex: s,
+      score: 100,
+      handCount: s === 1 ? 10 : 13,
+      melds: s === 1 ? [{ type: 'chi' as const, tiles: [18, 19, 20] }] : [],
+      discards: s === 2 ? [4, 4] : [],
+      discardTedashi: [],
+      qishouDeclared: [],
+      isKaiShaiLocked: false,
+      gangRevealTiles: [],
+      revealedTiles: [],
+    })),
+  });
+  const blockPred = makePred(
+    { 22: 1.25, 4: 1.2 },
+    { 22: 0.5, 4: 0.45 },
+    { 22: 0.08, 4: 0.02 },
+  );
+  const rngBlock = createSeededRng(202603);
+  let blockedLive = 0;
+  for (let i = 0; i < 300; i++) {
+    if (selectActionByDifficultySync(blockView, blockPred, 'saobi', rngBlock) === 4) blockedLive++;
+  }
+  assert.ok(blockedLive > 210, `骚比版应扣住下家副露同花色生张 22、改切熟张 4（实际 ${blockedLive}/300）`);
+
+  // 4) 过水憋大胡：手里清一色万子胚子（>=9张万），碰与过 Q 几乎持平时，骚比版显著倾向过水
+  const passView = makeMockView([ACTION_ID.peng, ACTION_ID.pass], {
+    turnPhase: 'react',
+    hand: [0, 1, 2, 3, 4, 5, 6, 7, 7, 8, 12, 13, 14],
+    drawnTile: null,
+  });
+  const passPred = makePred(
+    { [ACTION_ID.peng]: 1.1, [ACTION_ID.pass]: 1.0 },
+    { [ACTION_ID.peng]: 0.8, [ACTION_ID.pass]: 0.7 },
+  );
+  const rngPass = createSeededRng(202604);
+  let passCount = 0;
+  for (let i = 0; i < 300; i++) {
+    if (selectActionByDifficultySync(passView, passPred, 'saobi', rngPass) === ACTION_ID.pass) passCount++;
+  }
+  assert.ok(passCount > 210, `骚比版在清一色胚子且分差极小时应优先过水憋大胡（实际 ${passCount}/300）`);
 });

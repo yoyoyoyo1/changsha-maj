@@ -234,9 +234,10 @@ export const RoomLobbyModal: React.FC<RoomLobbyModalProps> = ({
                     )?.description ?? ''}
               </span>
             </div>
-            <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+            <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-5">
               {availableAIProfiles.map((profile) => {
                 const active = uniformProfileId === profile.id;
+                const isSaobi = profile.id === 'saobi';
                 return (
                   <button
                     key={profile.id}
@@ -248,16 +249,26 @@ export const RoomLobbyModal: React.FC<RoomLobbyModalProps> = ({
                         seatAIProfiles: [profile.id, profile.id, profile.id, profile.id],
                       })
                     }
-                    className={`flex items-center justify-between gap-1.5 rounded px-2.5 py-1.5 text-xs font-bold transition-colors ${
+                    className={`flex items-center justify-between gap-1 rounded px-2 py-1.5 text-xs font-bold transition-colors ${
                       active
-                        ? 'bg-[#c99b44] text-[#1a1008]'
-                        : 'bg-[#26180f] text-[#bca585] hover:bg-[#382417]'
+                        ? isSaobi
+                          ? 'bg-[#c74f97] text-[#fff2fa]'
+                          : 'bg-[#c99b44] text-[#1a1008]'
+                        : isSaobi
+                          ? 'border border-[#6a2c53]/70 bg-[#2c1524] text-[#e6a6cd] hover:bg-[#3f1c33]'
+                          : 'bg-[#26180f] text-[#bca585] hover:bg-[#382417]'
                     } disabled:cursor-not-allowed disabled:opacity-75`}
                   >
                     <span className="truncate">{profile.label}</span>
                     <span
                       className={`shrink-0 rounded px-1 py-0.5 text-[10px] leading-none ${
-                        active ? 'bg-[#1a1008]/20 text-[#1a1008]' : 'bg-[#3a2518] text-[#dfc070]'
+                        active
+                          ? isSaobi
+                            ? 'bg-[#1a1008]/25 text-[#fff2fa]'
+                            : 'bg-[#1a1008]/20 text-[#1a1008]'
+                          : isSaobi
+                            ? 'bg-[#461b39] text-[#ff9ed8]'
+                            : 'bg-[#3a2518] text-[#dfc070]'
                       }`}
                     >
                       {profile.badge}
@@ -314,9 +325,10 @@ export const RoomLobbyModal: React.FC<RoomLobbyModalProps> = ({
 
                 <div className="mt-3 space-y-1.5">
                   {p.isAI && (
-                    <div className="grid grid-cols-4 gap-1" role="group" aria-label={`${WIND_LABELS[p.seatIndex]} AI 强度`}>
+                    <div className="grid grid-cols-5 gap-1" role="group" aria-label={`${WIND_LABELS[p.seatIndex]} AI 强度`}>
                       {availableAIProfiles.map((profile) => {
                         const seatActive = seatDiff === profile.id;
+                        const isSaobi = profile.id === 'saobi';
                         return (
                           <button
                             key={profile.id}
@@ -327,11 +339,15 @@ export const RoomLobbyModal: React.FC<RoomLobbyModalProps> = ({
                             onClick={() => handleSeatDifficultyChange(p.seatIndex, profile.id)}
                             className={`rounded py-1 text-[10px] font-bold transition-colors ${
                               seatActive
-                                ? 'bg-[#c99b44] text-[#1a1008]'
-                                : 'bg-[#26180f] text-[#bca585] hover:bg-[#382417]'
+                                ? isSaobi
+                                  ? 'bg-[#c74f97] text-[#fff2fa]'
+                                  : 'bg-[#c99b44] text-[#1a1008]'
+                                : isSaobi
+                                  ? 'bg-[#2c1524] text-[#e6a6cd] hover:bg-[#3f1c33]'
+                                  : 'bg-[#26180f] text-[#bca585] hover:bg-[#382417]'
                             } disabled:cursor-not-allowed disabled:opacity-75`}
                           >
-                            {profile.label}
+                            {profile.shortLabel}
                           </button>
                         );
                       })}

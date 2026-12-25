@@ -7,8 +7,10 @@ import { ACTION_COUNT, ACTION_ID, decodeAction, type Action } from '../engine/Ru
 import type { PlayerView } from '../features/encoder.ts';
 import type { SuitTable } from '../lookup/suitTable.ts';
 import {
+  evaluateGen51SearchGate,
   runMonteCarloSearch,
   shouldTriggerGen41MonteCarlo,
+  shouldTriggerGen50MonteCarlo,
   type MonteCarloCandidateInput,
   type MonteCarloSearchResult,
   type SearchPolicyLike,
@@ -25,6 +27,13 @@ export interface DifficultyPredictionInput {
   meldPlan?: Float32Array;
   handEstimate?: Float32Array;
   waitEstimate?: Float32Array;
+  oppTenpai?: Float32Array;
+  oppThreat?: Float32Array;
+  worldWeights?: Float32Array;
+  worldQ?: Float32Array;
+  searchGain?: number;
+  searchFlipProb?: number;
+  thinkBudget?: number;
 }
 
 export interface DifficultyPolicyLike extends SearchPolicyLike {
@@ -46,8 +55,15 @@ export interface DifficultyDecisionOptions {
   rng?: () => number;
   /** 可选随机种子（未传 rng 时自动生成可复现 Mulberry32 RNG，并用于 MC 采样）。 */
   seed?: number;
-  /** 显式覆盖当前是否启用 MC 搜索（未传时取档位默认配置 spec.enableMC）。 */
-  enableMC?: boolean;
+  /**
+   * 控制是否启用 MC 搜索：
+   * - `true`：允许触发 MC（Gen 5.1 仍由元认知门控把关，Gen 5.0 用收紧阈值，Gen 4.1 用旧阈值）；
+   * - `false`：显式硬关闭 MC（便于纯直觉对比与单测）；
+   * - `'auto'` 或未传：Gen 5.1 在满血档（quehao）下**自主决定**开关与世界深度，低中档及旧模型保持纯直觉。
+   */
+  enableMC?: boolean | 'auto';
+  /** 可选轻量级神经网对手（或懒加载器，仅在真正触发 MC 时才加载 models/gen1.5）。 */
+  opponentPolicy?: SearchPolicyLike | (() => Promise<SearchPolicyLike | null>);
   /** 可选单色查表（用于 MC 世界采样与对手推演）。 */
   table?: SuitTable;
   /** 已有神经网推理结果时直接复用，避免重复前向传播。 */
@@ -148,12 +164,143 @@ export function selectGen41MCCandidates(
 }
 
 /**
+ * 骚比版红线内战术加分（仅在 action_q >= maxQ - qGap 精英候选池上生效，绝不漏胡、绝不乱送）：
+ * 1) 留绝张 / 吊绝张：外面已现 3 张、手里最后 1 张的绝张尽量留作单吊/将牌；
+ * 2) 扣下家生张：下家单一花色副露或高大胡威胁时，避免喂出该门生张；
+ * 3) 过水憋大胡：清一色/七对胚子或前期门清在分差极小时倾向过水装傻；
+ * 4) 逆序切安全中张：孤张安全中张优先于 1/9 老头张切出，扰乱读河；
+ * 5) 若模型具备 Gen 5.0 4 隐世界 Q，则在低危局按顺风世界小幅微调。
+ */
+function computeTrickyFlairAdjustment(
+  view: PlayerView,
+  pred: DifficultyPredictionInput,
+  candIds: readonly number[],
+): Float32Array {
+  const bonus = new Float32Array(ACTION_COUNT);
+  const publicVisible = new Int8Array(27);
+  for (const p of view.players) {
+    for (const t of p.discards) publicVisible[t]++;
+    for (const t of p.gangRevealTiles) publicVisible[t]++;
+    for (const meld of p.melds) {
+      for (const t of meld.tiles) publicVisible[t]++;
+    }
+  }
+
+  const handCounts = new Int8Array(27);
+  for (const t of view.hand) handCounts[t]++;
+  if (view.drawnTile !== null) handCounts[view.drawnTile]++;
+
+  const isDeadTile = (t: number): boolean => publicVisible[t] >= 3 && handCounts[t] === 1;
+  const isSneakyTerminal = (t: number): boolean => {
+    const r = t % 9;
+    return (r === 0 || r === 8) && publicVisible[t] >= 2 && handCounts[t] === 1 && view.wallRemaining <= 32;
+  };
+
+  let hasDeadInHand = false;
+  for (let t = 0; t < 27; t++) {
+    if (isDeadTile(t)) {
+      hasDeadInHand = true;
+      break;
+    }
+  }
+  const hasNonDeadDiscardCand = candIds.some((a) => a < 54 && !isDeadTile(a % 27));
+
+  // 检查下家是否呈单一花色副露或大胡高危
+  const nextPlayer = view.players[(view.seatIndex + 1) % 4];
+  let nextFocusSuit = -1;
+  if (nextPlayer && nextPlayer.melds.length >= 1) {
+    const suits = new Set<number>();
+    for (const m of nextPlayer.melds) {
+      for (const t of m.tiles) suits.add(Math.floor(t / 9));
+    }
+    if (suits.size === 1) {
+      nextFocusSuit = Array.from(suits)[0];
+    }
+  }
+  const nextThreatHigh = (pred.oppThreat?.[0] ?? 0) >= 0.3;
+
+  // 评估本家大胡胚子（清一色倾向 / 4 对以上 / 前期门清）
+  const me = view.players[view.seatIndex];
+  const suitCounts = [0, 0, 0];
+  let pairCount = 0;
+  for (let t = 0; t < 27; t++) {
+    suitCounts[Math.floor(t / 9)] += handCounts[t];
+    if (handCounts[t] >= 2) pairCount++;
+  }
+  for (const m of me.melds) {
+    for (const t of m.tiles) suitCounts[Math.floor(t / 9)]++;
+  }
+  const maxSuitCount = Math.max(suitCounts[0], suitCounts[1], suitCounts[2]);
+  const hasBigHandSeed = maxSuitCount >= 9 || pairCount >= 4 || (me.melds.length === 0 && view.wallRemaining >= 24);
+  const hasCallAndPass =
+    candIds.includes(ACTION_ID.pass) &&
+    candIds.some((a) => a >= ACTION_ID.chi_low && a <= ACTION_ID.peng);
+
+  const danger = pred.danger;
+  const worldQ = pred.worldQ;
+
+  for (const a of candIds) {
+    let delta = 0;
+    if (a >= 0 && a < 54) {
+      const t = a % 27;
+      const r = t % 9;
+      const suit = Math.floor(t / 9);
+      const isTingDiscard = a >= 27;
+      const tileDanger = danger && danger.length >= 27 ? danger[t] : 0;
+
+      // 1) 留绝张 / 吊绝张
+      if (isDeadTile(t) && hasNonDeadDiscardCand) {
+        delta -= isTingDiscard ? 0.75 : 0.55;
+      } else if (isSneakyTerminal(t) && hasNonDeadDiscardCand) {
+        delta -= 0.22;
+      } else if (isTingDiscard && hasDeadInHand) {
+        // 保持绝张在手直接听牌，额外偏好
+        delta += 0.25;
+      }
+
+      // 2) 扣下家同花色生张
+      if ((nextFocusSuit === suit || nextThreatHigh) && publicVisible[t] === 0 && tileDanger >= 0.05) {
+        delta -= nextFocusSuit === suit ? 0.45 : 0.25;
+      } else if (nextFocusSuit === suit && publicVisible[t] >= 2 && tileDanger < 0.12) {
+        delta += 0.15;
+      }
+
+      // 4) 逆序切安全孤立中张（留幺九/绝张迷惑读河）
+      if (!isTingDiscard && r >= 2 && r <= 6 && handCounts[t] === 1 && tileDanger < 0.08) {
+        const leftCnt = r > 0 ? handCounts[t - 1] : 0;
+        const rightCnt = r < 8 ? handCounts[t + 1] : 0;
+        if (leftCnt === 0 && rightCnt === 0) {
+          delta += 0.2;
+        }
+      }
+    } else if (a === ACTION_ID.pass && hasCallAndPass && hasBigHandSeed) {
+      // 3) 过水憋大胡 / 装傻默听
+      delta += 0.35;
+    }
+
+    // 5) Gen 5.0 4 隐世界浪攻微调（仅低危局生效）
+    if (worldQ && worldQ.length >= ACTION_COUNT * 4) {
+      const tileDanger = a < 54 && danger && danger.length >= 27 ? danger[a % 27] : 0;
+      if (tileDanger < 0.25) {
+        const diffW = worldQ[a] - worldQ[3 * ACTION_COUNT + a];
+        if (Number.isFinite(diffW)) {
+          delta += Math.max(-0.22, Math.min(0.22, 0.08 * diffW));
+        }
+      }
+    }
+    bonus[a] = delta;
+  }
+  return bonus;
+}
+
+/**
  * 纯同步选牌逻辑（不含 MC 异步搜索，便于确定性单测与零开销低中档评测）：
  * 1. 硬规则兜底：仅 1 个合法动作直出；可胡（167）时所有档位强制返回 167（能胡必胡）；
  * 2. 雀豪 / 确定性档位（qGap=0, temp=0, 无偏置）：直接取合法 argmax(logits)；
- * 3. 雀士 / 雀杰：
+ * 3. 雀士 / 雀杰 / 骚比版：
  *    - 用 action_q 过滤 candMask = { a 合法 | action_q[a] >= maxLegalQ - qGap }（空则回退全合法集）；
  *    - 吃碰 162..165 施加 +callBias；出牌 0..53 施加 -defBias * danger[a % 27]；
+ *    - 若启用 trickyFlair，则在 candMask 红线内叠加留绝张/扣下家/过水憋大胡/逆序切中张战术加分；
  *    - 非候选置 -1e9，在 candMask 上以 temp 做 Softmax 采样。
  */
 export function selectActionByDifficultySync(
@@ -183,7 +330,13 @@ export function selectActionByDifficultySync(
   }
 
   // 雀豪（裸网满血确定性最优解）：直接取合法 argmax(logits)
-  if (spec.qGap <= 0 && spec.temp <= 0 && spec.callBias === 0 && spec.defBias === 0) {
+  if (
+    spec.qGap <= 0 &&
+    spec.temp <= 0 &&
+    spec.callBias === 0 &&
+    spec.defBias === 0 &&
+    !spec.trickyFlair
+  ) {
     return argmaxMasked(legalIds, logits, pred.id);
   }
 
@@ -210,10 +363,13 @@ export function selectActionByDifficultySync(
     return candIds[0];
   }
 
-  // 步骤 B：复制 logits 并施加吃碰偏置（162..165）与放铳防守偏置（0..53）
+  // 步骤 B：复制 logits 并施加吃碰偏置（162..165）、放铳防守偏置（0..53）与骚操作战术加分
   const adj = new Float32Array(ACTION_COUNT);
   adj.fill(-1e9);
   const danger = pred.danger;
+  const flairBonus = spec.trickyFlair
+    ? computeTrickyFlairAdjustment(view, pred, candIds)
+    : null;
   let maxAdj = -Infinity;
 
   for (const a of candIds) {
@@ -223,6 +379,9 @@ export function selectActionByDifficultySync(
     }
     if (a >= 0 && a < 54 && danger && danger.length >= 27) {
       score -= spec.defBias * danger[a % 27];
+    }
+    if (flairBonus) {
+      score += flairBonus[a];
     }
     adj[a] = score;
     if (score > maxAdj) maxAdj = score;
@@ -288,30 +447,72 @@ export async function decideWithDifficulty(
     };
   }
 
-  const shouldUseMC = options.enableMC === true;
+  const isGen51 = pred.searchGain !== undefined && Number.isFinite(pred.searchGain);
+  const isGen50 = !isGen51 && pred.oppTenpai !== undefined;
+  const isFullStrength =
+    spec.qGap <= 0 && spec.temp <= 0 && spec.callBias === 0 && spec.defBias === 0;
+
+  // Gen 5.1 在满血档（quehao）且未显式禁用（enableMC !== false）时，由元认知三头自主决定是否开启蒙特卡洛
+  const shouldUseMC =
+    options.enableMC === false
+      ? false
+      : options.enableMC === true
+        ? true
+        : (isGen51 && isFullStrength) || spec.enableMC;
   const table = options.table ?? policy.table;
 
   if (shouldUseMC && table && pred.logits) {
     const candidates = selectGen41MCCandidates(view, pred, 4);
-    if (
-      shouldTriggerGen41MonteCarlo(view, candidates, pred.danger, {
-        dangerTrigger: 0.12,
-        top1SkipProb: 0.95,
-        top1SplitProb: 0.88,
-      })
-    ) {
+    const hasOppProvider = Boolean(options.opponentPolicy);
+    const metaGate = evaluateGen51SearchGate(view, candidates, {
+      searchGain: pred.searchGain,
+      searchFlipProb: pred.searchFlipProb,
+      thinkBudget: pred.thinkBudget,
+      hasNeuralOpponent: hasOppProvider,
+    });
+    const triggerMC = metaGate
+      ? metaGate.trigger
+      : isGen50
+        ? shouldTriggerGen50MonteCarlo(view, candidates, pred.danger, pred.actionQ)
+        : shouldTriggerGen41MonteCarlo(view, candidates, pred.danger, {
+            dangerTrigger: 0.12,
+            top1SkipProb: 0.95,
+            top1SplitProb: 0.88,
+          });
+    if (triggerMC) {
+      const resolvedOpp =
+        typeof options.opponentPolicy === 'function'
+          ? (await options.opponentPolicy()) ?? undefined
+          : options.opponentPolicy;
+      const worlds = metaGate ? metaGate.worlds : isGen50 ? 16 : 10;
+      const maxBudgetMs = metaGate
+        ? resolvedOpp
+          ? metaGate.budgetMs
+          : Math.min(metaGate.budgetMs, worlds >= 24 ? 720 : worlds >= 20 ? 560 : 420)
+        : isGen50
+          ? resolvedOpp
+            ? 1000
+            : 420
+          : resolvedOpp
+            ? 750
+            : 360;
       const mc = await runMonteCarloSearch(policy, view, table, candidates, pred.value, {
-        worlds: 10,
+        worlds,
         topK: 4,
         selectionMode: 'expected_value',
         priorWeight: 4.5,
         defBias: spec.defBias,
         dangerScoreScale: 6.0,
-        maxBudgetMs: 360,
+        maxBudgetMs,
+        opponentPolicy: resolvedOpp,
         danger: pred.danger,
         handEstimate: pred.handEstimate,
         waitEstimate: pred.waitEstimate,
         actionQ: pred.actionQ,
+        oppTenpai: pred.oppTenpai,
+        oppThreat: pred.oppThreat,
+        worldWeights: pred.worldWeights,
+        worldQ: pred.worldQ,
         includeRadar: options.includeRadar ?? false,
         seed: options.seed,
       });

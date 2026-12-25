@@ -216,8 +216,15 @@ class MahjongVecEnv:
             leaf_oracle=leaf_oracle,
         )
 
-    def branch_start(self, branches: list[dict]) -> BranchStep:
-        self._send(OP_BRANCH_START, json.dumps({"branches": branches}).encode("utf-8"))
+    def branch_start(
+        self,
+        branches: list[dict],
+        hand_estimates: Optional[dict[str, list[float]]] = None,
+    ) -> BranchStep:
+        payload: dict = {"branches": branches}
+        if hand_estimates:
+            payload["handEstimates"] = hand_estimates
+        self._send(OP_BRANCH_START, json.dumps(payload).encode("utf-8"))
         return self._recv_branch()
 
     def branch_step(self, actions: np.ndarray) -> BranchStep:
@@ -381,20 +388,41 @@ class MultiProcessVecEnv:
             leaf_oracle=np.concatenate(l_oracles, axis=0) if l_oracles else np.zeros((0, ORACLE_CHANNELS_V4, TILES), dtype=np.float32),
         )
 
-    def branch_start(self, specs: list[tuple[int, int, int]], max_steps: int = 10) -> BranchStep:
+    def branch_start(
+        self,
+        specs: list[tuple],
+        max_steps: int = 10,
+        opp_mode: str = "nn",
+        hand_estimates: Optional[dict[tuple[int, int], list[float]]] = None,
+    ) -> BranchStep:
         """
-        specs: [(worker_id, snap_id, action_id), ...]，按 worker 并行克隆快照启动 1 圈推演。
+        specs: [(worker_id, snap_id, action_id), ...] 或 [(worker_id, snap_id, action_id, determinize_seed), ...]，
+        按 worker 并行克隆真实或无透视公开假设世界启动 1 圈推演；可选传 hand_estimates[(wid, snap_id)] 引导暗牌后验采样。
         """
         active_w = len(self._counts) if self._counts else self.workers_count
         per_w: list[list[dict]] = [[] for _ in range(active_w)]
+        per_w_he: list[dict[str, list[float]]] = [{} for _ in range(active_w)]
         id_maps: list[list[int]] = [[] for _ in range(active_w)]
-        for gidx, (wid, snap_id, action_id) in enumerate(specs):
-            per_w[wid].append({"snapId": int(snap_id), "actionId": int(action_id), "maxSteps": int(max_steps)})
+        for gidx, item in enumerate(specs):
+            wid, snap_id, action_id = item[0], item[1], item[2]
+            entry = {
+                "snapId": int(snap_id),
+                "actionId": int(action_id),
+                "maxSteps": int(max_steps),
+                "oppMode": opp_mode,
+            }
+            if len(item) >= 4 and item[3] is not None:
+                entry["determinizeSeed"] = int(item[3])
+            per_w[wid].append(entry)
             id_maps[wid].append(gidx)
+        if hand_estimates:
+            for (wid, snap_id), vec in hand_estimates.items():
+                if 0 <= int(wid) < active_w:
+                    per_w_he[int(wid)][str(int(snap_id))] = vec
         self._branch_id_maps = id_maps
 
         def _call(i: int) -> BranchStep:
-            return self.envs[i].branch_start(per_w[i])
+            return self.envs[i].branch_start(per_w[i], hand_estimates=per_w_he[i] or None)
 
         if self.pool is None or active_w == 1:
             parts = [_call(i) for i in range(active_w)]

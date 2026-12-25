@@ -468,7 +468,7 @@ test('单模型 Gen 4.1 驱动四档纯网难度（初心/雀士/雀杰/雀豪�
   const profiles = listAIProfileOptions();
   assert.deepEqual(
     profiles.map((p) => p.id),
-    ['chuxin', 'queshi', 'quejie', 'quehao'],
+    ['chuxin', 'queshi', 'quejie', 'quehao', 'saobi'],
   );
   const byId = new Map(profiles.map((p) => [p.id, p]));
   assert.equal(byId.get('quehao')?.available, true);
@@ -516,7 +516,7 @@ test('单模型 Gen 4.1 驱动四档纯网难度（初心/雀士/雀杰/雀豪�
     assert.equal(prediction.waitEstimate?.length, 81);
 
     // 切换四档统一难度均复用同一份 Gen 4.1 模型实例且始终关闭深度思考
-    for (const id of ['chuxin', 'queshi', 'quejie', 'quehao'] as const) {
+    for (const id of ['chuxin', 'queshi', 'quejie', 'quehao', 'saobi'] as const) {
       manager.updateSettings(defaultRoom.roomCode, host.id, { aiProfile: id });
       assert.equal(defaultRoom.settings.aiProfile, id);
       assert.deepEqual(defaultRoom.settings.seatAIProfiles, [id, id, id, id]);

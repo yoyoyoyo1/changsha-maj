@@ -2,6 +2,7 @@ import { strict as assert } from 'node:assert';
 import { LABEL_WIDTH, labelGen41 } from '../../src/mahjong-core/ai/gen41Labels.ts';
 import { LABEL5_WIDTH, labelGen5 } from '../../src/mahjong-core/ai/gen5Labels.ts';
 import { chooseGen0 } from '../../src/mahjong-core/ai/gen0.ts';
+import { determinizeFromView } from '../../src/mahjong-core/ai/monteCarlo.ts';
 import { ACTION_COUNT, RuleAdapter, decodeAction } from '../../src/mahjong-core/engine/RuleAdapter.ts';
 import { auditState, type OracleState } from '../../src/mahjong-core/engine/state.ts';
 import {
@@ -50,7 +51,17 @@ interface SnapshotEntry {
 }
 
 interface BranchStartRequest {
-  branches: Array<{ snapId: number; actionId: number; maxSteps?: number }>;
+  branches: Array<{
+    snapId: number;
+    actionId: number;
+    maxSteps?: number;
+    /** 可选：提供非负种子时改用无透视 determinizeFromView 构造公开假设世界（供 Gen 5.1 在线搜索标定）。 */
+    determinizeSeed?: number;
+    /** 可选：'gen0' 表示对手在 Node 内快进模拟，'nn' 表示由 Python 端神经网策略推演。 */
+    oppMode?: 'nn' | 'gen0';
+  }>;
+  /** 可选：按 snapId 映射的公开读牌后验 hand_estimate[81]，供 determinizeFromView 信念引导采样（零透视）。 */
+  handEstimates?: Record<string, number[]>;
 }
 
 interface BranchSlot {
@@ -60,6 +71,7 @@ interface BranchSlot {
   steps: number;
   oppSteps: number;
   maxSteps: number;
+  oppMode: 'nn' | 'gen0';
   active: boolean;
   pendingSeat: number;
   pendingView: PlayerView | null;
@@ -558,18 +570,43 @@ class BridgeSession {
     this.branches = [];
     this.activeBranches = [];
     const leaves: BranchLeaf[] = [];
+    let handEstMap: Map<number, Float32Array> | undefined;
+    if (req.handEstimates) {
+      handEstMap = new Map();
+      for (const [k, arr] of Object.entries(req.handEstimates)) {
+        if (Array.isArray(arr) && arr.length >= 81) {
+          handEstMap.set(Number(k), Float32Array.from(arr));
+        }
+      }
+    }
 
     for (let i = 0; i < req.branches.length; i++) {
       const spec = req.branches[i];
       const snap = this.snapshots[spec.snapId];
       assert.ok(snap, `无效快照 ID: ${spec.snapId}`);
-      const sim = snap.game.clone();
-      const originView = sim.getPublicState(snap.seat);
+      const originView = snap.game.getPublicState(snap.seat);
       assert.ok(
         spec.actionId >= 0 && spec.actionId < ACTION_COUNT && originView.legal_action_mask[spec.actionId],
         `分支首动作非法: snap=${spec.snapId} action=${spec.actionId}`,
       );
-      sim.step(decodeAction(originView, spec.actionId));
+      let sim: RuleAdapter | null = null;
+      if (spec.determinizeSeed !== undefined) {
+        const handEst = handEstMap?.get(spec.snapId);
+        for (let attempt = 0; attempt < 6 && !sim; attempt++) {
+          sim = determinizeFromView(
+            originView,
+            this.table,
+            ((spec.determinizeSeed >>> 0) + attempt * 1000003) >>> 0,
+            handEst,
+          );
+        }
+      }
+      if (!sim) sim = snap.game.clone();
+      const simView = sim.getPublicState(snap.seat);
+      if (!simView.legal_action_mask[spec.actionId]) {
+        sim = snap.game.clone();
+      }
+      sim.step(decodeAction(sim.getPublicState(snap.seat), spec.actionId));
       const slot: BranchSlot = {
         branchIdx: i,
         game: sim,
@@ -577,6 +614,7 @@ class BridgeSession {
         steps: 1,
         oppSteps: 0,
         maxSteps: Math.max(2, Math.min(24, spec.maxSteps ?? 10)),
+        oppMode: spec.oppMode === 'gen0' ? 'gen0' : 'nn',
         active: true,
         pendingSeat: -1,
         pendingView: null,
@@ -628,26 +666,34 @@ class BridgeSession {
       }
 
       const seat = slot.game.getDecisionSeat();
-      // 回到本家下一次自主决策（且对手已经响应/行动过，避免吃碰后首打未出就截断），或达到步数上限 -> 交 Critic 截断
-      if ((seat === slot.originSeat && slot.oppSteps > 0) || slot.steps >= slot.maxSteps) {
+      // 仅在回到本家行动（保证 legalActions 非空且与 OracleCritic 训练分布 100% 一致）时交 Critic 截断
+      if (seat === slot.originSeat && (slot.oppSteps > 0 || slot.steps >= slot.maxSteps)) {
         const leafView = slot.game.getPublicState(slot.originSeat);
-        slot.active = false;
-        leaves.push({
-          branchIdx: slot.branchIdx,
-          doneType: 2,
-          stepsTaken: slot.steps,
-          termScoreX1000: 0,
-          leafGame: slot.game,
-          leafView,
-          originSeat: slot.originSeat,
-        });
-        return;
+        if (leafView.legalActions.length > 0) {
+          slot.active = false;
+          leaves.push({
+            branchIdx: slot.branchIdx,
+            doneType: 2,
+            stepsTaken: slot.steps,
+            termScoreX1000: 0,
+            leafGame: slot.game,
+            leafView,
+            originSeat: slot.originSeat,
+          });
+          return;
+        }
       }
 
       const view = slot.game.getPublicState(seat);
-      // 唯一合法动作（如锁听摸切、唯一过/胡）直接在引擎内快进，省一次 GPU 往返
-      if (view.legalActions.length === 1) {
-        slot.game.step(view.legalActions[0]);
+      // 唯一合法动作、oppMode='gen0' 的对手动作、或超时对手动作由引擎直接快进
+      if (
+        view.legalActions.length === 1 ||
+        (seat !== slot.originSeat && (slot.oppMode === 'gen0' || slot.steps >= slot.maxSteps))
+      ) {
+        const actId = view.legalActions.length === 1
+          ? view.legalActionIds[0]
+          : chooseGen0(view, this.table, (slot.branchIdx + seat) % 5);
+        slot.game.step(decodeAction(view, actId));
         slot.steps++;
         if (seat !== slot.originSeat) slot.oppSteps++;
         continue;

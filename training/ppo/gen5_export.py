@@ -3,8 +3,15 @@ import hashlib
 import inspect
 import json
 import subprocess
+import sys
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
+
+_TRAIN_ROOT = Path(__file__).resolve().parents[1]
+for _sub in ('colab', 'ppo'):
+    _p = str(_TRAIN_ROOT / _sub)
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import numpy as np
 import torch
@@ -36,7 +43,7 @@ def verify_pure_onnx_node(repo_root: Path, onnx_path: Path, model_json_path: Pat
     js = r"""
 import { readFileSync } from 'node:fs';
 import { createPureOnnxRuntime } from './src/mahjong-core/inference/pureOnnx.ts';
-const [onnxPath, metaPath] = process.argv.slice(2);
+const [onnxPath, metaPath] = process.argv.slice(-2);
 const bytes = new Uint8Array(readFileSync(onnxPath));
 const payload = JSON.parse(readFileSync(metaPath, 'utf8'));
 const rt = createPureOnnxRuntime();

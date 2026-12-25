@@ -9,8 +9,15 @@ import copy
 import json
 import math
 import os
+import sys
 from pathlib import Path
 from time import monotonic
+
+_TRAIN_ROOT = Path(__file__).resolve().parents[1]
+for _sub in ('colab', 'ppo'):
+    _p = str(_TRAIN_ROOT / _sub)
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import numpy as np
 import torch
@@ -728,6 +735,7 @@ def run(args):
                 record = float(saved['best'])
                 anchor_version = int(saved.get('anchorVersion', 0))
                 history = saved['history']
+                pfsp.entries.clear()
                 for pe in saved.get('pfspPool', []):
                     pfsp.entries.append(pe)
                 del saved
@@ -761,12 +769,13 @@ def run(args):
                 decay = 0.5 * (1.0 + math.cos(math.pi * ratio))
                 actor_ramp = 1.0 if warm else min(1.0, 0.35 + 0.65 * (ppo_idx / 4.0))
 
-                temp = 1.05 + 0.25 * decay
-                soften = 1.35 + 0.35 * decay
-                anchor_kl_coef = 0.002 + 0.018 * (decay ** 2)
-                distil_coef = 0.025 + 0.055 * decay
+                # Stage 0 产出的 Gen 5.0 自身熵已很健康（~0.24），soften 保持 1.00~1.04 防抬高参考熵磨钝锐度
+                temp = 1.00 + 0.08 * decay
+                soften = 1.00 + 0.04 * decay
+                anchor_kl_coef = 0.001 + 0.009 * (decay ** 2)
+                distil_coef = 0.06 + 0.12 * decay
 
-                optim.param_groups[0]['lr'] = (args.actor_lr * actor_ramp) * (0.25 + 0.75 * decay)
+                optim.param_groups[0]['lr'] = (args.actor_lr * 0.75 * actor_ramp) * (0.25 + 0.75 * decay)
                 optim.param_groups[1]['lr'] = args.critic_lr * (0.25 + 0.75 * decay)
                 t_lr = (args.teacher_lr * 1.8) if warm else (args.teacher_lr * (0.3 + 0.7 * decay))
                 teacher_opt.param_groups[0]['lr'] = 0.0 if warm else t_lr * 0.2
@@ -803,9 +812,9 @@ def run(args):
                     actor_p_all = torch.cat(ap_list)
                     data['reference'] = torch.cat(ref_list)
 
-                # 1 圈 GPU 真分支推演（非预热阶段启用，给全能上帝喂非放铳配对反事实真值）
+                # 1 圈 GPU 真分支推演（含预热轮一起喂养全能上帝，让上帝进 PPO 前就具备非放铳前瞻能力）
                 t_br = monotonic()
-                branch_pack = None if warm else run_one_circle_branches(
+                branch_pack = run_one_circle_branches(
                     train_env, actor, critic, data, actor_p_all,
                     max_states=args.branch_states, top_k=3, max_steps=10,
                 )
@@ -833,42 +842,50 @@ def run(args):
                     )
                 mw_sec = monotonic() - t_mw
 
-                # PPO + 阻尼 MPO + 4 语义桶联合更新（微批 512 累积至 2048）
+                # PPO + 阻尼 MPO + 4 语义桶联合更新（预热阶段严格冻结 Stage 0 已训好的 Actor/Critic，只预热全能上帝！）
                 t_ppo = monotonic()
-                actor.train()
-                critic.train()
                 totals = torch.zeros(len(PPO_METRICS), device=device)
                 steps, seen, stopped = 0, 0, False
-                batches = math.ceil(size / (args.batch if warm else args.effective_batch))
-                for _ in range(1 if warm else args.epochs):
-                    for ids in torch.tensor_split(torch.randperm(size, device=device), batches):
-                        optim.zero_grad(set_to_none=True)
-                        stats = torch.zeros_like(totals)
-                        for part in torch.tensor_split(ids, math.ceil(len(ids) / args.batch)):
-                            sub = {k: v[part] for k, v in data.items() if torch.is_tensor(v) and len(v) == size}
-                            loss, values = optimize_ppo_batch_v5(
-                                actor, critic, sub, temp, soften,
-                                anchor_kl_coef, distil_coef, args.logit_pen_coef, warm,
-                            )
-                            (loss * (len(part) / len(ids))).backward()
-                            stats += torch.stack(values).detach() * len(part)
-                        totals += stats
-                        seen += len(ids)
-                        if not warm and steps > 0 and float(stats[KL_IDX] / len(ids)) > args.max_step_kl:
+                if not warm:
+                    actor.train()
+                    # PPO 阶段冻结 Actor BatchNorm1d 统计量，根治 eval/train 切换造成的假 KL 早停与 ratio 噪声
+                    for _m in actor.modules():
+                        if isinstance(_m, torch.nn.BatchNorm1d):
+                            _m.eval()
+                    critic.train()
+                    batches = math.ceil(size / args.effective_batch)
+                    for _ in range(args.epochs):
+                        for ids in torch.tensor_split(torch.randperm(size, device=device), batches):
                             optim.zero_grad(set_to_none=True)
-                            stopped = True
+                            stats = torch.zeros_like(totals)
+                            for part in torch.tensor_split(ids, math.ceil(len(ids) / args.batch)):
+                                sub = {k: v[part] for k, v in data.items() if torch.is_tensor(v) and len(v) == size}
+                                loss, values = optimize_ppo_batch_v5(
+                                    actor, critic, sub, temp, soften,
+                                    anchor_kl_coef, distil_coef, args.logit_pen_coef, False,
+                                )
+                                (loss * (len(part) / len(ids))).backward()
+                                stats += torch.stack(values).detach() * len(part)
+                            totals += stats
+                            seen += len(ids)
+                            if steps > 0 and float(stats[KL_IDX] / len(ids)) > args.max_step_kl:
+                                optim.zero_grad(set_to_none=True)
+                                stopped = True
+                                break
+                            torch.nn.utils.clip_grad_norm_(actor.parameters(), 0.7, error_if_nonfinite=True)
+                            torch.nn.utils.clip_grad_norm_(critic.parameters(), 1.0, error_if_nonfinite=True)
+                            _qg = actor.q_logit_scale.grad.detach().clone() if actor.q_logit_scale.grad is not None else None
+                            optim.step()
+                            # 绕过 AdamW 尺度归一化直接唤醒 qGate 单标量步长，并安全钳位至 [0.0, 1.5]
+                            with torch.no_grad():
+                                if _qg is not None:
+                                    actor.q_logit_scale.add_(-5e-4 * _qg.clamp(-1.0, 1.0))
+                                actor.q_logit_scale.clamp_(0.0, 1.5)
+                            steps += 1
+                        if stopped:
                             break
-                        torch.nn.utils.clip_grad_norm_(actor.parameters(), 0.7, error_if_nonfinite=True)
-                        torch.nn.utils.clip_grad_norm_(critic.parameters(), 1.0, error_if_nonfinite=True)
-                        optim.step()
-                        # 钳位内化 Q 直连门控至 [0.0, 1.5]，防止幅度漂移触发 100% 尖峰
-                        with torch.no_grad():
-                            actor.q_logit_scale.clamp_(0.0, 1.5)
-                        steps += 1
-                    if stopped:
-                        break
-                actor.eval()
-                critic.eval()
+                    actor.eval()
+                    critic.eval()
                 ppo_sec = monotonic() - t_ppo
 
                 metrics = {k: round(v, 5) for k, v in zip(PPO_METRICS, (totals / max(1, seen)).tolist())}
@@ -973,12 +990,12 @@ def main():
     parser.add_argument('--teacher-lr', type=float, default=2.5e-4)
     parser.add_argument('--max-step-kl', type=float, default=0.015)
     parser.add_argument('--logit-pen-coef', type=float, default=1.5e-3)
-    parser.add_argument('--mpo-gamma', type=float, default=0.75)
-    parser.add_argument('--mpo-tau', type=float, default=6.0)
+    parser.add_argument('--mpo-gamma', type=float, default=0.78)
+    parser.add_argument('--mpo-tau', type=float, default=2.8)
     for key, val in dict(
         envs=1000, workers=6, sl_updates=120, sl_eval_deals=256,
         warm=4, updates=600, epochs=3, batch=512, effective_batch=2048,
-        teacher_worlds=64, teacher_states=2048, branch_states=512, max_snaps=4096,
+        teacher_worlds=64, teacher_states=4096, branch_states=512, max_snaps=4096,
         save_every=10, eval_every=30, pool_every=50,
         deals=128, promote_deals=384, holdout_deals=1250,
     ).items():

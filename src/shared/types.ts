@@ -99,12 +99,13 @@ export type TauntId =
 
 export type MatchRoundLimit = 1 | 4 | 8 | 16;
 
-export type AIDifficultyId = 'chuxin' | 'queshi' | 'quejie' | 'quehao';
+export type AIDifficultyId = 'chuxin' | 'queshi' | 'quejie' | 'quehao' | 'saobi';
 
 export type AIProfileId =
   | AIDifficultyId
   | 'quesheng'
   | 'auto'
+  | 'gen5'
   | 'gen4'
   | 'gen3.5'
   | 'gen2.4'

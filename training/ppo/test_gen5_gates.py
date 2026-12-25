@@ -4,9 +4,16 @@ Gate 2: ONNX 导出 + Node pureOnnx.ts 零未知算子、数值误差 < 5e-4 与
 Gate 3: V5 特征 + 精确放铳标签 + 1 圈 GPU 分支推演桥吞吐与守恒校验。
 """
 import os
+import sys
 import tempfile
 from pathlib import Path
 from time import monotonic
+
+_TRAIN_ROOT = Path(__file__).resolve().parents[1]
+for _sub in ('colab', 'ppo'):
+    _p = str(_TRAIN_ROOT / _sub)
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import numpy as np
 import torch

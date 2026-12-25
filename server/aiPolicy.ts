@@ -10,6 +10,7 @@ import {
   decideWithDifficulty,
 } from '../src/mahjong-core/ai/difficultyPolicy.ts';
 import {
+  evaluateGen51SearchGate,
   runMonteCarloSearch,
 } from '../src/mahjong-core/ai/monteCarlo.ts';
 import {
@@ -49,6 +50,13 @@ export interface GameAIPrediction {
   meldPlan?: Float32Array;
   handEstimate?: Float32Array;
   waitEstimate?: Float32Array;
+  oppTenpai?: Float32Array;
+  oppThreat?: Float32Array;
+  worldWeights?: Float32Array;
+  worldQ?: Float32Array;
+  searchGain?: number;
+  searchFlipProb?: number;
+  thinkBudget?: number;
 }
 
 export interface GameAIPolicy {
@@ -70,9 +78,51 @@ export interface GameAIStatus {
   fallbacks: number;
 }
 
-/** 单模型架构：统一优先加载 Gen 4.1（models/gen4），仅在缺失时应急回退 gen3.5。 */
-const DEFAULT_MODEL_CANDIDATES = ['models/gen4', 'models/gen3.5'] as const;
+/** 单模型架构：优先加载 Gen 5.1 元认知旗舰、Gen 5.0 旗舰，未落盘时无缝回退 Gen 4.1 与 gen3.5。 */
+const DEFAULT_MODEL_CANDIDATES = ['models/gen51', 'models/gen5', 'models/gen4', 'models/gen3.5'] as const;
+/** 蒙特卡洛推演用的轻量级神经网对手（优先 gen2.4，71 万参数近 Gen 4 牌力，替代弱规则 gen0）。 */
+const FAST_ROLLOUT_OPPONENT_CANDIDATES = ['models/gen2.4', 'models/gen1.5', 'models/gen1'] as const;
 const ADVICE_TEMPERATURE = 1.6;
+
+let fastOpponentPromise: Promise<GameAIPolicy | null> | null = null;
+let fastOpponentPolicy: GameAIPolicy | null = null;
+
+/** 懒加载并复用轻量级神经网对手（优先 models/gen2.4）供在线 MC 推演，未就绪或显式关闭时回退 gen0。 */
+export async function loadFastSearchOpponentPolicy(table?: SuitTable): Promise<GameAIPolicy | null> {
+  const oppMode = (process.env.MAHJONG_MC_OPP_MODE ?? 'nn').trim().toLowerCase();
+  if (oppMode === 'gen0' || oppMode === 'rule' || oppMode === 'off' || oppMode === 'disabled') {
+    return null;
+  }
+  if (fastOpponentPolicy) return fastOpponentPolicy;
+  if (!fastOpponentPromise) {
+    fastOpponentPromise = (async () => {
+      const explicit = (process.env.MAHJONG_MC_OPP_MODEL ?? '').trim();
+      const candidates = explicit ? [explicit] : FAST_ROLLOUT_OPPONENT_CANDIDATES;
+      for (const target of candidates) {
+        if (!hasModelDirReady(target)) continue;
+        try {
+          const handle = await loadNodePolicy(target, { threads: 2, table });
+          fastOpponentPolicy = wrapNodePolicy(handle);
+          return fastOpponentPolicy;
+        } catch (err) {
+          console.warn(`[aiPolicy] 加载 MC 轻量神经推演对手失败 (${target})，将回退 gen0:`, err);
+        }
+      }
+      return null;
+    })();
+  }
+  return fastOpponentPromise;
+}
+
+/** 释放常驻的 MC 轻量神经网对手实例（供进程退出或单测清理调用）。 */
+export async function releaseFastSearchOpponentPolicy(): Promise<void> {
+  const active = fastOpponentPolicy;
+  fastOpponentPolicy = null;
+  fastOpponentPromise = null;
+  if (active) {
+    await active.release();
+  }
+}
 
 /** 模型权重与描述文件齐全时才允许选择。 */
 function hasModelDirReady(dir: string): boolean {
@@ -254,14 +304,28 @@ export async function buildAIAdvice(
   }
 
   const table = policy.table ?? loadOrBuildSuitTable();
+  const opponentPolicy = await loadFastSearchOpponentPolicy(table);
+  const metaGate = evaluateGen51SearchGate(view, candidates, {
+    searchGain: pred.searchGain,
+    searchFlipProb: pred.searchFlipProb,
+    thinkBudget: pred.thinkBudget,
+    hasNeuralOpponent: Boolean(opponentPolicy),
+  });
+  const worlds = Math.max(16, metaGate?.worlds ?? 16);
+  const maxBudgetMs = Math.max(opponentPolicy ? 1100 : 500, metaGate?.budgetMs ?? 0);
   const mc = await runMonteCarloSearch(policy, view, table, candidates, pred.value, {
-    worlds: 8,
+    worlds,
     topK: 3,
-    maxBudgetMs: 450,
+    maxBudgetMs,
+    opponentPolicy: opponentPolicy ?? undefined,
     danger: pred.danger,
     handEstimate: pred.handEstimate,
     waitEstimate: pred.waitEstimate,
     actionQ: pred.actionQ,
+    oppTenpai: pred.oppTenpai,
+    oppThreat: pred.oppThreat,
+    worldWeights: pred.worldWeights,
+    worldQ: pred.worldQ,
     includeRadar: true,
   });
   if (!mc.used) {
@@ -323,11 +387,11 @@ export async function buildAIAdvice(
   };
 }
 
-/** 房间 AI 决策入口：统一按 4 档纯神经网难度策略（含硬规则必胡、action_q/danger 控强）选牌。 */
+/** 房间 AI 决策入口：统一按 4 档难度策略选牌；Gen 5.1 在满血档（quehao）下默认按 'auto' 自主决定是否开启蒙特卡洛。 */
 export async function predictWithThinking(
   policy: GameAIPolicy,
   view: PlayerView,
-  thinkingMode: boolean,
+  thinkingMode: boolean | 'auto' = 'auto',
   existingPred?: GameAIPrediction,
   difficulty: AIProfileId = DEFAULT_AI_DIFFICULTY,
 ): Promise<GameAIPrediction> {
@@ -335,6 +399,7 @@ export async function predictWithThinking(
   const table = policy.table ?? loadOrBuildSuitTable();
   const res = await decideWithDifficulty(policy, view, diffId, {
     enableMC: thinkingMode,
+    opponentPolicy: () => loadFastSearchOpponentPolicy(table),
     existingPred,
     table,
     includeRadar: false,
@@ -444,14 +509,26 @@ export async function analyzeRoundDecisions(
 /** 将 Node ONNX 策略包装为服务端 RoomManager 可注入的策略接口。 */
 export function wrapNodePolicy(handle: NodePolicyHandle, name?: string): GameAIPolicy {
   const lower = handle.modelPath.toLowerCase();
+  const isV5 = handle.info.featureVersion === 5;
   const isV4 = handle.info.featureVersion === 4;
   const isV3 = handle.info.featureVersion === 3;
   const isV2 = handle.info.featureVersion === 2;
 
-  // 指定模型优先按目录命名，手动加载的旧版 gen3.8 路径也使用新的实战名称。
-  let inferredName = name ?? (handle.info.arch === 'gen41' ? 'v4-gen4.1-ppo' : undefined);
+  // 指定模型优先按架构/目录命名，支持 Gen 5.1 元认知、Gen 5.0 旗舰、Gen 4.1 与历史版本。
+  let inferredName =
+    name ??
+    (handle.info.arch === 'gen51'
+      ? 'v5-gen5.1-metacog'
+      : handle.info.arch === 'gen5'
+        ? 'v5-gen5.0-flagship'
+        : handle.info.arch === 'gen41'
+          ? 'v4-gen4.1-ppo'
+          : undefined);
   if (inferredName == null) {
-    if (handle.info.arch === 'gen41') inferredName = 'v4-gen4.1-ppo';
+    if (handle.info.arch === 'gen51' || lower.includes('gen51')) inferredName = 'v5-gen5.1-metacog';
+    else if (handle.info.arch === 'gen5' || isV5) inferredName = 'v5-gen5.0-flagship';
+    else if (handle.info.arch === 'gen41') inferredName = 'v4-gen4.1-ppo';
+    else if (lower.includes('gen5')) inferredName = 'v5-gen5.0-flagship';
     else if (lower.includes('gen4')) inferredName = isV4 ? 'v4-gen4-ppo' : 'v3-gen4-ppo';
     else if (lower.includes('gen3.5')) inferredName = 'v3-gen3.5-ppo';
     else if (lower.includes('gen2.4')) inferredName = 'v4-gen2.4-distill';

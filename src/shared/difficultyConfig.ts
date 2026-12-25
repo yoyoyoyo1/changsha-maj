@@ -22,14 +22,17 @@ export interface AIDifficultySpec {
   callBias: number;
   /** 出牌动作 0..53 的放铳防守偏置（负数表示减弱避铳、敢冲生张；0 为裸网满血基准） */
   defBias: number;
+  /** 是否开启红线内骚操作战术层（留绝张单吊、扣下家生张、过水憋大胡、逆序切中张） */
+  trickyFlair?: boolean;
 }
 
-/** 固定 4 档难度顺序：由低到高（初心 -> 雀士 -> 雀杰 -> 雀豪）。 */
+/** 固定 5 档 AI 风格顺序：初心 -> 雀士 -> 雀杰 -> 雀豪 -> 骚比版。 */
 export const AI_DIFFICULTY_ORDER: readonly AIDifficultyId[] = [
   'chuxin',
   'queshi',
   'quejie',
   'quehao',
+  'saobi',
 ] as const;
 
 /** 默认最高档绑定为「雀豪（Gen 4.1 裸网满血极速最优解）」。 */
@@ -92,21 +95,35 @@ export const AI_DIFFICULTY_CONFIGS: Readonly<Record<AIDifficultyId, AIDifficulty
     callBias: 0.0,
     defBias: 0.0,
   },
+  saobi: {
+    id: 'saobi',
+    label: '骚比版',
+    shortLabel: '骚比',
+    title: '骚比版 · 阴间老千',
+    badge: '整活',
+    description: '满血底子红线内耍骚：留绝张单吊、扣下家生张、过水憋大胡、逆序切中张',
+    enableMC: false,
+    qGap: 0.35,
+    temp: 0.38,
+    callBias: -0.15,
+    defBias: 0.25,
+    trickyFlair: true,
+  },
 } as const;
 
 export const AI_DIFFICULTY_LIST: readonly AIDifficultySpec[] = AI_DIFFICULTY_ORDER.map(
   (id) => AI_DIFFICULTY_CONFIGS[id],
 );
 
-/** 兼容旧版编号（quesheng/gen4/gen3.5/gen2.4/gen1.5/auto），统一映射到当前 4 档纯神经网难度。 */
+/** 兼容旧版编号（quesheng/gen4/gen3.5/gen2.4/gen1.5/auto），统一映射到当前 5 档纯神经网配置。 */
 export function normalizeAIDifficulty(raw: unknown): AIDifficultyId {
-  if (raw === 'chuxin' || raw === 'queshi' || raw === 'quejie' || raw === 'quehao') {
+  if (raw === 'chuxin' || raw === 'queshi' || raw === 'quejie' || raw === 'quehao' || raw === 'saobi') {
     return raw;
   }
   if (raw === 'gen1.5' || raw === 'gen1') return 'chuxin';
   if (raw === 'gen2.4' || raw === 'gen3.4' || raw === 'gen3.8') return 'queshi';
   if (raw === 'gen3.5') return 'quejie';
-  if (raw === 'quesheng' || raw === 'gen4' || raw === 'auto') return 'quehao';
+  if (raw === 'quesheng' || raw === 'gen5' || raw === 'gen4' || raw === 'auto') return 'quehao';
   return DEFAULT_AI_DIFFICULTY;
 }
 

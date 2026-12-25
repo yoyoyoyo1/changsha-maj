@@ -8,9 +8,13 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from pack_v4 import INCLUDE_DIRS, INCLUDE_FILES
 
-SETUP = '''from pathlib import Path
+SETUP = '''#@title 单元格 1：环境准备 + 解压 Gen 5.0 代码包 + 自动检索云盘 Gen 4.1 权重
+from pathlib import Path
 from google.colab import drive
 import hashlib, os, shutil, subprocess, sys, zipfile, torch
+
+# 如需手动指定云盘上的 Gen 4.1 best_ppo.pt 或 Gen4.1-return.zip 路径，填在下面；留空则自动检索最新 Gen 4.1
+BASE_WEIGHT_ON_DRIVE = ""
 
 if not torch.cuda.is_available():
     raise RuntimeError("请在更改运行时类型中选择 L4 / A100 GPU")
@@ -28,6 +32,65 @@ if hashlib.sha256(local.read_bytes()).hexdigest() != expected:
 with zipfile.ZipFile(local) as archive:
     archive.extractall(work)
 
+# 自动定位基线权重：优先使用包内 weights/base.pt，否则从云盘自动检索最新 Gen 4.1 best_ppo.pt / Gen4.1-return.zip
+base_local = work / "weights" / "base.pt"
+base_local.parent.mkdir(parents=True, exist_ok=True)
+if not base_local.is_file():
+    chosen = Path(BASE_WEIGHT_ON_DRIVE) if BASE_WEIGHT_ON_DRIVE.strip() else None
+    if chosen is not None and not chosen.is_file():
+        raise FileNotFoundError(f"手动指定的基线权重不存在: {chosen}")
+    if chosen is None:
+        search_root = drive_root / "changsha-maj"
+        candidates = []
+        if search_root.is_dir():
+            for p in search_root.rglob("best_ppo.pt"):
+                if "gen5" in str(p.parent).lower():
+                    continue
+                try:
+                    meta = torch.load(p, map_location="cpu", weights_only=True)
+                    arch = meta.get("arch", "")
+                    smoke = bool(meta.get("smoke", False))
+                    upd = int(meta.get("update", 0))
+                    if not smoke and arch in ("gen41", "v4"):
+                        pri = 2 if arch == "gen41" else 1
+                        candidates.append((pri, upd, p.stat().st_mtime, "pt", p))
+                except Exception:
+                    pass
+            for zp in search_root.rglob("Gen4.1-return.zip"):
+                try:
+                    with zipfile.ZipFile(zp) as zf:
+                        if "best_ppo.pt" in zf.namelist():
+                            candidates.append((2, 0, zp.stat().st_mtime, "zip", zp))
+                except Exception:
+                    pass
+        for root_pt in (drive_root / "best_ppo.pt", drive_root / "gen41_best_ppo.pt"):
+            if root_pt.is_file():
+                candidates.append((2, 0, root_pt.stat().st_mtime, "pt", root_pt))
+        root_zip = drive_root / "Gen4.1-return.zip"
+        if root_zip.is_file():
+            candidates.append((2, 0, root_zip.stat().st_mtime, "zip", root_zip))
+        if not candidates:
+            raise FileNotFoundError(
+                "未在 MyDrive/changsha-maj 下自动找到 Gen 4.1 的 best_ppo.pt 或 Gen4.1-return.zip，请在单元格顶部填写 BASE_WEIGHT_ON_DRIVE"
+            )
+        candidates.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+        _, _, _, kind, chosen = candidates[0]
+        print(f"自动命中云盘基线权重 ({kind}): {chosen}")
+    else:
+        kind = "zip" if chosen.suffix.lower() == ".zip" else "pt"
+        print(f"使用指定云盘基线权重 ({kind}): {chosen}")
+
+    if kind == "zip":
+        with zipfile.ZipFile(chosen) as zf:
+            with zf.open("best_ppo.pt") as src_f, base_local.open("wb") as dst_f:
+                shutil.copyfileobj(src_f, dst_f)
+    else:
+        shutil.copyfile(chosen, base_local)
+
+base_meta = torch.load(base_local, map_location="cpu", weights_only=True)
+print(f"已就绪基线权重: arch={base_meta.get('arch')} | update={base_meta.get('update')} | channels={base_meta.get('channels')} | smoke={base_meta.get('smoke')}")
+del base_meta
+
 if shutil.which("node"):
     version = subprocess.check_output(["node", "-v"], text=True).strip()
 else:
@@ -42,9 +105,10 @@ subprocess.run(["node", "-v"], check=True)
 subprocess.run([sys.executable, "-m", "pip", "install", "-q", "onnx>=1.17", "onnxruntime>=1.20"], check=True)
 subprocess.run(["node", "scripts/nanikiru/table.ts"], cwd=work, check=True)
 
+os.environ["PYTHONPATH"] = f"{work}/training/colab:{work}/training/ppo:" + os.environ.get("PYTHONPATH", "")
 workers_auto = max(4, min(8, (os.cpu_count() or 6) - 2))
 out = drive_root / "changsha-maj" / ("gen5-flagship-" + expected[:12])
-trainer = [sys.executable, "-u", "training/ppo/gen5_train.py"]
+trainer = [sys.executable, "-u", "training/ppo/gen5_train.py", "--base", str(base_local)]
 gates = [sys.executable, "-u", "training/ppo/test_gen5_gates.py"]
 print(f"CPU核数={os.cpu_count()} | workers={workers_auto} | 输出目录={out}")
 
@@ -91,10 +155,10 @@ params = [
     "--critic-lr", "5.0e-5",
     "--teacher-lr", "2.5e-4",
     "--logit-pen-coef", "1.5e-3",
-    "--mpo-gamma", "0.75",          # 阻尼先验 MPO，数学封死一选 100% 坍缩（稳态温度 1.5 分）
-    "--mpo-tau", "6.0",
+    "--mpo-gamma", "0.78",          # 阻尼先验 MPO，数学封死一选 100% 坍缩（稳态温度 0.62 分，强化上帝信号）
+    "--mpo-tau", "2.8",
     "--teacher-worlds", "64",       # 108 槽严格守恒 64 世界
-    "--teacher-states", "2048",
+    "--teacher-states", "4096",
     "--branch-states", "512",       # 每轮 512 关键局面 × Top-3 候选 1 圈 GPU 真分支推演
     "--save-every", "10",
     "--eval-every", "30",
@@ -135,15 +199,19 @@ def build_notebook(digest: str):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--base', type=Path, required=True, help='基线教师检查点（推荐 Gen 4.1 best_ppo.pt，也兼容 Gen 4 best_ppo.pt）')
+    parser.add_argument('--base', type=Path, default=None, help='可选：本地基线权重；省略则在 Colab 中自动检索云盘最新 Gen 4.1 best_ppo.pt')
     parser.add_argument('--out', type=Path, default=Path('build/nanikiru/colab/gen5'))
     args = parser.parse_args()
-    if not args.base.is_file():
+    if args.base is not None and not args.base.is_file():
         raise FileNotFoundError(f'找不到基线权重: {args.base}')
 
     args.out.mkdir(parents=True, exist_ok=True)
     target = args.out / 'Gen5.0-Flagship-Bundle.zip'
     sources = [Path(p) for p in INCLUDE_FILES if not p.endswith(('train.py', 'export_neural_sl.py'))]
+    sources += [
+        Path('src/mahjong-core/inference/wasmSimdKernel.ts'),
+        Path('src/mahjong-core/inference/pureOnnxKernel.wasm'),
+    ]
     sources += [
         Path('training/ppo') / fname
         for fname in [
@@ -171,7 +239,8 @@ def main():
             if f.suffix == '.py':
                 ast.parse(f.read_text(encoding='utf8'))
             z.writestr(f.as_posix(), f.read_bytes())
-        z.write(args.base, 'weights/base.pt')
+        if args.base is not None:
+            z.write(args.base, 'weights/base.pt')
 
     with ZipFile(target) as z:
         if z.testzip() or len(set(z.namelist())) != len(z.namelist()):

@@ -12,9 +12,17 @@
 4. 防一选 100% 坍缩：阻尼先验 MPO (gamma=0.75, tau=6.0 -> 均衡等效温度 1.5 分) + 最终 Logit 超限惩罚 + 熵地板。
 """
 import math
+import sys
+from pathlib import Path
 import torch
 from torch import nn
 import torch.nn.functional as F
+
+_TRAIN_ROOT = Path(__file__).resolve().parents[1]
+for _sub in ('colab', 'ppo'):
+    _p = str(_TRAIN_ROOT / _sub)
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from model import (
     EMBEDDING,
@@ -856,7 +864,7 @@ def sample_conserved_worlds_gpu(
         # 按分数降序排列，取前 opp_cnt[:, k] 个槽位（严格无放回、严格守恒）
         order = scores.argsort(dim=-1, descending=True)                             # [c, W, 108]
         need = opp_cnt[:, k][:, None, None]                                         # [c, 1, 1]
-        pick_in_sorted = rank_grid < need                                           # [c, W, 108]
+        pick_in_sorted = (rank_grid < need).expand(c, worlds, 108)                  # [c, W, 108]
         picked = torch.zeros_like(avail)
         picked.scatter_(dim=-1, index=order, src=pick_in_sorted)
         picked = picked & avail
@@ -1063,42 +1071,46 @@ def train_oracle_teacher_v5(
             cf_sum += float(cf_loss.item()) * len(idx)
             count += len(idx)
 
-    # 额外对 1 圈真实分支推演样本做配对反事实分差更新（专攻非放铳动作：吃/碰/过与拆搭）
+    # 额外对 1 圈真实分支推演样本做多轮配对反事实分差更新（专攻非放铳动作：吃/碰/过与拆搭，避免被 58 步 exec_loss 冲淡）
     if branch_pack is not None and len(branch_pack['obs']) >= 8:
         b_size = len(branch_pack['obs'])
-        for s0 in range(0, b_size, batch_size):
-            sl = slice(s0, min(b_size, s0 + batch_size))
-            sub_b = {k: v[sl] for k, v in branch_pack.items()}
-            p_idx = int(torch.randint(0, 6, (1,)).item())
-            if p_idx != 0:
-                sub_b = permute_suit_batch(sub_b, p_idx)
-                # 同步置换 branch_mc [N, 171]
-                perm = SUIT_PERMS[p_idx]
-                act_src = torch.cat([
-                    torch.tensor([g * 27 + s * 9 + r for g in range(6) for s in perm for r in range(9)], device=device, dtype=torch.long),
-                    torch.arange(162, 171, device=device, dtype=torch.long),
-                ])
-                sub_b['branch_q'] = sub_b['branch_q'][:, act_src]
-            god_in = build_god_features_from_oracle(sub_b['oracle'], sub_b['risk'], sub_b['dealin_target'], sub_b['past_qishou'])
-            with torch.autocast(device_type='cuda', dtype=torch.bfloat16, enabled=use_bf16):
-                q_all, _, _ = teacher(sub_b['obs'], sub_b['events'], god_in, sub_b['mask'], sub_b['actor_p'])
-            q_all = q_all.float()
-            bq = sub_b['branch_q']
-            valid_b = torch.isfinite(bq) & (sub_b['mask'] > 0.5)
-            cnt_b = valid_b.float().sum(dim=1, keepdim=True).clamp_min(1.0)
-            bq_safe = bq.nan_to_num(0.0)
-            diff = torch.where(valid_b, q_all - bq_safe, torch.zeros_like(q_all))
-            diff = torch.where(valid_b, diff - diff.sum(dim=1, keepdim=True) / cnt_b, torch.zeros_like(diff))
-            br_paired = (F.smooth_l1_loss(diff / 4.0, torch.zeros_like(diff), reduction='none') * valid_b.float()).sum() / valid_b.float().sum().clamp_min(1.0)
-            br_abs = (F.smooth_l1_loss(q_all / 4.0, bq_safe / 4.0, reduction='none') * valid_b.float()).sum() / valid_b.float().sum().clamp_min(1.0)
-            br_loss = branch_weight * (br_paired + 0.35 * br_abs)
-            teacher_opt.zero_grad(set_to_none=True)
-            br_loss.backward()
-            grads = [p for p in teacher.parameters() if p.grad is not None]
-            if grads:
-                nn.utils.clip_grad_norm_(grads, 1.0)
-            teacher_opt.step()
-            br_sum += float(br_paired.item()) * len(sub_b['obs'])
+        b_bs = min(256, batch_size)
+        b_epochs = 3
+        for _ in range(b_epochs):
+            b_perm = torch.randperm(b_size, device=device)
+            for s0 in range(0, b_size, b_bs):
+                b_idx = b_perm[s0:s0 + b_bs]
+                sub_b = {k: v[b_idx] for k, v in branch_pack.items()}
+                p_idx = int(torch.randint(0, 6, (1,)).item())
+                if p_idx != 0:
+                    sub_b = permute_suit_batch(sub_b, p_idx)
+                    # 同步置换 branch_q [N, 171]
+                    perm = SUIT_PERMS[p_idx]
+                    act_src = torch.cat([
+                        torch.tensor([g * 27 + s * 9 + r for g in range(6) for s in perm for r in range(9)], device=device, dtype=torch.long),
+                        torch.arange(162, 171, device=device, dtype=torch.long),
+                    ])
+                    sub_b['branch_q'] = sub_b['branch_q'][:, act_src]
+                god_in = build_god_features_from_oracle(sub_b['oracle'], sub_b['risk'], sub_b['dealin_target'], sub_b['past_qishou'])
+                with torch.autocast(device_type='cuda', dtype=torch.bfloat16, enabled=use_bf16):
+                    q_all, _, _ = teacher(sub_b['obs'], sub_b['events'], god_in, sub_b['mask'], sub_b['actor_p'])
+                q_all = q_all.float()
+                bq = sub_b['branch_q']
+                valid_b = torch.isfinite(bq) & (sub_b['mask'] > 0.5)
+                cnt_b = valid_b.float().sum(dim=1, keepdim=True).clamp_min(1.0)
+                bq_safe = bq.nan_to_num(0.0)
+                diff = torch.where(valid_b, q_all - bq_safe, torch.zeros_like(q_all))
+                diff = torch.where(valid_b, diff - diff.sum(dim=1, keepdim=True) / cnt_b, torch.zeros_like(diff))
+                br_paired = (F.smooth_l1_loss(diff / 4.0, torch.zeros_like(diff), reduction='none') * valid_b.float()).sum() / valid_b.float().sum().clamp_min(1.0)
+                br_abs = (F.smooth_l1_loss(q_all / 4.0, bq_safe / 4.0, reduction='none') * valid_b.float()).sum() / valid_b.float().sum().clamp_min(1.0)
+                br_loss = branch_weight * (br_paired + 0.35 * br_abs)
+                teacher_opt.zero_grad(set_to_none=True)
+                br_loss.backward()
+                grads = [p for p in teacher.parameters() if p.grad is not None]
+                if grads:
+                    nn.utils.clip_grad_norm_(grads, 1.0)
+                teacher_opt.step()
+                br_sum += float(br_paired.item()) * len(sub_b['obs']) / b_epochs
 
     return (
         loss_sum / max(1, count),
@@ -1366,10 +1378,10 @@ def auxiliary_v5(outputs, b):
         + 0.20 * threat_loss
         + 0.035 * opp_loss
         + 0.05 * plan_loss
-        + 0.09 * paired
-        + 0.05 * world_q_loss
-        + 0.04 * router_kl
-        + 0.06 * branch_l2
+        + 0.22 * paired
+        + 0.12 * world_q_loss
+        + 0.06 * router_kl
+        + 0.15 * branch_l2
     )
     original = 0.12 * two_hot_value_loss(bins.float(), score) + 0.35 * hand_loss + 0.12 * wait_loss
     return main + original, kd, [q_loss, risk_loss, tenpai_loss, threat_loss, opp_loss, plan_loss, paired, kd, world_q_loss]
