@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CAT_BREEDS,
   applyCoreColorChange,
@@ -8,6 +8,7 @@ import {
   normalizeCatConfig,
   type CoreColorKey,
 } from '../shared/catBreeds';
+import { AvatarPicker } from './AvatarPicker';
 import { CatWorkshopScene } from '../engine/catWorkshopScene';
 import type { CatConfig, CatPaintStroke, CatPattern } from '../shared/types';
 import { Brush, RotateCcw, Save, Sparkles, Undo2, Trash2, Orbit, X, Palette } from './icons';
@@ -45,6 +46,7 @@ export const CatWorkshopModal: React.FC<CatWorkshopModalProps> = ({
   const [toolMode, setToolMode] = useState<'orbit' | 'paint'>('orbit');
   const [brushColor, setBrushColor] = useState('#d87a2c');
   const [brushRadius, setBrushRadius] = useState(0.055);
+  const [processingAvatar, setProcessingAvatar] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
@@ -79,8 +81,12 @@ export const CatWorkshopModal: React.FC<CatWorkshopModalProps> = ({
   }, [config]);
 
   useEffect(() => {
-    studioRef.current?.setToolMode(toolMode);
-  }, [toolMode]);
+    studioRef.current?.setToolMode(processingAvatar ? 'orbit' : toolMode);
+  }, [toolMode, processingAvatar]);
+
+  const previewAvatar = useCallback((canvas: HTMLCanvasElement | null) => {
+    studioRef.current?.previewAvatar(canvas);
+  }, []);
 
   useEffect(() => {
     studioRef.current?.setBrush(brushColor, brushRadius);
@@ -92,15 +98,15 @@ export const CatWorkshopModal: React.FC<CatWorkshopModalProps> = ({
     const next = config.isWhiteMold
       ? createWhiteMoldConfig(breedId, config.name)
       : createDefaultCatConfig(breedId, config.name);
-    setConfig(next);
+    setConfig({ ...next, avatar: config.avatar });
   };
 
   const handleApplyWhiteMold = () => {
-    setConfig(createWhiteMoldConfig(config.breed, config.name));
+    setConfig({ ...createWhiteMoldConfig(config.breed, config.name), avatar: config.avatar });
   };
 
   const handleApplyDefaultPalette = () => {
-    setConfig(createDefaultCatConfig(config.breed, config.name));
+    setConfig({ ...createDefaultCatConfig(config.breed, config.name), avatar: config.avatar });
   };
 
   const getCoreColorValue = (key: CoreColorKey): string => {
@@ -134,15 +140,16 @@ export const CatWorkshopModal: React.FC<CatWorkshopModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-3 md:p-5">
-      <div className="flex h-[90vh] max-h-[820px] w-full max-w-6xl flex-col overflow-hidden rounded-xl border border-[#c9a25c]/50 bg-[#1e130c] shadow-2xl">
+      <div className="flex h-[90dvh] max-h-[820px] w-full max-w-6xl flex-col overflow-hidden rounded-xl border border-[#c9a25c]/50 bg-[#1e130c] shadow-2xl">
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-[#4a3221] bg-[#160d08] px-5 py-3">
+        <div className="flex shrink-0 items-center justify-between border-b border-[#4a3221] bg-[#160d08] px-3 py-2 sm:px-5 sm:py-3">
           <div className="flex items-center gap-3">
             <Palette className="h-5 w-5 text-[#e4be70]" />
             <h2 className="font-display text-lg font-bold text-[#f7ebd4]">
-              3D 猫咪白模与涂装工坊
+              <span className="hidden sm:inline">3D 猫咪白模与涂装工坊</span>
+              <span className="sm:hidden">猫咪工坊</span>
             </h2>
-            <span className="hidden text-xs text-[#b59c7b] sm:inline">
+            <span className="hidden text-xs text-[#b59c7b] lg:inline">
               {toolMode === 'orbit' ? '拖动旋转 · 滚轮或双指缩放 · 轻点猫咪互动' : '拖动涂鸦 · 切回旋转视角可与猫咪互动'}
             </span>
           </div>
@@ -150,11 +157,11 @@ export const CatWorkshopModal: React.FC<CatWorkshopModalProps> = ({
             <button
               type="button"
               onClick={handleSave}
-              disabled={saving}
+              disabled={saving || processingAvatar}
               className="inline-flex items-center gap-1.5 rounded-lg bg-[#9e2922] px-4 py-1.5 text-sm font-bold text-[#fff5e4] hover:bg-[#b8322a] disabled:opacity-50 whitespace-nowrap"
             >
               <Save className="h-4 w-4" />
-              {saving ? '保存中...' : '保存猫猫配置'}
+              {saving ? '保存中...' : processingAvatar ? '裁剪中…' : '保存猫猫配置'}
             </button>
             <button
               type="button"
@@ -168,13 +175,13 @@ export const CatWorkshopModal: React.FC<CatWorkshopModalProps> = ({
         </div>
 
         {/* Main split body */}
-        <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+        <div className="flex min-h-0 flex-1 flex-col lg:flex-row [@media(max-height:540px)_and_(min-width:480px)]:flex-row">
           {/* Left: 3D Turntable Studio Viewport */}
-          <div className="relative flex min-h-[280px] flex-1 flex-col bg-[#231710]">
+          <div className="relative flex min-w-0 min-h-[min(32dvh,280px)] flex-1 flex-col bg-[#231710]">
             <div ref={canvasMountRef} data-testid="workshop-canvas" className="h-full w-full" />
 
             {/* Top-left Breed title overlay */}
-            <div className="pointer-events-none absolute left-4 top-4 rounded-lg border border-[#c9a25c]/30 bg-[#170e09]/85 px-3.5 py-2">
+            <div className="pointer-events-none absolute left-4 top-4 hidden lg:block rounded-lg border border-[#c9a25c]/30 bg-[#170e09]/85 px-3.5 py-2">
               <div className="font-display text-base font-bold text-[#f8ebd4]">
                 {config.name || activeBreedSpec.name}
               </div>
@@ -185,7 +192,7 @@ export const CatWorkshopModal: React.FC<CatWorkshopModalProps> = ({
             </div>
 
             {/* Bottom studio toolbar */}
-            <div className="absolute bottom-4 left-1/2 flex w-max max-w-[calc(100%-2rem)] -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-lg border border-[#c9a25c]/35 bg-[#160d08]/92 px-3 py-2">
+            <div hidden={processingAvatar} className="absolute bottom-4 left-1/2 flex w-max max-w-[calc(100%-2rem)] -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-lg border border-[#c9a25c]/35 bg-[#160d08]/92 px-3 py-2">
               <button
                 type="button"
                 onClick={() => setToolMode('orbit')}
@@ -237,8 +244,8 @@ export const CatWorkshopModal: React.FC<CatWorkshopModalProps> = ({
           </div>
 
           {/* Right: Compact Single-Screen Configuration Panel */}
-          <div className="teahouse-scroll flex w-full flex-col gap-3.5 overflow-y-auto border-t border-[#4a3221] bg-[#1a100a] p-4 lg:w-[420px] lg:border-l lg:border-t-0">
-            {saveError && (
+          <div className="teahouse-scroll flex h-full min-h-0 w-full flex-col gap-3.5 overflow-y-auto overscroll-contain [@media(max-height:540px)_and_(min-width:480px)]:w-1/2 border-t border-[#4a3221] bg-[#1a100a] p-4 [@media(max-height:600px)]:p-2 lg:w-[420px] lg:border-l lg:border-t-0">
+            {saveError && !processingAvatar && (
               <div
                 role="alert"
                 className="rounded-lg border border-[#c94a44]/60 bg-[#3a1615] px-3 py-2 text-xs text-[#ffb8b4]"
@@ -246,6 +253,14 @@ export const CatWorkshopModal: React.FC<CatWorkshopModalProps> = ({
                 {saveError}
               </div>
             )}
+            <AvatarPicker
+              cat={config}
+              disabled={saving || processingAvatar}
+              onBusy={setProcessingAvatar}
+              onPreview={previewAvatar}
+              onChange={(avatar) => setConfig((prev) => ({ ...prev, avatar }))}
+            />
+            <div hidden={processingAvatar} className="contents">
             {/* 1. Custom Cat Name */}
             <div>
               <label htmlFor="cat-custom-name" className="mb-1.5 block text-xs font-semibold text-[#e6c37a]">
@@ -420,6 +435,7 @@ export const CatWorkshopModal: React.FC<CatWorkshopModalProps> = ({
                   </label>
                 ))}
               </div>
+            </div>
             </div>
           </div>
         </div>

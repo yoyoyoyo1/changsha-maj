@@ -76,7 +76,9 @@ service cloud.firestore {
     function isValidCatConfig(cfg) {
       return cfg is map
         && cfg.keys().hasAll(['breed', 'name', 'pattern', 'blush', 'isWhiteMold', 'colors', 'paintStrokes'])
-        && cfg.keys().hasOnly(['breed', 'name', 'pattern', 'blush', 'isWhiteMold', 'colors', 'paintStrokes'])
+        && cfg.keys().hasOnly(['breed', 'name', 'pattern', 'blush', 'isWhiteMold', 'colors', 'paintStrokes', 'avatar'])
+        && (!('avatar' in cfg) || (cfg.avatar is string && cfg.avatar.size() <= 8192
+          && cfg.avatar.matches('^data:image/jpeg;base64,/9j/[A-Za-z0-9+/]+={0,2}$')))
         && cfg.breed is string
         && cfg.breed.size() >= 1 && cfg.breed.size() <= 32
         && cfg.breed in ['orange', 'siamese', 'ragdoll', 'american_shorthair', 'sphynx', 'maine_coon']

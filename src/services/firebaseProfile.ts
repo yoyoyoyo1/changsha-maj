@@ -75,6 +75,7 @@ export function sanitizeCatConfigForFirestore(input: unknown, fallbackName = 'å²
     : [];
 
   return {
+    ...(base.avatar ? { avatar: base.avatar } : {}),
     breed: base.breed,
     name: safeName,
     pattern: base.pattern,

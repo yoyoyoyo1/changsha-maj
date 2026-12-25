@@ -54,6 +54,7 @@ export interface CatColorPalette {
 }
 
 export interface CatConfig {
+  avatar?: string;
   name: string;
   breed: CatBreedId;
   pattern: CatPattern;

@@ -19,6 +19,24 @@ export const CatAvatar: React.FC<CatAvatarProps> = ({
   highlight = false,
   className = '',
 }) => {
+  return (
+    <div
+      style={{ width: size, height: size }}
+      className={`relative shrink-0 overflow-hidden rounded-full border ${
+        highlight
+          ? 'border-[#e8c673] shadow-[0_0_0_2px_rgba(232,198,115,0.28)]'
+          : 'border-[#c9a45c]/45'
+      } bg-[#22150e] ${className}`}
+      aria-hidden="true"
+    >
+      {cat.avatar ? (
+        <img src={cat.avatar} alt="" className="h-full w-full object-cover" />
+      ) : <CatPortrait cat={cat} />}
+    </div>
+  );
+};
+
+function CatPortrait({ cat }: { cat: CatConfig }) {
   cat = resolveCatAppearance(cat);
   const spec = getBreedSpec(cat.breed);
   const body = cat.colors.body;
@@ -33,15 +51,6 @@ export const CatAvatar: React.FC<CatAvatarProps> = ({
   const hasGlasses = !cat.isWhiteMold && (spec.hasGlasses || cat.breed === 'siamese');
 
   return (
-    <div
-      style={{ width: size, height: size }}
-      className={`relative shrink-0 overflow-hidden rounded-full border ${
-        highlight
-          ? 'border-[#e8c673] shadow-[0_0_0_2px_rgba(232,198,115,0.28)]'
-          : 'border-[#c9a45c]/45'
-      } bg-[#22150e] ${className}`}
-      aria-hidden="true"
-    >
       <svg viewBox="0 0 64 64" className="h-full w-full">
         {/* 背景微暖径向底色 */}
         <defs>
@@ -154,6 +163,5 @@ export const CatAvatar: React.FC<CatAvatarProps> = ({
           strokeLinecap="round"
         />
       </svg>
-    </div>
   );
-};
+}

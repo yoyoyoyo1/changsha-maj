@@ -1,10 +1,11 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import type { WebSocket } from 'ws';
 import { RoomManager } from './roomManager.ts';
 import { createDefaultCatConfig } from '../src/shared/catBreeds.ts';
 import { createShuffledDeck, isTing } from '../src/shared/mahjongRules.ts';
-import type { FightEvent, PaipuRecord, UserProfile } from '../src/shared/types.ts';
+import type { FightEvent, LastActionAnim, PaipuRecord, UserProfile } from '../src/shared/types.ts';
 import type { GameAIPolicy, GameAIPrediction } from './aiPolicy.ts';
 import { computeMood, type SeatEmotion } from '../src/shared/catEmotion.ts';
 
@@ -56,6 +57,60 @@ function gangFixture(t: TestContext, batch = [21,5,16,17]) {
   assert.ok(manager.auditRoomTileConservation(room).valid);
   return game;
 }
+
+function listenForGangs(game: ReturnType<typeof fixture>, id: string, watchedSeat = 0) {
+  const actions: LastActionAnim[] = [];
+  const ws = {
+    readyState: 1,
+    send(raw: string) {
+      const msg = JSON.parse(raw);
+      if (msg.type === 'game:action' && msg.action.type === 'gang') actions.push(msg.action);
+    },
+  } as WebSocket;
+  game.manager.joinRoom(ws, { ...host, id }, game.code, true, watchedSeat);
+  return actions;
+}
+
+test('暗杠牌码和普通补张仅本人及允许看本家手牌的观众可见，广播与快照一致', t => {
+  const game = fixture(t);
+  const { manager, code, room } = game;
+  room.settings.spectatorCanPeek = true;
+  room.seats[0].hand = [...ready];
+  room.seats[0].drawnTile = 0;
+  room.wall[4] = 15;
+  const viewers = [
+    { id: host.id, watched: 0, allowed: true },
+    { id: 'test-1', watched: 0, allowed: false },
+    { id: 'watch-0', watched: 0, allowed: true },
+    { id: 'watch-1', watched: 1, allowed: false },
+  ].map(v => ({ ...v, actions: listenForGangs(game, v.id, v.watched) }));
+  manager.handlePlayerSelfAction(code, host.id, 'an_gang', 0);
+  for (const { id, allowed, actions } of viewers) {
+    assert.equal(actions.length, 1);
+    for (const action of [actions[0], manager.buildSnapshotForUser(room, id).lastAnim]) {
+      assert.equal(action?.type, 'gang');
+      assert.equal(action.tile, allowed ? 0 : undefined);
+      assert.deepEqual(action.gangTiles, allowed ? [15] : undefined);
+    }
+  }
+});
+
+test('开骰四张立即落河也保留亮牌事件，未授权观众不可见暗杠牌码', t => {
+  const game = gangFixture(t);
+  game.room.settings.spectatorCanPeek = false;
+  const own = listenForGangs(game, host.id);
+  const other = listenForGangs(game, 'test-1');
+  const spectator = listenForGangs(game, 'watch-0');
+  game.manager.handlePlayerSelfAction(game.code, host.id, 'kai_shai', 0);
+  assert.equal(own[0].tile, 0);
+  assert.equal(other[0].tile, undefined);
+  assert.equal(spectator[0].tile, undefined);
+  for (const [action] of [own, other, spectator]) {
+    assert.deepEqual(action.gangTiles, [21, 5, 16, 17]);
+    assert.deepEqual(action.dice, [3, 4]);
+  }
+  assert.equal(game.view(1).lastAnim?.type, 'discard');
+});
 
 test('开骰未胡立即四张落河，只能抢炮；过后不再弹窗，轮到下家', t => {
   const { room, manager, code, view } = gangFixture(t);
@@ -175,6 +230,8 @@ test('吃碰后加杠或持第四张摸进听张时，排除开杠牌听牌允�
   t.mock.method(crypto, 'randomInt', () => 1);
   manager.handlePlayerSelfAction(code, host.id, 'kai_shai', 8);
   assert.equal(room.seats[0].melds[1].type, 'bu_gang');
+  assert.equal(view(1).lastAnim?.tile, 8);
+  assert.deepEqual(view(1).lastAnim?.gangTiles, room.seats[0].gangRevealTiles);
   assert.deepEqual(room.seats[0].hand, [6]);
   assert.equal(view(0).mySelfActions?.canHu, true);
   assert.equal(view(0).mySelfActions?.gangHuTile, 6);
@@ -259,7 +316,9 @@ test('真人操作超时按过处理，自摸回到出牌阶段，开骰过胡�
 });
 
 test('明杠开骰不足小点数时零张锁定，牌河不重复入牌', t => {
-  const {manager, room, code, view} = fixture(t);
+  const game = fixture(t);
+  const {manager, room, code, view} = game;
+  const events = listenForGangs(game, host.id);
   room.wall = [3,4,5];
   room.wallSlots = [3,4,5];
   room.seats[0].drawnTile = 0;
@@ -273,6 +332,8 @@ test('明杠开骰不足小点数时零张锁定，牌河不重复入牌', t => 
   assert.equal(room.seats[1].hand.length,10);
   assert.deepEqual(room.seats[1].discards,[]);
   assert.deepEqual(room.seats[0].discards,[]);
+  assert.equal(events[0].tile, 0);
+  assert.deepEqual(events[0].gangTiles, []);
   assert.equal(room.seats[2].drawnTile,3);
   assert.deepEqual(room.wallSlots,[4,5]);
 });
