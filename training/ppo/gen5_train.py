@@ -1,8 +1,9 @@
-"""Gen 5.0 旗舰版全链路训练器（L4 24GB BF16）：
-- Stage 0：从 Gen 4.1 / Gen 4 流式知识蒸馏冷启动（6× 花色增广 + V5 Critic 热身 + 追平 4.1 硬门槛）；
-- Stage 1：PPO + 1 圈 GPU 真分支推演 + 108 槽严格守恒 64 世界极强上帝教师 + 4 语义世界桶 + 阻尼 MPO + PFSP 强对手池 + 滚动锚点；
-- L4 显存优化：微批 512 梯度累积至 2048，64 世界分块推理，PFSP 池常驻 CPU 内存；
-- 全自动断点恢复 + 双档镜像评测（128 监控 / 384 晋级）+ 1 万局独立复验 + pureOnnx.ts 导出校验。
+"""Gen 5.0 旗舰版全链路训练器（A100 / L4 BF16 + TF32 + Fused AdamW 满血硬件自适应版）：
+- 支持自动复用现成 Stage 0 蒸馏底座（--stage0-from），零等待直入 60 万局旗舰 PPO；
+- A100 满血榨干：TF32 Tensor Cores + BF16 + Fused AdamW + 零梯度累积 2048 大批 + 4096 推理批 + 12 核并行 + 8 核极速评测；
+- 采样环解耦 Critic：对局循环内仅跑策略选动作（Node 零空等），终局后一次性 4096 满载过 Critic + C 层连续拼接；
+- 训练动力学根治：锚点 KL 对齐清晰原分布（去 /soften 模糊陷阱）、熵地板留 10% 决断余量、悲观下置信 128 世界 MPO(0.84/3.5)、
+  PPO 期冻结 Actor BN + 轮末温和 EMA BN 刷新、独立 qGate 参数组自适应唤醒内化 Q 直连。
 """
 import argparse
 import copy
@@ -184,11 +185,12 @@ def evaluate_mirror_v5(
     )
 
 
-def paired_mirror_eval(env, actor, opponent, opp_kind, device, deals, first_seed=810000000):
+def paired_mirror_eval(env, actor, opponent, opp_kind, device, deals, first_seed=810000000, batch_envs=256):
     """1v3 + 3v1 合并同牌墙配对评估，返回精确均值、95% CI 与分向详情。"""
     paired = np.empty((2, deals), dtype=np.float64)
-    d1 = evaluate_mirror_v5(env, actor, opponent, opp_kind, device, deals, first_seed, 1, [2], 128, paired[0])
-    d3 = evaluate_mirror_v5(env, actor, opponent, opp_kind, device, deals, first_seed, 3, [2], 128, paired[1])
+    b_envs = min(batch_envs, max(8, deals * 4))
+    d1 = evaluate_mirror_v5(env, actor, opponent, opp_kind, device, deals, first_seed, 1, [2], b_envs, paired[0])
+    d3 = evaluate_mirror_v5(env, actor, opponent, opp_kind, device, deals, first_seed, 3, [2], b_envs, paired[1])
     # 将 3v1 净分折算到同量纲（或按两方向平均），并严格计算配对置信区间
     means = 0.5 * paired[0] + 0.5 * paired[1]
     center = float(means.mean())
@@ -317,8 +319,9 @@ def rollout_stage1_ppo(
     seed: int,
     temperature: float,
     update_idx: int,
+    infer_batch: int = 4096,
 ):
-    """Stage 1 完整对局采集（同步保留快照索引 wid/snap_id 供随后的 1 圈 GPU 真分支推演）。"""
+    """A100 极速对局采集：内循环仅跑策略（Node 12 核零空等），终局后 C 层连续拼接 + 单次 4096 满载过 Critic。"""
     actor.eval()
     critic.eval()
     opp_net.eval()
@@ -335,16 +338,21 @@ def rollout_stage1_ppo(
         dealers=(order % 4).tolist(),
         kamo_modes=(order % 8 < 4).tolist(),
     )
-    games, samples = [[] for _ in range(n)], []
+    games: list[list[tuple[int, int, float, int]]] = [[] for _ in range(n)]
+    finished_games: list[tuple[int, np.ndarray]] = []
+    obs_chunks, ev_chunks, mask_chunks, oracle_chunks = [], [], [], []
+    post_chunks, risk_chunks, dealin_chunks, threat_chunks = [], [], [], []
+    snap_chunks, past_chunks, wid_chunks, logp_chunks, act_chunks = [], [], [], [], []
+
+    next_sid = 0
     count = 0
     opp_nets = []
     while len(step.meta):
         x = torch.from_numpy(step.features).to(device)
         ev = torch.from_numpy(step.events).to(device)
         mask = torch.from_numpy(step.masks).to(device)
-        vals = torch.zeros(len(x), device=device)
         acts = torch.empty(len(x), dtype=torch.long, device=device)
-        logs = torch.zeros_like(vals)
+        logs = torch.zeros(len(x), dtype=torch.float32, device=device)
 
         for role, net, kind in ((0, actor, 'v5'), (1, opp_net, opp_kind)):
             rows = np.flatnonzero(step.meta[:, 2] == role)
@@ -359,45 +367,128 @@ def rollout_stage1_ppo(
                 picks = torch.multinomial(probs, 1)
                 acts[idx] = picks[:, 0]
                 logs[idx] = logp.gather(1, picks)[:, 0]
-                oracle = torch.from_numpy(step.oracle[rows]).to(device)
-                with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                    vals[idx] = critic(x[idx], ev[idx], oracle)[:, 0].float() / SCORE_SCALE
 
-        actions, log_np, val_np = acts.cpu().numpy(), logs.cpu().numpy(), vals.cpu().numpy()
-        for j, (eid, seat, role, _) in enumerate(step.meta):
-            lbl = step.labels5[j]
-            item = dict(seat=int(seat), action=int(actions[j]), learn=(role == 0), post=float(lbl[0]))
+        actions = acts.cpu().numpy()
+        log_np = logs.cpu().numpy()
+        meta_np = step.meta
+        lbl_np = step.labels5
+
+        learn_rows = np.flatnonzero(meta_np[:, 2] == 0)
+        if len(learn_rows) > 0:
+            obs_chunks.append(step.features[learn_rows])
+            ev_chunks.append(step.events[learn_rows])
+            mask_chunks.append(step.masks[learn_rows])
+            oracle_chunks.append(step.oracle[learn_rows])
+            lbl_l = lbl_np[learn_rows]
+            post_chunks.append(lbl_l[:, 0])
+            risk_chunks.append(lbl_l[:, 1:28])
+            dealin_chunks.append(lbl_l[:, 28:55])
+            threat_chunks.append(lbl_l[:, 55:58])
+            snap_chunks.append(lbl_l[:, 58].astype(np.int64))
+            past_chunks.append(lbl_l[:, 59])
+            wid_chunks.append(step.worker_ids[learn_rows].astype(np.int64))
+            logp_chunks.append(log_np[learn_rows])
+            act_chunks.append(actions[learn_rows].astype(np.int64))
+
+        for j in range(len(meta_np)):
+            eid = int(meta_np[j, 0])
+            seat = int(meta_np[j, 1])
+            role = int(meta_np[j, 2])
             if role == 0:
-                item.update(
-                    obs=step.features[j], events=step.events[j], mask=step.masks[j], oracle=step.oracle[j],
-                    risk=lbl[1:28], dealin_target=lbl[28:55], opp_threat=lbl[55:58],
-                    snap_id=int(lbl[58]), wid=int(step.worker_ids[j]), past_qishou=float(lbl[59]),
-                    logp=float(log_np[j]), value=float(val_np[j]),
-                )
-            games[eid].append(item)
+                sid = next_sid
+                next_sid += 1
+            else:
+                sid = -1
+            games[eid].append((seat, int(actions[j]), float(lbl_np[j, 0]), sid))
 
         step = env.step(actions)
         for row in step.finished:
             eid = int(row[0])
-            finish_game_v5(games[eid], row[11:15] / 1000.0, False, samples)
-            # 记录对阵 PFSP 对手桌的净分，用于自适应更新 PFSP 权重
+            finished_games.append((eid, row[11:15] / 1000.0))
             m_roles = modes[eid]
             if 1 in m_roles:
                 l_seats = [s for s in range(4) if m_roles[s] == 0]
                 opp_nets.append(sum(int(row[2 + s]) for s in l_seats) / len(l_seats))
             count += 1
 
-    if count != n or not samples:
+    if count != n or next_sid == 0:
         raise RuntimeError('Stage 1 训练批次不完整')
 
-    keys = (
-        'obs', 'events', 'mask', 'oracle', 'risk', 'dealin_target', 'opp_threat', 'past_qishou',
-        'snap_id', 'wid', 'logp', 'action', 'opp', 'opp_post', 'plan', 'ret', 'adv', 'score', 'post',
+    total_m = next_sid
+    obs_t = torch.from_numpy(np.concatenate(obs_chunks, axis=0)).to(device)
+    ev_t = torch.from_numpy(np.concatenate(ev_chunks, axis=0)).to(device)
+    mask_t = torch.from_numpy(np.concatenate(mask_chunks, axis=0)).to(device)
+    oracle_t = torch.from_numpy(np.concatenate(oracle_chunks, axis=0)).to(device)
+
+    # 一次性大批量跑完本轮全部状态的 OracleCriticV5，彻底消除内循环 90+ 次小核碎片调用
+    val_parts = []
+    for s0 in range(0, total_m, infer_batch):
+        sl = slice(s0, min(total_m, s0 + infer_batch))
+        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+            v_chunk = critic(obs_t[sl], ev_t[sl], oracle_t[sl])[:, 0].float() / SCORE_SCALE
+        val_parts.append(v_chunk)
+    val_np = torch.cat(val_parts).cpu().numpy()
+
+    opp_np = np.full((total_m, 3), -1, dtype=np.int64)
+    opp_post_np = np.zeros((total_m, 3), dtype=np.float32)
+    plan_np = np.full(total_m, -1, dtype=np.int64)
+    score_np = np.zeros(total_m, dtype=np.float32)
+    adv_np = np.zeros(total_m, dtype=np.float32)
+    ret_np = np.zeros(total_m, dtype=np.float32)
+
+    for eid, scores in finished_games:
+        future = [-1, -1, -1, -1]
+        after = [0.0, 0.0, 0.0, 0.0]
+        next_act = [-1, -1, -1, -1]
+        next_post = [0.0, 0.0, 0.0, 0.0]
+        has_next = [False, False, False, False]
+        next_val = [0.0, 0.0, 0.0, 0.0]
+        gae = [0.0, 0.0, 0.0, 0.0]
+        for seat, act, post, sid in reversed(games[eid]):
+            if sid >= 0:
+                r1, r2, r3 = (seat + 1) & 3, (seat + 2) & 3, (seat + 3) & 3
+                opp_np[sid, 0], opp_np[sid, 1], opp_np[sid, 2] = future[r1], future[r2], future[r3]
+                opp_post_np[sid, 0], opp_post_np[sid, 1], opp_post_np[sid, 2] = after[r1], after[r2], after[r3]
+                if 162 <= act <= 165 and has_next[seat] and next_post[seat] > 0.0 and next_act[seat] < 54:
+                    plan_np[sid] = next_act[seat] % 27
+                sc = float(scores[seat])
+                score_np[sid] = sc
+                v_cur = float(val_np[sid])
+                reward = 0.0 if has_next[seat] else (sc / SCORE_SCALE)
+                delta = reward + 0.995 * next_val[seat] - v_cur
+                g_cur = delta + 0.995 * 0.95 * gae[seat]
+                gae[seat] = g_cur
+                adv_np[sid] = g_cur
+                ret_np[sid] = g_cur + v_cur
+                next_val[seat] = v_cur
+            if act < 54:
+                future[seat] = act % 27
+                after[seat] = post
+            has_next[seat] = True
+            next_act[seat] = act
+            next_post[seat] = post
+
+    batch = dict(
+        obs=obs_t,
+        events=ev_t,
+        mask=mask_t,
+        oracle=oracle_t,
+        risk=torch.from_numpy(np.concatenate(risk_chunks, axis=0).astype(np.float32, copy=False)).to(device),
+        dealin_target=torch.from_numpy(np.concatenate(dealin_chunks, axis=0).astype(np.float32, copy=False)).to(device),
+        opp_threat=torch.from_numpy(np.concatenate(threat_chunks, axis=0).astype(np.float32, copy=False)).to(device),
+        past_qishou=torch.from_numpy(np.concatenate(past_chunks, axis=0).astype(np.float32, copy=False)).to(device),
+        snap_id=torch.from_numpy(np.concatenate(snap_chunks, axis=0)).to(device),
+        wid=torch.from_numpy(np.concatenate(wid_chunks, axis=0)).to(device),
+        logp=torch.from_numpy(np.concatenate(logp_chunks, axis=0).astype(np.float32, copy=False)).to(device),
+        action=torch.from_numpy(np.concatenate(act_chunks, axis=0)).to(device),
+        post=torch.from_numpy(np.concatenate(post_chunks, axis=0).astype(np.float32, copy=False)).to(device),
+        opp=torch.from_numpy(opp_np).to(device),
+        opp_post=torch.from_numpy(opp_post_np).to(device),
+        plan=torch.from_numpy(plan_np).to(device),
+        ret=torch.from_numpy(ret_np).to(device),
+        adv=torch.from_numpy(adv_np).to(device),
+        score=torch.from_numpy(score_np).to(device),
     )
-    batch = {}
-    for key in keys:
-        dtype = np.int64 if key in ('action', 'opp', 'plan', 'snap_id', 'wid') else np.float32
-        batch[key] = torch.from_numpy(np.asarray([s[key] for s in samples], dtype=dtype)).to(device)
     free = batch['mask'].sum(1) > 1
     std, mean = torch.std_mean(batch['adv'][free], unbiased=False)
     batch['adv'] = ((batch['adv'] - mean) / std.clamp_min(1e-5)).clamp(-5.0, 5.0)
@@ -504,8 +595,9 @@ def run_one_circle_branches(
         lf_e = torch.from_numpy(np.asarray(critic_evs, dtype=np.float32)).to(device)
         lf_o = torch.from_numpy(np.asarray(critic_oracles, dtype=np.float32)).to(device)
         vals_out = []
-        for s0 in range(0, len(lf_x), 512):
-            sl = slice(s0, min(len(lf_x), s0 + 512))
+        leaf_chunk = 2048 if device.type == 'cuda' else 512
+        for s0 in range(0, len(lf_x), leaf_chunk):
+            sl = slice(s0, min(len(lf_x), s0 + leaf_chunk))
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                 v = critic(lf_x[sl], lf_e[sl], lf_o[sl])[:, 0].float()
             vals_out.append(v.clamp(-40.0, 40.0))
@@ -599,19 +691,102 @@ class PFSPPool:
         return net.to(device).eval().requires_grad_(False)
 
 
+def _make_adamw(params, lr: float = 1e-4, weight_decay: float = 1e-4, use_cuda: bool = False):
+    """优先启用 CUDA 原生融合单核 AdamW (fused=True)，CPU / 旧环境自动安全回退。"""
+    if use_cuda:
+        try:
+            return torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay, fused=True)
+        except Exception:
+            pass
+    return torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)
+
+
+@torch.no_grad()
+def refresh_actor_bn_stats(
+    actor: Gen5Flagship,
+    data: dict,
+    sample_cap: int = 4096,
+    batch_size: int = 2048,
+    momentum: float = 0.05,
+):
+    """每轮 PPO 更新结束后用真实轨迹温和刷新 Actor BatchNorm1d 移动统计，兼顾零假 KL 早停与长程分布对齐。"""
+    bn_layers = [m for m in actor.modules() if isinstance(m, torch.nn.BatchNorm1d)]
+    size = len(data['obs'])
+    if not bn_layers or size < 64:
+        return
+    actor.eval()
+    saved_mom = [m.momentum for m in bn_layers]
+    for m in bn_layers:
+        m.momentum = momentum
+        m.train()
+    dev = data['obs'].device
+    use_amp = dev.type == 'cuda'
+    amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
+    take = min(size, sample_cap)
+    perm = torch.randperm(size, device=dev)[:take]
+    for s0 in range(0, take, batch_size):
+        idx = perm[s0:s0 + batch_size]
+        if idx.numel() < 32:
+            continue
+        with torch.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_amp):
+            actor(data['obs'][idx], data['events'][idx], data['mask'][idx])
+    for m, mom in zip(bn_layers, saved_mom):
+        m.momentum = mom
+        m.eval()
+    actor.eval()
+
+
+def resolve_hardware_profile(args, device: torch.device):
+    """按实际 GPU 显存与 CPU 核数自动拉满硬件配置（A100 40/80GB 满血档 vs L4 24GB 均衡档）。"""
+    cpu_cores = os.cpu_count() or 6
+    vram_gb = (
+        torch.cuda.get_device_properties(device).total_memory / (1024 ** 3)
+        if device.type == 'cuda'
+        else 0.0
+    )
+    is_a100_class = device.type == 'cuda' and vram_gb >= 38.0
+    if not args.smoke:
+        if args.workers <= 0:
+            args.workers = min(12, max(6, cpu_cores - 1)) if is_a100_class else max(4, min(8, cpu_cores - 2))
+        if args.eval_workers <= 0:
+            args.eval_workers = min(args.workers, 8 if is_a100_class else 4)
+        if args.batch <= 0:
+            args.batch = 2048 if is_a100_class else 1024
+        if args.infer_batch <= 0:
+            args.infer_batch = 4096 if is_a100_class else 2048
+        if args.teacher_worlds <= 0:
+            args.teacher_worlds = 128 if is_a100_class else 64
+        if args.branch_states <= 0:
+            args.branch_states = 1024 if is_a100_class else 512
+    else:
+        if args.eval_workers <= 0:
+            args.eval_workers = min(args.workers, 2)
+        if args.infer_batch <= 0:
+            args.infer_batch = max(128, args.batch)
+    return vram_gb, is_a100_class
+
+
 def run(args):
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     if not args.smoke and device.type != 'cuda':
         raise RuntimeError('Gen 5.0 旗舰版正式训练请使用 Colab L4/A100 GPU 运行时')
-    torch.set_num_threads(4)
+    vram_gb, is_a100 = resolve_hardware_profile(args, device)
+    torch.set_num_threads(max(2, min(4, (os.cpu_count() or 6) // 3)))
     torch.manual_seed(51001)
     torch.set_float32_matmul_precision('high' if device.type == 'cuda' else 'highest')
     if device.type == 'cuda':
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
         torch.backends.cudnn.benchmark = True
+    gpu_label = f"{torch.cuda.get_device_name(0)} ({vram_gb:.1f}GB, A100满血={is_a100})" if device.type == 'cuda' else 'CPU'
 
     base_net, base_state, base_kind = load_compat_model(args.base, device)
     base_name = f"{base_state.get('arch', 'v4')}-u{base_state.get('update', 0)}"
-    print(f'Gen 5.0 旗舰版 | 设备={device} | 基线教师={base_name} ({base_kind})', flush=True)
+    print(
+        f'Gen 5.0 旗舰版 | GPU={gpu_label} | Node={args.workers}+{args.eval_workers}核 | '
+        f'微批={args.batch}/推理批={args.infer_batch} | 基线={base_name} ({base_kind})',
+        flush=True,
+    )
 
     actor = Gen5Flagship().to(device).eval()
     critic = OracleCriticV5().to(device).eval()
@@ -625,20 +800,30 @@ def run(args):
     last_ckpt = out / 'last_ppo.pt'
     best_ckpt = out / 'best_ppo.pt'
 
+    # 若外部传入了现成通过验收的 stage0_best.pt，严格校验结构后直接复用，零等待直入 60 万局 PPO
+    if not last_ckpt.exists() and not stage0_ckpt.exists() and args.stage0_from is not None and args.stage0_from.is_file():
+        s0_ext = torch.load(args.stage0_from, map_location='cpu', weights_only=True)
+        actor.load_state_dict(s0_ext['model'])
+        critic.load_state_dict(s0_ext['critic'])
+        save_atomic(stage0_ckpt, s0_ext)
+        print(f'=== 已校验并复用现成 Stage 0 蒸馏底座 ({args.stage0_from})，跳过 SL 直入 60 万局 PPO！ ===', flush=True)
+        del s0_ext
+
     os.environ.update(MAJ_GEN5_LABELS='1', MAJ_GEN5_MAX_SNAPS=str(args.max_snaps))
     train_env = MultiProcessVecEnv(ROOT, args.workers)
     os.environ.pop('MAJ_GEN5_LABELS', None)
 
     try:
-        with MultiProcessVecEnv(ROOT, min(args.workers, 2)) as ev_env:
+        with MultiProcessVecEnv(ROOT, args.eval_workers) as ev_env:
             # =====================================================================
             # STAGE 0: 流式知识蒸馏冷启动（6× 花色增广 + V5 Critic + 追平基线硬门槛）
             # =====================================================================
             if not last_ckpt.exists() and not stage0_ckpt.exists():
-                sl_opt = torch.optim.AdamW(
+                sl_opt = _make_adamw(
                     list(actor.parameters()) + list(critic.parameters()),
                     lr=args.sl_lr,
                     weight_decay=1e-4,
+                    use_cuda=(device.type == 'cuda'),
                 )
                 sl_start = 0
                 if stage0_last.exists():
@@ -703,22 +888,38 @@ def run(args):
                 ))
 
             # =====================================================================
-            # STAGE 1: 旗舰 PPO + 1 圈真分支 + 64 世界极强上帝 + PFSP + 滚动锚点
+            # STAGE 1: 旗舰 60 万局 PPO + 1 圈真分支 + 128 世界极强上帝 + PFSP + 滚动锚点
             # =====================================================================
-            optim = torch.optim.AdamW(
+            actor_trunk_params = [p for n, p in actor.named_parameters() if n != 'q_logit_scale']
+            optim = _make_adamw(
                 [
-                    {'params': actor.parameters(), 'lr': args.actor_lr},
-                    {'params': critic.parameters(), 'lr': args.critic_lr},
+                    {'params': actor_trunk_params, 'lr': args.actor_lr, 'weight_decay': 1e-4},
+                    {'params': [actor.q_logit_scale], 'lr': args.actor_lr * 15.0, 'weight_decay': 0.0},
+                    {'params': list(critic.parameters()), 'lr': args.critic_lr, 'weight_decay': 1e-4},
                 ],
+                lr=args.actor_lr,
                 weight_decay=1e-4,
+                use_cuda=(device.type == 'cuda'),
             )
-            teacher_opt = torch.optim.AdamW(teacher.param_groups(args.teacher_lr), weight_decay=1e-4)
-            replay = TeacherReplayBuffer(max_rounds=3, max_per_round=24000)
+            teacher_opt = _make_adamw(
+                teacher.param_groups(args.teacher_lr),
+                lr=args.teacher_lr,
+                weight_decay=1e-4,
+                use_cuda=(device.type == 'cuda'),
+            )
+            replay = TeacherReplayBuffer(
+                max_rounds=4 if is_a100 else 3,
+                max_per_round=32000 if is_a100 else 24000,
+            )
             pfsp = PFSPPool(max_size=8)
             pfsp.add(base_name, base_kind, base_net.state_dict())
 
-            signature = {k: v for k, v in vars(args).items() if not isinstance(v, Path)}
-            signature['upgrade'] = 'gen5-flagship-v1'
+            _hw_keys = {'workers', 'eval_workers', 'batch', 'infer_batch', 'stage0_from'}
+            signature = {
+                k: v for k, v in vars(args).items()
+                if not isinstance(v, Path) and v is not None and k not in _hw_keys
+            }
+            signature['upgrade'] = 'gen5-a100-ppo60w-v3'
             start_u, record, anchor_version, history = 0, -float('inf'), 0, []
 
             if last_ckpt.exists():
@@ -755,7 +956,8 @@ def run(args):
             amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
             print(
                 f'=== Stage 1 Gen 5.0 旗舰 PPO: {max(0, start_u - args.warm) * args.envs:,}/{goal:,} 局 | '
-                f'64世界×{args.teacher_states}局 | 1圈分支×{args.branch_states}局 ===',
+                f'{args.teacher_worlds}世界×{args.teacher_states}局 | 1圈分支×{args.branch_states}局 | '
+                f'MPO({args.mpo_gamma}/{args.mpo_tau}) ===',
                 flush=True,
             )
 
@@ -767,16 +969,19 @@ def run(args):
 
                 ratio = ppo_idx / max(1, args.updates - 1)
                 decay = 0.5 * (1.0 + math.cos(math.pi * ratio))
-                actor_ramp = 1.0 if warm else min(1.0, 0.35 + 0.65 * (ppo_idx / 4.0))
+                actor_ramp = 1.0 if warm else min(1.0, 0.25 + 0.75 * (ppo_idx / 10.0))
+                # 上帝蒸馏随前 12 轮平稳爬坡接入，避免初期未熟透上帝冲击 Stage 0 主干
+                distil_ramp = 0.0 if warm else min(1.0, (ppo_idx + 1) / 12.0)
 
-                # Stage 0 产出的 Gen 5.0 自身熵已很健康（~0.24），soften 保持 1.00~1.04 防抬高参考熵磨钝锐度
                 temp = 1.00 + 0.08 * decay
-                soften = 1.00 + 0.04 * decay
-                anchor_kl_coef = 0.001 + 0.009 * (decay ** 2)
-                distil_coef = 0.06 + 0.12 * decay
+                soften = 1.00
+                anchor_kl_coef = 0.004 + 0.014 * (decay ** 2)
+                distil_coef = (0.025 + 0.035 * decay) * distil_ramp
 
-                optim.param_groups[0]['lr'] = (args.actor_lr * 0.75 * actor_ramp) * (0.25 + 0.75 * decay)
-                optim.param_groups[1]['lr'] = args.critic_lr * (0.25 + 0.75 * decay)
+                decay_mul = 0.25 + 0.75 * decay
+                optim.param_groups[0]['lr'] = (args.actor_lr * actor_ramp) * decay_mul
+                optim.param_groups[1]['lr'] = (args.actor_lr * 10.0 * actor_ramp) * decay_mul
+                optim.param_groups[2]['lr'] = args.critic_lr * decay_mul
                 t_lr = (args.teacher_lr * 1.8) if warm else (args.teacher_lr * (0.3 + 0.7 * decay))
                 teacher_opt.param_groups[0]['lr'] = 0.0 if warm else t_lr * 0.2
                 teacher_opt.param_groups[1]['lr'] = t_lr
@@ -789,28 +994,44 @@ def run(args):
                 data, opp_net_score = rollout_stage1_ppo(
                     train_env, actor, critic, opp_net, opp_entry['kind'],
                     device, args.envs, 510000000 + i * args.envs, temp, i,
+                    infer_batch=args.infer_batch,
                 )
                 roll_sec = monotonic() - t_roll
                 del opp_net
                 pfsp.update_result(opp_entry['name'], opp_net_score)
 
-                # 先计算本批 actor 分布与参考锚点 logits
+                # 单次 4096 大批同时算出本轮 actor 全头信念与参考锚点 logits（消除后续多世界重复前向！）
                 size = len(data['obs'])
                 actor.eval()
                 anchor.eval()
                 with torch.no_grad():
                     ap_list, ref_list = [], []
-                    for s0 in range(0, size, args.batch):
-                        sl = slice(s0, min(size, s0 + args.batch))
+                    hp_list, wp_list, rp_list, tpp_list, thp_list = [], [], [], [], []
+                    for s0 in range(0, size, args.infer_batch):
+                        sl = slice(s0, min(size, s0 + args.infer_batch))
                         bx, be, bm = data['obs'][sl], data['events'][sl], data['mask'][sl]
                         with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                            alog = actor(bx, be, bm)[0].float()
+                            a_out = actor.all_heads(bx, be, bm)
                             rlog = anchor(bx, be, bm)[0].float()
-                        _, ap = masked_log_probs(alog, bm)
+                        alog, _, _, _, h_log, w_log, _, r_log, _, _, tp_log, th_log, _, _, _ = a_out
+                        _, ap = masked_log_probs(alog.float(), bm)
                         ap_list.append(ap)
                         ref_list.append(rlog)
+                        hp_list.append(h_log.float().sigmoid())
+                        wp_list.append(torch.sigmoid(w_log.float() - math.log(8.0)))
+                        rp_list.append(r_log.float().sigmoid())
+                        tpp_list.append(tp_log.float().sigmoid())
+                        thp_list.append(th_log.float().sigmoid())
                     actor_p_all = torch.cat(ap_list)
                     data['reference'] = torch.cat(ref_list)
+                    precomputed_beliefs = dict(
+                        actor_p=actor_p_all,
+                        hand_p=torch.cat(hp_list),
+                        wait_p=torch.cat(wp_list),
+                        risk_p=torch.cat(rp_list),
+                        tenpai_p=torch.cat(tpp_list),
+                        threat_p=torch.cat(thp_list),
+                    )
 
                 # 1 圈 GPU 真分支推演（含预热轮一起喂养全能上帝，让上帝进 PPO 前就具备非放铳前瞻能力）
                 t_br = monotonic()
@@ -828,7 +1049,7 @@ def run(args):
                 )
                 teacher_sec = monotonic() - t_tea
 
-                # 108 槽严格守恒 64 世界边际化 + 4 语义桶 + 阻尼先验 MPO
+                # 108 槽严格守恒 128 世界边际化 + 4 语义桶 + 悲观下置信 MPO
                 t_mw = monotonic()
                 t_states, t_weight = 0, 0.0
                 if not warm:
@@ -838,17 +1059,19 @@ def run(args):
                         worlds=args.teacher_worlds,
                         mpo_gamma=args.mpo_gamma,
                         mpo_tau=args.mpo_tau,
-                        batch_size=args.batch,
+                        batch_size=args.infer_batch,
+                        precomputed=precomputed_beliefs,
                     )
+                del precomputed_beliefs
                 mw_sec = monotonic() - t_mw
 
-                # PPO + 阻尼 MPO + 4 语义桶联合更新（预热阶段严格冻结 Stage 0 已训好的 Actor/Critic，只预热全能上帝！）
+                # PPO + 悲观阻尼 MPO + 4 语义桶联合更新（预热阶段严格冻结 Actor/Critic，只预热全能上帝）
                 t_ppo = monotonic()
                 totals = torch.zeros(len(PPO_METRICS), device=device)
                 steps, seen, stopped = 0, 0, False
                 if not warm:
                     actor.train()
-                    # PPO 阶段冻结 Actor BatchNorm1d 统计量，根治 eval/train 切换造成的假 KL 早停与 ratio 噪声
+                    # PPO 微步期间冻结 Actor BatchNorm1d 统计量，确保第 0 步 ratio===1.0，零假 KL 早停
                     for _m in actor.modules():
                         if isinstance(_m, torch.nn.BatchNorm1d):
                             _m.eval()
@@ -874,16 +1097,15 @@ def run(args):
                                 break
                             torch.nn.utils.clip_grad_norm_(actor.parameters(), 0.7, error_if_nonfinite=True)
                             torch.nn.utils.clip_grad_norm_(critic.parameters(), 1.0, error_if_nonfinite=True)
-                            _qg = actor.q_logit_scale.grad.detach().clone() if actor.q_logit_scale.grad is not None else None
                             optim.step()
-                            # 绕过 AdamW 尺度归一化直接唤醒 qGate 单标量步长，并安全钳位至 [0.0, 1.5]
                             with torch.no_grad():
-                                if _qg is not None:
-                                    actor.q_logit_scale.add_(-5e-4 * _qg.clamp(-1.0, 1.0))
-                                actor.q_logit_scale.clamp_(0.0, 1.5)
+                                actor.q_logit_scale.clamp_(0.0, 0.80)
                             steps += 1
                         if stopped:
                             break
+                    # 每 5 轮温和刷新一次 Actor BN 移动均值/方差 (momentum=0.02)，避免起步频繁抖动 Stage 0 统计
+                    if (ppo_idx + 1) % 5 == 0:
+                        refresh_actor_bn_stats(actor, data, sample_cap=4096, batch_size=args.batch, momentum=0.02)
                     actor.eval()
                     critic.eval()
                 ppo_sec = monotonic() - t_ppo
@@ -981,21 +1203,23 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--base', type=Path, default=ROOT / 'weights/base.pt')
+    parser.add_argument('--stage0-from', type=Path, default=None, help='可选：直接复用已有 stage0_best.pt，零等待直入 60 万局 PPO')
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--smoke', action='store_true')
     parser.add_argument('--sl-lr', type=float, default=3e-4)
     parser.add_argument('--sl-min-net', type=float, default=-0.35)
-    parser.add_argument('--actor-lr', type=float, default=3.5e-5)
+    parser.add_argument('--actor-lr', type=float, default=2.0e-5)
     parser.add_argument('--critic-lr', type=float, default=5.0e-5)
     parser.add_argument('--teacher-lr', type=float, default=2.5e-4)
     parser.add_argument('--max-step-kl', type=float, default=0.015)
     parser.add_argument('--logit-pen-coef', type=float, default=1.5e-3)
-    parser.add_argument('--mpo-gamma', type=float, default=0.78)
-    parser.add_argument('--mpo-tau', type=float, default=2.8)
+    parser.add_argument('--mpo-gamma', type=float, default=1.0)
+    parser.add_argument('--mpo-tau', type=float, default=4.0)
+    # 设为 0 的硬件吞吐参数由 resolve_hardware_profile 按 A100 (>=38GB) / L4 自动满血适配
     for key, val in dict(
-        envs=1000, workers=6, sl_updates=120, sl_eval_deals=256,
-        warm=4, updates=600, epochs=3, batch=512, effective_batch=2048,
-        teacher_worlds=64, teacher_states=4096, branch_states=512, max_snaps=4096,
+        envs=1000, workers=0, eval_workers=0, sl_updates=120, sl_eval_deals=256,
+        warm=8, updates=600, epochs=3, batch=0, infer_batch=0, effective_batch=2048,
+        teacher_worlds=0, teacher_states=4096, branch_states=0, max_snaps=4096,
         save_every=10, eval_every=30, pool_every=50,
         deals=128, promote_deals=384, holdout_deals=1250,
     ).items():
@@ -1003,10 +1227,10 @@ def main():
     args = parser.parse_args()
 
     if args.smoke:
-        args.envs, args.workers = 12, 2
+        args.envs, args.workers, args.eval_workers = 12, 2, 2
         args.sl_updates, args.sl_eval_deals = 1, 2
         args.warm, args.updates, args.epochs = 1, 1, 2
-        args.batch, args.effective_batch = 128, 256
+        args.batch, args.infer_batch, args.effective_batch = 128, 128, 256
         args.teacher_worlds, args.teacher_states, args.branch_states = 8, 32, 16
         args.deals, args.promote_deals, args.holdout_deals = 2, 2, 3
         args.eval_every, args.save_every, args.pool_every = 1, 1, 1

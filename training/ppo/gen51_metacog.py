@@ -806,19 +806,32 @@ def run(args):
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     torch.manual_seed(51101)
     saved5 = torch.load(args.gen5, map_location='cpu', weights_only=True)
-    if saved5.get('arch') != 'gen5':
-        raise ValueError(f"需要 Gen 5.0 权重 (arch='gen5')，实际收到: {saved5.get('arch')}")
+    in_arch = saved5.get('arch')
+    if in_arch not in ('gen5', 'gen51'):
+        raise ValueError(f"需要 Gen 5.0 或 Gen 5.1 权重 (arch='gen5'/'gen51')，实际收到: {in_arch}")
+    if 'critic' not in saved5:
+        raise ValueError("底座权重缺少 OracleCriticV5 ('critic')，无法执行无偏真值标定")
 
     net = Gen51Flagship().to(device).eval()
-    net.inherit_gen5(saved5['model'])
     ref_net = Gen5Flagship().to(device).eval().requires_grad_(False)
-    ref_net.load_state_dict(saved5['model'])
+    if in_arch == 'gen51':
+        net.load_state_dict(saved5['model'])
+        # 重标模式重置 search_meta 末层偏置，基于新推演对手（如 gen2.5）重新学最准开关边界
+        torch.nn.init.zeros_(net.search_meta[-1].weight)
+        with torch.no_grad():
+            net.search_meta[-1].bias.copy_(torch.tensor([0.0, -2.0, -1.5], device=device))
+        trunk_sd = {k: v for k, v in saved5['model'].items() if not k.startswith('search_meta.')}
+        ref_net.load_state_dict(trunk_sd)
+    else:
+        net.inherit_gen5(saved5['model'])
+        ref_net.load_state_dict(saved5['model'])
     critic = OracleCriticV5().to(device).eval()
     critic.load_state_dict(saved5['critic'])
     base_update = int(saved5.get('update', 0))
+    base_prefix = 'gen51' if in_arch == 'gen51' else 'gen5'
     del saved5
 
-    # 冻结全部 Gen 5.0 主干权重，先跑阶段 A 标定
+    # 冻结全部 Gen 5.0/5.1 主干权重，先跑阶段 A 标定
     for p in net.parameters():
         p.requires_grad_(False)
     for p in net.meta_parameters():
@@ -827,7 +840,16 @@ def run(args):
     opp_policy: OnnxOppPolicy | None = None
     if args.opp_mode == 'nn':
         opp_arg = (args.opp_onnx or '').strip()
-        if opp_arg and opp_arg.lower() != 'self':
+        if opp_arg.lower() == 'auto':
+            g25 = ROOT / 'models' / 'gen2.5' / 'Model_PPO.onnx'
+            opp_path = g25 if g25.is_file() else DEFAULT_OPP_ONNX
+            opp_policy = OnnxOppPolicy(opp_path)
+            print(
+                f'MC 推演对手已自动锁定: {opp_policy.tier} ({opp_policy.onnx_path.name}, '
+                f'{opp_policy.channels}ch, {opp_policy.provider})',
+                flush=True,
+            )
+        elif opp_arg and opp_arg.lower() != 'self':
             opp_path = Path(opp_arg)
             if not opp_path.is_absolute():
                 opp_path = ROOT / opp_path
@@ -901,11 +923,12 @@ def run(args):
         best_path = out / 'best_gen51.pt'
         save_atomic(best_path, dict(
             model=net.state_dict(),
+            critic=critic.state_dict(),
             update=base_update,
             arch='gen51',
             channels=V5_CHANNELS,
             featureVersion=5,
-            baseName=f'gen5-u{base_update}',
+            baseName=f'{base_prefix}-u{base_update}',
             validation=report,
             smoke=args.smoke,
         ))
@@ -923,8 +946,8 @@ def main():
     parser.add_argument(
         '--opp-onnx',
         type=str,
-        default='models/gen2.4/Model_PPO.onnx',
-        help='MC 推演对手 ONNX 路径（默认 models/gen2.4/Model_PPO.onnx，填 self 则改用 Gen 5.0/5.1 自身）',
+        default='auto',
+        help='MC 推演对手 ONNX 路径（auto 优先 models/gen2.5 否则 models/gen2.4，填 self 改用 Gen 5.0/5.1 自身）',
     )
     parser.add_argument('--lr', type=float, default=1.5e-3)
     parser.add_argument('--gain-thr', type=float, default=0.06)

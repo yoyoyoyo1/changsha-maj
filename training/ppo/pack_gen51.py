@@ -92,16 +92,18 @@ def run_live(command):
             raise subprocess.CalledProcessError(proc.returncode, command)
 '''
 
-RUN = '''#@title 单元格 2：冒烟验证 + 启动 Gen 5.1 元认知自适应搜索门控标定（16 信念世界 + gen2.4 对手推演 + CVaR，约 20–30 分钟）
+RUN = '''#@title 单元格 2：一步到位闭环（Gen 5.1 阶段A+B -> Gen 5.1 蒸馏 Gen 2.5 -> Gen 2.5 重标 Gen 5.1 元认知）
 import tempfile
 
-# 1) 端到端冒烟（含 gen2.4 对手校验 + 16 头导出 + Node pureOnnx.ts 对齐校验）
+# 1) 端到端冒烟（依次验证 Gen 5.1 + Gen 2.5 蒸馏 + pureOnnx.ts 校验）
 with tempfile.TemporaryDirectory(dir=work) as smoke:
-    run_live(cmd_base + ["--smoke", "--out", smoke, "--opp-mode", "nn", "--opp-onnx", "models/gen2.4/Model_PPO.onnx"])
+    run_live(cmd_base + ["--smoke", "--out", smoke + "/g51", "--opp-mode", "nn", "--opp-onnx", "models/gen2.4/Model_PPO.onnx"])
+    run_live([sys.executable, "-u", "training/ppo/distill_gen25.py", "--teacher", smoke + "/g51/best_gen51.pt", "--out", smoke + "/g25", "--smoke"])
 
-# 2) 正式执行：阶段 A (4,000 局 16 信念世界 + gen2.4 神经对手标定) -> 阶段 B (高 search_gain >= +0.5 难例反哺 + 256 种子镜像防退化验收 + 2,000 局重标) -> 导出 Gen5.1-return.zip
+# 2) Step 1：用 gen2.4 跑 Gen 5.1 阶段 A+B（产出难例反哺强化后的主干 best_gen51.pt）
+out_stage1 = out / "step1_gen51_with_gen24"
 run_live(cmd_base + [
-    "--out", str(out),
+    "--out", str(out_stage1),
     "--games", "4000",
     "--recal-games", "2000",
     "--chunk-games", "200",
@@ -116,10 +118,43 @@ run_live(cmd_base + [
     "--refine-epochs", "4",
     "--refine-eval-deals", "256",
 ])
-print("Gen 5.1 完成！回传包:", out / "Gen5.1-return.zip")
+
+# 3) Step 2：用强化后的 Gen 5.1 蒸馏极速推演对手 Gen 2.5（~10 万局 V5 对局 + 6×花色等变，约 12–16 分钟）
+out_gen25 = out / "gen25"
+run_live([
+    sys.executable, "-u", "training/ppo/distill_gen25.py",
+    "--teacher", str(out_stage1 / "best_gen51.pt"),
+    "--out", str(out_gen25),
+    "--updates", "30",
+    "--rollout-steps", "100000",
+    "--num-envs", "512",
+    "--env-workers", str(workers_auto),
+    "--eval-deals", "128",
+    "--resume",
+])
+
+# 4) Step 3：固定强化后的 Gen 5.1 主干，用新鲜出炉的 Gen 2.5 重新精准标定 35 KB 元认知开关头（约 10 分钟）
+gen25_onnx = out_gen25 / "models" / "gen2.5" / "Model_PPO.onnx"
+run_live([
+    sys.executable, "-u", "training/ppo/gen51_metacog.py",
+    "--gen5", str(out_stage1 / "best_gen51.pt"),
+    "--out", str(out),
+    "--games", "2400",
+    "--chunk-games", "200",
+    "--states-per-chunk", "320",
+    "--mc-worlds", "16",
+    "--opp-mode", "nn",
+    "--opp-onnx", str(gen25_onnx),
+    "--workers", str(workers_auto),
+    "--epochs", "24",
+    "--no-refine-hard",
+])
+print("全闭环完成！")
+print("  1) Gen 5.1 最终包（已按 Gen 2.5 精准标定）:", out / "Gen5.1-return.zip")
+print("  2) Gen 2.5 推演对手包（解压放 models/gen2.5/）:", out_gen25 / "Gen2.5-return.zip")
 '''
 
-ATTACH_AFTER_GEN5 = '''#@title 单元格 4（可直接挂在 Gen 5.0 后面接力跑）：解压 Gen 5.1 + 16 信念世界 + gen2.4 对手自动标定导出
+ATTACH_AFTER_GEN5 = '''#@title 单元格 4（直接挂在 Gen 5.0 后面接力全闭环）：Gen 5.1 -> 蒸馏 Gen 2.5 -> Gen 2.5 重标 Gen 5.1
 from pathlib import Path
 import hashlib, os, shutil, subprocess, sys, tempfile, zipfile, torch
 
@@ -215,12 +250,8 @@ _g51_env = os.environ.copy()
 _g51_env["PYTHONPATH"] = f"{_g51_work}/training/colab:{_g51_work}/training/ppo"
 _g51_workers = max(4, min(8, (os.cpu_count() or 6) - 2))
 _g51_out = _g51_drive / "changsha-maj" / ("gen51-metacog-" + GEN51_BUNDLE_HASH[:12])
-_g51_cmd = [
-    sys.executable, "-u", "training/ppo/gen51_metacog.py",
-    "--gen5", str(_g51_base),
-    "--opp-mode", "nn",
-    "--opp-onnx", "models/gen2.4/Model_PPO.onnx",
-]
+_g51_step1 = _g51_out / "step1_gen51_with_gen24"
+_g25_out = _g51_out / "gen25"
 
 def _run_g51(command):
     with subprocess.Popen(
@@ -233,34 +264,86 @@ def _run_g51(command):
         if _proc.wait():
             raise subprocess.CalledProcessError(_proc.returncode, command)
 
-print(f"=== 开始接力 Gen 5.1 标定 | workers={_g51_workers} | 推演对手=gen2.4 | 输出={_g51_out} ===")
+print(f"=== 开始接力全闭环 | workers={_g51_workers} | 输出={_g51_out} ===")
+# 0) 快速端到端冒烟（Gen 5.1 + Gen 2.5 双链路 + pureOnnx.ts）
 with tempfile.TemporaryDirectory(dir=_g51_work) as _smoke:
-    _run_g51(_g51_cmd + ["--smoke", "--out", _smoke])
+    _run_g51([
+        sys.executable, "-u", "training/ppo/gen51_metacog.py",
+        "--gen5", str(_g51_base), "--out", _smoke + "/g51",
+        "--opp-mode", "nn", "--opp-onnx", "models/gen2.4/Model_PPO.onnx", "--smoke",
+    ])
+    _run_g51([
+        sys.executable, "-u", "training/ppo/distill_gen25.py",
+        "--teacher", _smoke + "/g51/best_gen51.pt", "--out", _smoke + "/g25", "--smoke",
+    ])
 
-_run_g51(_g51_cmd + [
+# 1) Step 1：Gen 5.1 阶段 A+B（16 信念世界 + gen2.4 对手 + 难例反哺 + 256 种子镜像防退化）
+if not (_g51_step1 / "best_gen51.pt").is_file():
+    _run_g51([
+        sys.executable, "-u", "training/ppo/gen51_metacog.py",
+        "--gen5", str(_g51_base),
+        "--out", str(_g51_step1),
+        "--games", "4000",
+        "--recal-games", "2000",
+        "--chunk-games", "200",
+        "--states-per-chunk", "320",
+        "--mc-worlds", "16",
+        "--opp-mode", "nn",
+        "--opp-onnx", "models/gen2.4/Model_PPO.onnx",
+        "--workers", str(_g51_workers),
+        "--epochs", "24",
+        "--refine-hard",
+        "--hard-gain-thr", "0.50",
+        "--refine-epochs", "4",
+        "--refine-eval-deals", "256",
+    ])
+else:
+    print(f"检测到已完成 Step 1 权重，直接复用: {_g51_step1 / 'best_gen51.pt'}")
+
+# 2) Step 2：用强化后的 Gen 5.1 蒸馏极速推演对手 Gen 2.5（~10 万局 V5 对局 + 6×花色等变）
+_g25_onnx = _g25_out / "models" / "gen2.5" / "Model_PPO.onnx"
+if not _g25_onnx.is_file():
+    _run_g51([
+        sys.executable, "-u", "training/ppo/distill_gen25.py",
+        "--teacher", str(_g51_step1 / "best_gen51.pt"),
+        "--out", str(_g25_out),
+        "--updates", "30",
+        "--rollout-steps", "100000",
+        "--num-envs", "512",
+        "--env-workers", str(_g51_workers),
+        "--eval-deals", "128",
+        "--resume",
+    ])
+else:
+    print(f"检测到已完成 Gen 2.5 ONNX，直接复用: {_g25_onnx}")
+
+# 3) Step 3：固定 Gen 5.1 强化主干，用新鲜出炉的 Gen 2.5 重新精准标定 35 KB 元认知门控头
+_run_g51([
+    sys.executable, "-u", "training/ppo/gen51_metacog.py",
+    "--gen5", str(_g51_step1 / "best_gen51.pt"),
     "--out", str(_g51_out),
-    "--games", "4000",
-    "--recal-games", "2000",
+    "--games", "2400",
     "--chunk-games", "200",
     "--states-per-chunk", "320",
     "--mc-worlds", "16",
+    "--opp-mode", "nn",
+    "--opp-onnx", str(_g25_onnx),
     "--workers", str(_g51_workers),
     "--epochs", "24",
-    "--refine-hard",
-    "--hard-gain-thr", "0.50",
-    "--refine-epochs", "4",
-    "--refine-eval-deals", "256",
+    "--no-refine-hard",
 ])
-print("Gen 5.1 全部完成！回传包位置:", _g51_out / "Gen5.1-return.zip")
+print("=== 全闭环全部完成！请下载两个回传包 ===")
+print("  1) Gen 5.1 旗舰主模型（解压放 models/gen51/）:", _g51_out / "Gen5.1-return.zip")
+print("  2) Gen 2.5 极速 MC 推演对手（解压放 models/gen2.5/）:", _g25_out / "Gen2.5-return.zip")
 '''
 
 
 def build_notebook(digest: str):
-    intro = """# 长沙麻将 Gen 5.1 · 端到端元认知自适应搜索标定（16 信念世界 + gen2.4 推演对手 + CVaR）
-等 Gen 5.0 练完后，将 **Gen5.1-MetaCog-Bundle.zip** 传到云盘根目录，直接运行 2 个单元格即可（约 20–30 分钟）：
-- 全面切换至 **16 信念引导世界采样 (`hand_estimate`) + `models/gen2.4` 神经网推演对手 + `worldQ` CVaR 极端风险融合**，与线上推理 100% 同源对齐；
-- 自动学会 **什么时候自主开启蒙特卡洛（16 / 20 / 24 世界）能赚分、什么时候关掉秒出最省算力**，并带阶段 B 难例反哺 + 256 种子双向镜像防退化回滚保险；
-- 导出单一 16 输出 `Model_PPO.onnx` 并通过本地 `pureOnnx.ts` 校验。"""
+    intro = """# 长沙麻将 Gen 5.1 + Gen 2.5 极速蒙特卡洛闭环（全自动三步）
+等 Gen 5.0 练完后，将 **Gen5.1-MetaCog-Bundle.zip** 传到云盘根目录，直接运行 2 个单元格即可完成全闭环：
+1. **Step 1**：Gen 5.1 阶段 A+B（16 信念引导世界 + `gen2.4` 推演对手 + 难例反哺主干 + 256 种子镜像防退化回滚）；
+2. **Step 2**：用强化后的 **Gen 5.1 蒸馏极速推演对手 Gen 2.5**（`v4_small` 108ch · 2.89MB · 6× 花色等变 · `pureOnnx.ts` 校验）；
+3. **Step 3**：固定主干，用新鲜出炉的 **Gen 2.5** 重标 35 KB `search_meta` 门控头，导出最终 `Gen5.1-return.zip` + `Gen2.5-return.zip`。"""
     cells = [dict(cell_type='markdown', metadata={}, source=intro.splitlines(True), id='overview')]
     for cid, code in [('setup', SETUP.replace('@HASH@', digest)), ('run', RUN)]:
         ast.parse(code)
@@ -285,12 +368,16 @@ def main():
     sources = [Path(p) for p in INCLUDE_FILES if not p.endswith(('train.py', 'export_neural_sl.py'))]
     sources += [
         Path('src/mahjong-core/inference/wasmSimdKernel.ts'),
+        Path('src/mahjong-core/inference/pureOnnxKernel.wasm'),
         Path('models/gen2.4/Model_PPO.onnx'),
         Path('models/gen2.4/model.json'),
     ]
     sources += [
         Path('training/ppo') / fname
-        for fname in ['ppo_train.py', 'gen41_model.py', 'gen5_model.py', 'gen5_export.py', 'gen5_train.py', 'gen51_model.py', 'gen51_metacog.py']
+        for fname in [
+            'ppo_train.py', 'gen41_model.py', 'gen5_model.py', 'gen5_export.py',
+            'gen5_train.py', 'gen51_model.py', 'gen51_metacog.py', 'distill_gen25.py',
+        ]
     ]
     sources += [f for d in INCLUDE_DIRS for f in sorted(Path(d).rglob('*.ts')) if not f.name.endswith('.test.ts')]
 

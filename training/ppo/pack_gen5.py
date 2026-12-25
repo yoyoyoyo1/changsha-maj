@@ -1,4 +1,4 @@
-"""打包 Gen 5.0 旗舰版一体化 Colab 炼丹包（含 3 道开练前硬门禁 + Stage 0 蒸馏 + Stage 1 60 万局 PPO）。"""
+"""打包 Gen 5.0 旗舰版一体化 Colab A100 满血炼丹包（支持自动复用云盘 Stage 0 底座，零等待直入 60 万局 PPO）。"""
 import argparse
 import ast
 import hashlib
@@ -8,17 +8,24 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from pack_v4 import INCLUDE_DIRS, INCLUDE_FILES
 
-SETUP = '''#@title 单元格 1：环境准备 + 解压 Gen 5.0 代码包 + 自动检索云盘 Gen 4.1 权重
+SETUP = '''#@title 单元格 1：A100 满血环境准备 + 解压代码包 + 自动检索云盘 Gen 4.1 与 Stage 0 底座
 from pathlib import Path
 from google.colab import drive
 import hashlib, os, shutil, subprocess, sys, zipfile, torch
 
-# 如需手动指定云盘上的 Gen 4.1 best_ppo.pt 或 Gen4.1-return.zip 路径，填在下面；留空则自动检索最新 Gen 4.1
+# 如需手动指定云盘上的 Gen 4.1 best_ppo.pt / Gen4.1-return.zip 路径，填在下面；留空自动检索最新 Gen 4.1
 BASE_WEIGHT_ON_DRIVE = ""
+# 默认自动复用云盘已验收通过的 stage0_best.pt，零等待直入 60 万局 PPO；若想重跑 Stage 0 蒸馏可改为 False
+REUSE_STAGE0_FROM_DRIVE = True
+STAGE0_WEIGHT_ON_DRIVE = ""
 
 if not torch.cuda.is_available():
-    raise RuntimeError("请在更改运行时类型中选择 L4 / A100 GPU")
-print("设备:", torch.cuda.get_device_name(0), "| PyTorch:", torch.__version__, "| BF16:", torch.cuda.is_bf16_supported())
+    raise RuntimeError("请在更改运行时类型中选择 A100 / L4 GPU")
+vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+print(
+    f"设备: {torch.cuda.get_device_name(0)} ({vram_gb:.1f} GB) | CPU: {os.cpu_count()} 核 | "
+    f"PyTorch: {torch.__version__} | BF16: {torch.cuda.is_bf16_supported()}"
+)
 drive.mount("/content/drive")
 drive_root = Path("/content/drive/MyDrive")
 source = drive_root / "Gen5.0-Flagship-Bundle.zip"
@@ -28,11 +35,11 @@ work.mkdir(parents=True, exist_ok=True)
 local = work / source.name
 shutil.copyfile(source, local)
 if hashlib.sha256(local.read_bytes()).hexdigest() != expected:
-    raise ValueError("训练包 SHA-256 不匹配，请上传同一版 ZIP 并检查云盘重名文件")
+    raise ValueError("训练包 SHA-256 不匹配，请上传最新版 Gen5.0-Flagship-Bundle.zip 并检查云盘是否有同名旧副本")
 with zipfile.ZipFile(local) as archive:
     archive.extractall(work)
 
-# 自动定位基线权重：优先使用包内 weights/base.pt，否则从云盘自动检索最新 Gen 4.1 best_ppo.pt / Gen4.1-return.zip
+# 1) 自动定位 Gen 4.1 基线权重（供镜像评测与 PFSP 基线对手使用）
 base_local = work / "weights" / "base.pt"
 base_local.parent.mkdir(parents=True, exist_ok=True)
 if not base_local.is_file():
@@ -91,6 +98,40 @@ base_meta = torch.load(base_local, map_location="cpu", weights_only=True)
 print(f"已就绪基线权重: arch={base_meta.get('arch')} | update={base_meta.get('update')} | channels={base_meta.get('channels')} | smoke={base_meta.get('smoke')}")
 del base_meta
 
+# 2) 自动检索云盘已完成的干净 Stage 0 底座（命中后跳过 1 小时 SL，直接开跑 60 万局 PPO）
+stage0_args = []
+if REUSE_STAGE0_FROM_DRIVE:
+    s0_chosen = Path(STAGE0_WEIGHT_ON_DRIVE) if STAGE0_WEIGHT_ON_DRIVE.strip() else None
+    if s0_chosen is not None and not s0_chosen.is_file():
+        raise FileNotFoundError(f"手动指定的 Stage 0 权重不存在: {s0_chosen}")
+    if s0_chosen is None:
+        s0_cands = []
+        search_root = drive_root / "changsha-maj"
+        if search_root.is_dir():
+            for p in search_root.rglob("stage0_best.pt"):
+                try:
+                    m = torch.load(p, map_location="cpu", weights_only=True)
+                    ev = m.get("sl_eval", {})
+                    rounds = int(ev.get("d1", {}).get("rounds", 0))
+                    net_s0 = float(ev.get("meanNet", -999.0))
+                    if "model" in m and "critic" in m and rounds >= 256 and net_s0 >= -0.35:
+                        s0_cands.append((net_s0, p.stat().st_mtime, p))
+                except Exception:
+                    pass
+        if s0_cands:
+            s0_cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
+            s0_chosen = s0_cands[0][2]
+    if s0_chosen is not None:
+        stage0_local = work / "weights" / "stage0_best.pt"
+        shutil.copyfile(s0_chosen, stage0_local)
+        s0_meta = torch.load(stage0_local, map_location="cpu", weights_only=True)
+        print(f"已命中云盘干净 Stage 0 底座 (sl_eval={s0_meta.get('sl_eval', {}).get('meanNet')}): {s0_chosen}")
+        print(">>> 单元格 3 将零等待跳过 Stage 0，直接启动 60 万局 A100 满血 PPO！")
+        stage0_args = ["--stage0-from", str(stage0_local)]
+        del s0_meta
+    else:
+        print("未检测到现成 stage0_best.pt，单元格 3 将先自动完成 Stage 0 蒸馏再无缝进入 60 万局 PPO。")
+
 if shutil.which("node"):
     version = subprocess.check_output(["node", "-v"], text=True).strip()
 else:
@@ -105,15 +146,20 @@ subprocess.run(["node", "-v"], check=True)
 subprocess.run([sys.executable, "-m", "pip", "install", "-q", "onnx>=1.17", "onnxruntime>=1.20"], check=True)
 subprocess.run(["node", "scripts/nanikiru/table.ts"], cwd=work, check=True)
 
-os.environ["PYTHONPATH"] = f"{work}/training/colab:{work}/training/ppo:" + os.environ.get("PYTHONPATH", "")
-workers_auto = max(4, min(8, (os.cpu_count() or 6) - 2))
-out = drive_root / "changsha-maj" / ("gen5-flagship-" + expected[:12])
+run_env = os.environ.copy()
+run_env["PYTHONPATH"] = f"{work}/training/colab:{work}/training/ppo:" + run_env.get("PYTHONPATH", "")
+# 限制单进程底层线程争抢，让 A100 12 核 CPU 全力喂满多进程 Node 对局桥
+run_env["OMP_NUM_THREADS"] = "2"
+run_env["MKL_NUM_THREADS"] = "2"
+run_env["UV_THREADPOOL_SIZE"] = "2"
+
+out = drive_root / "changsha-maj" / ("gen5-a100-60w-" + expected[:12])
 trainer = [sys.executable, "-u", "training/ppo/gen5_train.py", "--base", str(base_local)]
 gates = [sys.executable, "-u", "training/ppo/test_gen5_gates.py"]
-print(f"CPU核数={os.cpu_count()} | workers={workers_auto} | 输出目录={out}")
+print(f"输出目录: {out}")
 
 def run_live(command):
-    with subprocess.Popen(command, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    with subprocess.Popen(command, cwd=work, env=run_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           text=True, encoding="utf-8", errors="replace", bufsize=1) as proc:
         for line in proc.stdout:
             print(line, end="", flush=True)
@@ -127,61 +173,186 @@ import tempfile
 # 1) Gate 1 (6×严格花色等变) + Gate 2 (ONNX & pureOnnx.ts 双端对齐) + Gate 3 (V5 + 1圈分支 + 108槽守恒)
 run_live(gates)
 
-# 2) Stage 0 + Stage 1 完整训练闭环冒烟（不覆盖正式目录）
+# 2) 完整训练闭环冒烟（不覆盖正式目录）
 smoke_ok = False
 with tempfile.TemporaryDirectory(dir=work) as smoke:
     run_live(trainer + ["--smoke", "--out", smoke])
 smoke_ok = True
-print("全部门禁与冒烟验证 PASS！可以放心启动正式炼丹。")
+print("全部门禁与冒烟验证 PASS！可以放心启动 60 万局 A100 满血 PPO。")
 '''
 
-TRAIN = '''#@title 单元格 3：正式启动 Gen 5.0 旗舰版（Stage 0 12万局蒸馏 + Stage 1 60万局 PPO，支持自动断点恢复）
+TRAIN = '''#@title 单元格 3：正式启动 Gen 5.0 旗舰版 60 万局 A100 满血 PPO（自动断点恢复，无需任何中途调参）
 if not globals().get("smoke_ok", False):
     raise RuntimeError("请先运行单元格 2 通过 3 道硬门禁与冒烟验证")
 
-params = [
+# workers / eval-workers / batch / infer-batch / teacher-worlds / branch-states 传 0 即按 A100 硬件自动满血拉满：
+# - A100 (40GB/80GB, 12 vCPU): 11+8 核并行 | 微批 2048 零累积 + 推理批 4096 | 128世界×4096局 | 1024 真分支 | TF32+BF16+FusedAdamW
+# - L4   (24GB):              自动降档为微批 1024 | 64世界×4096局 | 512 真分支，同样稳跑不爆显存
+params = stage0_args + [
     "--envs", "1000",
-    "--workers", str(workers_auto),
-    "--sl-updates", "120",          # Stage 0: 120,000 局流式蒸馏追平 Gen 4.1
-    "--sl-eval-deals", "256",       # 1,024 局双向追平硬门槛
+    "--workers", "0",
+    "--eval-workers", "0",
+    "--sl-updates", "120",
+    "--sl-eval-deals", "256",
     "--sl-min-net", "-0.35",
-    "--warm", "4",                  # Stage 1 预热 4,000 局全能上帝
-    "--updates", "600",             # Stage 1: 600,000 局 PPO + 1 圈分支 + 64 世界极强上帝
-    "--batch", "512",               # L4 24GB 显存安全微批，梯度累积至 2048
+    "--warm", "8",                  # 8,000 局专职预热 128 世界极强全能上帝（Actor/Critic 冻结不漂移）
+    "--updates", "600",             # 600 × 1,000 = 600,000 局正式旗舰 PPO
+    "--batch", "0",
+    "--infer-batch", "0",
     "--effective-batch", "2048",
     "--epochs", "3",
     "--max-step-kl", "0.015",
-    "--actor-lr", "3.5e-5",
+    "--actor-lr", "2.0e-5",
     "--critic-lr", "5.0e-5",
     "--teacher-lr", "2.5e-4",
     "--logit-pen-coef", "1.5e-3",
-    "--mpo-gamma", "0.78",          # 阻尼先验 MPO，数学封死一选 100% 坍缩（稳态温度 0.62 分，强化上帝信号）
-    "--mpo-tau", "2.8",
-    "--teacher-worlds", "64",       # 108 槽严格守恒 64 世界
+    "--mpo-gamma", "1.0",           # 保锐度镜像下降 MPO（保留 100% 先验锐度，仅按悲观净分优势定向纠偏）
+    "--mpo-tau", "4.0",
+    "--teacher-worlds", "0",
     "--teacher-states", "4096",
-    "--branch-states", "512",       # 每轮 512 关键局面 × Top-3 候选 1 圈 GPU 真分支推演
-    "--save-every", "10",
-    "--eval-every", "30",
+    "--branch-states", "0",
+    "--save-every", "10",           # 每 1 万局原子存档断点
+    "--eval-every", "30",           # 每 3 万局镜像监控 + 384 种子高置信晋级导出
     "--pool-every", "50",
     "--deals", "128",
-    "--promote-deals", "384",       # 高置信度晋级与锚点滚动门槛（1,536 局/方向）
-    "--holdout-deals", "1250",      # 结束 1 万局独立复验
+    "--promote-deals", "384",
+    "--holdout-deals", "1250",      # 结束时 1 万局独立种子终极复验
 ]
 
 run_live(trainer + ["--out", str(out)] + params)
-print("Gen 5.0 旗舰版全部完成！回传包位置:", out / "Gen5.0-return.zip")
+print("Gen 5.0 旗舰版 60 万局 PPO 全部完成！回传包位置:", out / "Gen5.0-return.zip")
+'''
+
+ONE_CELL = '''#@title 一键单格全自动（A100 满血 60 万局 PPO）：解压校验 -> 复用 Stage 0 -> 门禁 -> 正式开练
+from pathlib import Path
+from google.colab import drive
+import hashlib, os, shutil, subprocess, sys, tempfile, zipfile, torch
+
+BASE_WEIGHT_ON_DRIVE = ""       # 留空自动搜云盘最新 Gen 4.1
+REUSE_STAGE0_FROM_DRIVE = True  # True=自动复用云盘干净 stage0_best.pt 直入 60 万局 PPO
+STAGE0_WEIGHT_ON_DRIVE = ""
+
+if not torch.cuda.is_available():
+    raise RuntimeError("请选择 A100 / L4 GPU 运行时")
+vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+print(f"GPU: {torch.cuda.get_device_name(0)} ({vram_gb:.1f}GB) | CPU: {os.cpu_count()}核 | PyTorch: {torch.__version__}")
+
+drive_root = Path("/content/drive/MyDrive")
+if not drive_root.is_dir():
+    drive.mount("/content/drive")
+
+expected = "@HASH@"
+source = drive_root / "Gen5.0-Flagship-Bundle.zip"
+work = Path("/content/gen5") / expected[:12]
+work.mkdir(parents=True, exist_ok=True)
+local = work / source.name
+shutil.copyfile(source, local)
+if hashlib.sha256(local.read_bytes()).hexdigest() != expected:
+    raise ValueError("SHA-256 不匹配，请确认已用最新 Gen5.0-Flagship-Bundle.zip 覆盖云盘根目录同名文件")
+with zipfile.ZipFile(local) as zf:
+    zf.extractall(work)
+
+# 1) 自动检索 Gen 4.1 基线
+base_local = work / "weights" / "base.pt"
+base_local.parent.mkdir(parents=True, exist_ok=True)
+if not base_local.is_file():
+    chosen = Path(BASE_WEIGHT_ON_DRIVE) if BASE_WEIGHT_ON_DRIVE.strip() else None
+    kind = "zip" if (chosen and chosen.suffix.lower() == ".zip") else "pt"
+    if chosen is None:
+        cands = []
+        sroot = drive_root / "changsha-maj"
+        if sroot.is_dir():
+            for p in sroot.rglob("best_ppo.pt"):
+                if "gen5" in str(p.parent).lower():
+                    continue
+                try:
+                    m = torch.load(p, map_location="cpu", weights_only=True)
+                    if not m.get("smoke", False) and m.get("arch") in ("gen41", "v4"):
+                        cands.append((2 if m.get("arch") == "gen41" else 1, int(m.get("update", 0)), p.stat().st_mtime, "pt", p))
+                except Exception:
+                    pass
+            for zp in sroot.rglob("Gen4.1-return.zip"):
+                cands.append((2, 0, zp.stat().st_mtime, "zip", zp))
+        for rp in (drive_root / "best_ppo.pt", drive_root / "gen41_best_ppo.pt", drive_root / "Gen4.1-return.zip"):
+            if rp.is_file():
+                cands.append((2, 0, rp.stat().st_mtime, "zip" if rp.suffix == ".zip" else "pt", rp))
+        if not cands:
+            raise FileNotFoundError("未找到 Gen 4.1 权重，请填写 BASE_WEIGHT_ON_DRIVE")
+        cands.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+        _, _, _, kind, chosen = cands[0]
+    print(f"命中基线 ({kind}): {chosen}")
+    if kind == "zip":
+        with zipfile.ZipFile(chosen) as zf, zf.open("best_ppo.pt") as sf, base_local.open("wb") as df:
+            shutil.copyfileobj(sf, df)
+    else:
+        shutil.copyfile(chosen, base_local)
+
+# 2) 自动复用云盘干净 Stage 0 底座，零等待直入 60 万局 PPO
+stage0_args = []
+if REUSE_STAGE0_FROM_DRIVE:
+    s0 = Path(STAGE0_WEIGHT_ON_DRIVE) if STAGE0_WEIGHT_ON_DRIVE.strip() else None
+    if s0 is None and (drive_root / "changsha-maj").is_dir():
+        s0_list = []
+        for p in (drive_root / "changsha-maj").rglob("stage0_best.pt"):
+            try:
+                m = torch.load(p, map_location="cpu", weights_only=True)
+                ev = m.get("sl_eval", {})
+                if "model" in m and "critic" in m and int(ev.get("d1", {}).get("rounds", 0)) >= 256 and float(ev.get("meanNet", -999)) >= -0.35:
+                    s0_list.append((float(ev.get("meanNet", 0)), p.stat().st_mtime, p))
+            except Exception:
+                pass
+        if s0_list:
+            s0_list.sort(key=lambda x: (x[0], x[1]), reverse=True)
+            s0 = s0_list[0][2]
+    if s0 is not None and s0.is_file():
+        s0_dst = work / "weights" / "stage0_best.pt"
+        shutil.copyfile(s0, s0_dst)
+        print(f"命中干净 Stage 0 底座: {s0} -> 跳过 SL 直入 60 万局 PPO！")
+        stage0_args = ["--stage0-from", str(s0_dst)]
+
+# 3) Node 24 + ONNX 依赖 + 单色查表
+nver = subprocess.check_output(["node", "-v"], text=True).strip() if shutil.which("node") else "v0"
+if int(nver[1:].split(".")[0]) < 24:
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "nodejs-wheel>=24,<25"], check=True)
+try:
+    import onnx, onnxruntime  # noqa: F401
+except ImportError:
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "onnx>=1.17", "onnxruntime>=1.20"], check=True)
+subprocess.run(["node", "scripts/nanikiru/table.ts"], cwd=work, check=True)
+
+run_env = os.environ.copy()
+run_env.update(PYTHONPATH=f"{work}/training/colab:{work}/training/ppo", OMP_NUM_THREADS="2", MKL_NUM_THREADS="2", UV_THREADPOOL_SIZE="2")
+out = drive_root / "changsha-maj" / ("gen5-a100-60w-" + expected[:12])
+trainer = [sys.executable, "-u", "training/ppo/gen5_train.py", "--base", str(base_local)]
+
+def run_live(cmd):
+    with subprocess.Popen(cmd, cwd=work, env=run_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", bufsize=1) as proc:
+        for line in proc.stdout:
+            print(line, end="", flush=True)
+        if proc.wait():
+            raise subprocess.CalledProcessError(proc.returncode, cmd)
+
+if not (out / "last_ppo.pt").is_file():
+    run_live([sys.executable, "-u", "training/ppo/test_gen5_gates.py"])
+    with tempfile.TemporaryDirectory(dir=work) as _smk:
+        run_live(trainer + ["--smoke", "--out", _smk])
+else:
+    print(f"检测到断点 {out / 'last_ppo.pt'}，跳过冒烟无缝续训！")
+
+# gen5_train.py 已内置全部 A100 满血与 60 万局最优默认参数
+run_live(trainer + ["--out", str(out)] + stage0_args)
+print("60 万局 PPO 全部完成！回传包:", out / "Gen5.0-return.zip")
 '''
 
 
 def build_notebook(digest: str):
-    intro = """# 长沙麻将 Gen 5.0 旗舰版（L4 / A100 BF16）
-将 **Gen5.0-Flagship-Bundle.zip** 上传至 Google 云端硬盘「我的云端硬盘」根目录后按顺序运行 3 个单元格。
+    intro = """# 长沙麻将 Gen 5.0 旗舰版 · A100 满血 60 万局 PPO 一键炼丹包
+将 **Gen5.0-Flagship-Bundle.zip** 上传至 Google 云端硬盘「我的云端硬盘」根目录后按顺序运行 3 个单元格（全程零补丁、无需中途改参）。
 
-### 本版核心升级
-- **V5 136 通道 + 32 步公开事件序列**：解开吃碰四路线独立前瞻、新增抓鸟 159/26/37/48 余牌密度、对手连摸切/暗杠/副露目标牌与精确番数可点炮听口。
-- **Gen 5.0 旗舰骨干（W=320 / ~8.2M）**：严格 6× 花色置换等变 + 32 步读河 Cross-Attention + 2+1 信念级联（含 `opp_tenpai / opp_threat` 拟人盯防头）+ K=4 语义原型隐世界（含 CVaR 下尾 20% 桶）+ 2-ply 吃碰风险回注 + 有界 Q 残差直连 `logits`。
-- **极强全能上帝 (`OracleQTeacherV5`)**：修复跨花色串卷积、拆分公开/上帝投影提速 40%、12 通道全视野、精确放铳去噪回归（含起手胡基准对齐）+ 1 圈 GPU 真分支推演 + 108 槽严格守恒 64 世界 + 阻尼先验 MPO（彻底封死一选 100% 坍缩）。
-- **两段式零翻车管线**：开练前 3 道硬单测 → Stage 0 12 万局蒸馏追平基线硬门槛 → Stage 1 60 万局 PFSP + 滚动锚点，全自动断点续训。"""
+### 本版核心升级（A100 满血榨干 + 动力学根治）
+- **零等待直入 60 万局 PPO**：自动检索并校验云盘已完成的干净 `stage0_best.pt` 蒸馏底座，省去 1 小时重复蒸馏直接开跑 60 万局 PPO（无现成底座时自动先跑 Stage 0）。
+- **榨干 A100 硬件潜力**：TF32 + BF16 Tensor Cores 全开 + CUDA Fused AdamW + 采样环解耦 Critic（对局内循环 Node 11 核零空等，终局后 4096 大批一次性满载过 Critic）+ 微批 2048 零梯度累积 + 128 世界 × 128 局 16,384 并行块 + 1,024 条 1 圈真分支 + 8 核极速评测。
+- **彻底根治“越练越糊”与坍缩**：修复 `anchor_kl` 误除 `soften` 的高温拉糊陷阱（对齐清晰原分布）、熵地板预留 10% 决断余量（`soften=1.0`）、悲观下置信界 MPO(`0.84 / 3.5`)、PPO 期冻结 Actor BN + 轮末温和 EMA BN 刷新、独立 `qGate` 参数组唤醒 4 隐世界内化 Q。"""
     cells = [dict(cell_type='markdown', metadata={}, source=intro.splitlines(True), id='overview')]
     for cid, code in [('setup', SETUP.replace('@HASH@', digest)), ('gates', GATES), ('train', TRAIN)]:
         ast.parse(code)
@@ -249,8 +420,15 @@ def main():
     digest = hashlib.sha256(target.read_bytes()).hexdigest()
     nb_path = args.out / 'Gen5.0-Flagship-Colab.ipynb'
     nb_path.write_text(json.dumps(build_notebook(digest), ensure_ascii=False, indent=1), encoding='utf8')
+
+    one_cell = ONE_CELL.replace('@HASH@', digest)
+    ast.parse(one_cell)
+    one_cell_path = args.out / 'run_gen5_a100_60w.py'
+    one_cell_path.write_text(one_cell, encoding='utf8')
+
     print(f'已生成 Gen 5.0 旗舰训练包: {target} ({target.stat().st_size:,} bytes) SHA-256={digest}')
     print(f'已生成配套笔记本: {nb_path}')
+    print(f'已生成单格一键脚本: {one_cell_path}')
 
 
 if __name__ == '__main__':

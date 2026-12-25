@@ -804,20 +804,33 @@ def logit_excess_penalty(logits, mask, discard_thr=4.0, call_thr=3.0):
     return pen
 
 
-def entropy_loss_with_floor(logits, mask, reference, soften, discard_floor=0.18, call_floor=0.20):
-    """滚动锚点时带固定熵地板，防止目标熵随多代滚动逐步塌陷到 100% 尖峰。"""
+def entropy_loss_with_floor(
+    logits,
+    mask,
+    reference,
+    soften=1.0,
+    discard_floor=0.18,
+    call_floor=0.22,
+    ref_margin=0.92,
+):
+    """逐局面保持参考锐度（确定性强的手牌绝不强行摊平），仅在整批均值低于底线时才兜底防 100% 尖峰坍缩。"""
     logp, p = masked_log_probs(logits, mask)
     scale = mask.sum(1).clamp_min(2).log()
     h = -(logp * p).sum(1) / scale
-    ref_logp, ref_p = masked_log_probs(reference.detach() / soften, mask)
+    ref_logp, ref_p = masked_log_probs(reference.detach() / max(float(soften), 1e-3), mask)
     ref_h = -(ref_logp * ref_p).sum(1) / scale
     ref_kl = ((ref_logp - logp.clamp_min(-30.0)) * ref_p).sum(1)
     losses, metrics = [], []
     for rows, floor in zip(entropy_groups(mask), (discard_floor, call_floor)):
-        target = torch.maximum(ref_h, torch.full_like(ref_h, floor))
+        # 逐局面目标仅取 0.92 * ref_h，绝不对高确定性清晰手牌硬夹到 0.20！
+        target = ref_h * ref_margin
         gap = (target - h).clamp_min(0.0)
-        losses.append(average(gap.square() + gap.detach() * ref_kl, rows))
-        metrics.extend([average(h, rows), average(target, rows), average((p.amax(1) >= 0.995).float(), rows)])
+        per_state_loss = average(gap.square() + gap.detach() * ref_kl, rows)
+        # 批均值兜底地板：仅当全批平均熵掉破 floor (0.18 / 0.22) 时才生效
+        h_mean = average(h, rows)
+        floor_gap = (floor - h_mean).clamp_min(0.0)
+        losses.append(per_state_loss + 2.0 * floor_gap.square())
+        metrics.extend([h_mean, average(target, rows), average((p.amax(1) >= 0.995).float(), rows)])
     return sum(losses), metrics
 
 
@@ -1124,13 +1137,14 @@ def generate_multiworld_targets_v5(
     actor: Gen5Flagship,
     teacher: OracleQTeacherV5,
     data: dict,
-    max_states: int = 2048,
-    worlds: int = 64,
-    mpo_gamma: float = 0.75,
-    mpo_tau: float = 6.0,
-    batch_size: int = 512,
+    max_states: int = 4096,
+    worlds: int = 128,
+    mpo_gamma: float = 1.0,
+    mpo_tau: float = 4.0,
+    batch_size: int = 2048,
+    precomputed: dict | None = None,
 ):
-    """108 槽严格守恒 64 世界边际化 + 4 语义情景桶蒸馏 + 阻尼先验 MPO 防 100% 坍缩。"""
+    """108 槽严格守恒 128 世界边际化 + 悲观不确定度惩罚 MPO + 4 语义情景桶蒸馏（A100 大块并行）。"""
     actor.eval()
     teacher.eval()
     device = data['obs'].device
@@ -1138,37 +1152,48 @@ def generate_multiworld_targets_v5(
     use_amp = device.type == 'cuda'
     amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
 
-    actor_p_list, top1_list, max_risk_list = [], [], []
-    hand_p_list, wait_p_list, risk_p_list, tenpai_p_list, threat_p_list = [], [], [], [], []
+    if precomputed is not None:
+        actor_p_all = precomputed['actor_p']
+        top1_p = actor_p_all.amax(dim=1)
+        hand_p_all = precomputed['hand_p']
+        wait_p_all = precomputed['wait_p']
+        risk_p_all = precomputed['risk_p']
+        tenpai_p_all = precomputed['tenpai_p']
+        threat_p_all = precomputed['threat_p']
+        legal_27_all = torch.maximum(data['mask'][:, :27], data['mask'][:, 27:54]) > 0.5
+        max_hand_risk = torch.where(legal_27_all, risk_p_all, torch.zeros_like(risk_p_all)).amax(dim=1)
+    else:
+        actor_p_list, top1_list, max_risk_list = [], [], []
+        hand_p_list, wait_p_list, risk_p_list, tenpai_p_list, threat_p_list = [], [], [], [], []
 
-    for s0 in range(0, size, batch_size):
-        sl = slice(s0, min(size, s0 + batch_size))
-        bx, be, bm = data['obs'][sl], data['events'][sl], data['mask'][sl]
-        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-            out = actor.all_heads(bx, be, bm)
-        logits, _, _, _, h_log, w_log, _, r_log, _, _, tp_log, th_log, _, _, _ = out
-        _, p = masked_log_probs(logits.float(), bm)
-        actor_p_list.append(p)
-        top1_list.append(p.amax(dim=1))
+        for s0 in range(0, size, batch_size):
+            sl = slice(s0, min(size, s0 + batch_size))
+            bx, be, bm = data['obs'][sl], data['events'][sl], data['mask'][sl]
+            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                out = actor.all_heads(bx, be, bm)
+            logits, _, _, _, h_log, w_log, _, r_log, _, _, tp_log, th_log, _, _, _ = out
+            _, p = masked_log_probs(logits.float(), bm)
+            actor_p_list.append(p)
+            top1_list.append(p.amax(dim=1))
 
-        rp = r_log.float().sigmoid()
-        legal_27 = torch.maximum(bm[:, :27], bm[:, 27:54]) > 0.5
-        max_risk_list.append(torch.where(legal_27, rp, torch.zeros_like(rp)).amax(dim=1))
+            rp = r_log.float().sigmoid()
+            legal_27 = torch.maximum(bm[:, :27], bm[:, 27:54]) > 0.5
+            max_risk_list.append(torch.where(legal_27, rp, torch.zeros_like(rp)).amax(dim=1))
 
-        hand_p_list.append(h_log.float().sigmoid())
-        wait_p_list.append(torch.sigmoid(w_log.float() - math.log(8.0)))
-        risk_p_list.append(rp)
-        tenpai_p_list.append(tp_log.float().sigmoid())
-        threat_p_list.append(th_log.float().sigmoid())
+            hand_p_list.append(h_log.float().sigmoid())
+            wait_p_list.append(torch.sigmoid(w_log.float() - math.log(8.0)))
+            risk_p_list.append(rp)
+            tenpai_p_list.append(tp_log.float().sigmoid())
+            threat_p_list.append(th_log.float().sigmoid())
 
-    actor_p_all = torch.cat(actor_p_list)
-    top1_p = torch.cat(top1_list)
-    max_hand_risk = torch.cat(max_risk_list)
-    hand_p_all = torch.cat(hand_p_list)
-    wait_p_all = torch.cat(wait_p_list)
-    risk_p_all = torch.cat(risk_p_list)
-    tenpai_p_all = torch.cat(tenpai_p_list)
-    threat_p_all = torch.cat(threat_p_list)
+        actor_p_all = torch.cat(actor_p_list)
+        top1_p = torch.cat(top1_list)
+        max_hand_risk = torch.cat(max_risk_list)
+        hand_p_all = torch.cat(hand_p_list)
+        wait_p_all = torch.cat(wait_p_list)
+        risk_p_all = torch.cat(risk_p_list)
+        tenpai_p_all = torch.cat(tenpai_p_list)
+        threat_p_all = torch.cat(threat_p_list)
 
     mask_all = data['mask']
     eligible = (mask_all.sum(1) > 1) & (mask_all[:, 167] == 0)
@@ -1203,7 +1228,13 @@ def generate_multiworld_targets_v5(
         )
         return 0, 0.0, actor_p_all
 
-    chunk_k = max(16, 4096 // max(1, worlds))
+    vram_gb = (
+        torch.cuda.get_device_properties(device).total_memory / (1024 ** 3)
+        if device.type == 'cuda'
+        else 0.0
+    )
+    pair_budget = 16384 if vram_gb >= 38.0 else 6144
+    chunk_k = max(16, pair_budget // max(1, worlds))
     for s0 in range(0, idx.numel(), chunk_k):
         sub = idx[s0:s0 + chunk_k]
         c = sub.numel()
@@ -1218,7 +1249,7 @@ def generate_multiworld_targets_v5(
             threat_p_all[sub], risk_p_all[sub], worlds=worlds,
         )
 
-        # 公开投影只算 1 次，展开 64 世界仅过轻量的上帝侧
+        # 公开投影只算 1 次，展开 128 世界仅过轻量的上帝侧
         with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
             pub_god, e_pub, adv_pub = teacher.encode_public(obs_c, ev_c)
             pg_rep = pub_god[:, None].expand(c, worlds, pub_god.shape[1], 27).reshape(c * worlds, pub_god.shape[1], 27)
@@ -1240,12 +1271,14 @@ def generate_multiworld_targets_v5(
         mean_std = (q_std * legal_f).sum(dim=1) / legal_f.sum(dim=1).clamp_min(1.0)
         trust = (1.0 / (1.0 + 0.16 * mean_std)).clamp(0.25, 1.0)
 
-        # 阻尼先验 MPO：log pi_target = gamma * log pi_actor + clip(Q_bar - V_pi, -6, 6) / tau
-        # 稳态等效温度 T_eq = (1 - gamma) * tau = 1.5 分，数学上杜绝 100% 尖峰坍缩且压制垃圾动作
-        v_pi = (ap_c * q_bar).sum(dim=1, keepdim=True)
-        adv_bar = (q_bar - v_pi).clamp(-6.0, 6.0)
+        # 零拉糊保锐度镜像下降 MPO：保留原先验 log_prior (gamma=1.0)，仅按悲观净分优势做有界定向纠偏 [-1.0, +1.0]
+        # 当上帝认同学生动作时 adv_bar==0 -> target_p===actor_p (kd===0)，彻底根治 0.84*log_prior 每轮强缩 logit 爆炸！
+        q_pess = q_bar - 0.10 * q_std
+        v_pi = (ap_c * q_pess).sum(dim=1, keepdim=True)
+        adv_bar = (q_pess - v_pi).clamp(-5.0, 5.0)
         log_prior = ap_c.clamp_min(1e-7).log()
-        mpo_logits = mpo_gamma * log_prior + adv_bar / max(mpo_tau, 0.5)
+        adv_delta = (adv_bar / max(mpo_tau, 1.0)).clamp(-1.0, 1.0)
+        mpo_logits = mpo_gamma * log_prior + adv_delta
         _, target_p = masked_log_probs(mpo_logits, mask_c)
 
         # 4 语义原型世界桶监督（桶 0/1/2 按真实情景发生占比，桶 3 为最差 20% CVaR 极端防守情景）
@@ -1378,10 +1411,10 @@ def auxiliary_v5(outputs, b):
         + 0.20 * threat_loss
         + 0.035 * opp_loss
         + 0.05 * plan_loss
-        + 0.22 * paired
-        + 0.12 * world_q_loss
-        + 0.06 * router_kl
-        + 0.15 * branch_l2
+        + 0.08 * paired
+        + 0.04 * world_q_loss
+        + 0.03 * router_kl
+        + 0.06 * branch_l2
     )
     original = 0.12 * two_hot_value_loss(bins.float(), score) + 0.35 * hand_loss + 0.12 * wait_loss
     return main + original, kd, [q_loss, risk_loss, tenpai_loss, threat_loss, opp_loss, plan_loss, paired, kd, world_q_loss]
@@ -1433,7 +1466,9 @@ def optimize_ppo_batch_v5(
     logits = outputs[0].float()
     aux, kd, extra = auxiliary_v5(outputs, b)
     reference = b['reference'] if not warm else logits.detach()
-    ent, ent_metrics = entropy_loss_with_floor(logits, mask, reference, soften, discard_floor=0.18, call_floor=0.20)
+    ent, ent_metrics = entropy_loss_with_floor(
+        logits, mask, reference, soften, discard_floor=0.18, call_floor=0.22, ref_margin=0.92,
+    )
     l_pen = logit_excess_penalty(logits, mask, discard_thr=4.0, call_thr=3.0)
     if warm:
         return aux + logit_pen_coef * l_pen, ent_metrics + extra + [logits.new_zeros(())] * 5 + [l_pen]
@@ -1447,9 +1482,10 @@ def optimize_ppo_batch_v5(
     important = (b['post'] > 0) | (mask[:, 162:166].sum(1) > 0)
     policy = -average(clipped, free.float() * (1.0 + 0.25 * important.float()))
 
-    ref_soft, ref_p = masked_log_probs(reference / soften, mask)
+    # 关键修复：锚点 KL 必须对齐原始清晰 reference（绝不除 soften），防止把好策略持续蒸馏成高温犹豫策略
+    ref_raw, ref_p = masked_log_probs(reference, mask)
     current, _ = masked_log_probs(logits, mask)
-    kl = average(((ref_soft - current.clamp_min(-30.0)) * ref_p).sum(1), free)
+    kl = average(((ref_raw - current.clamp_min(-30.0)) * ref_p).sum(1), free)
 
     with torch.autocast(device_type='cuda', dtype=torch.bfloat16, enabled=use_bf16):
         value, bins = critic.forward_dist(x, ev, b['oracle'])
