@@ -24,6 +24,7 @@ import type {
   ClientPlayerView,
   FightEvent,
   FightMoveId,
+  LastActionAnim,
   RoomStateSnapshot,
   TauntId,
   TileBackStyle,
@@ -54,6 +55,7 @@ import {
 } from './icons';
 
 interface GameHudProps {
+  gangAction: LastActionAnim | null;
   room: RoomStateSnapshot;
   myUserId: string;
   labels: ProjectedLabel[];
@@ -533,6 +535,7 @@ const SeatNameplate: React.FC<{
 };
 
 export const GameHud: React.FC<GameHudProps> = ({
+  gangAction,
   room,
   labels,
   handActionBottomPx = null,
@@ -635,6 +638,11 @@ export const GameHud: React.FC<GameHudProps> = ({
     else if (room.lastDiscard) setDiscard(room.lastDiscard);
   }, [room.lastDiscard?.id, room.phase, showDiscardPreview]);
 
+  // 开骰落河紧跟在 gang 之后，已在同一提示展示，不要在提示结束后再次闪现。
+  useEffect(() => {
+    if (gangAction && discard && (discard.id <= gangAction.id || discard.dice)) setDiscard(null);
+  }, [gangAction, discard]);
+
   useEffect(() => {
     if (!discard) return;
     // 1.45 秒一闪而过看不清，留到 3.5 秒；下一张牌打出时会直接替换
@@ -658,7 +666,7 @@ export const GameHud: React.FC<GameHudProps> = ({
       setVisibleAnimId((cur) => (cur === id ? null : cur));
     }, isDiceCallout ? 2900 : 1950);
     return () => clearTimeout(timer);
-  }, [room.lastAnim?.id, room.lastAnim?.label, room.lastAnim?.type, room.lastAnim?.dice, room.phase]);
+  }, [room.lastAnim?.id, room.lastAnim?.label, room.lastAnim?.type, Boolean(room.lastAnim?.dice), room.phase]);
 
   const myPlayer = room.viewerRole === 'player' ? room.players[room.viewerSeat] : null;
   const isMyDiscardTurn =
@@ -670,6 +678,12 @@ export const GameHud: React.FC<GameHudProps> = ({
   const hasKaiShaiReveal = Boolean(
     isMyDiscardTurn && myPlayer?.gangRevealTiles && myPlayer.gangRevealTiles.length > 0,
   );
+
+  // 开骰不能胡时服务端会立即落河并推进摸牌，独立事件保留本次亮牌，重连时以快照恢复。
+  const liveGang = room.lastAnim?.type === 'gang' ? room.lastAnim : null;
+  const gang = gangAction ?? (liveGang && (liveGang.id === visibleAnimId || hasKaiShaiReveal) ? liveGang : null);
+  const gangPlayer = gang && room.players[gang.seat];
+  const revealed = hasKaiShaiReveal ? myPlayer!.gangRevealTiles! : gang?.gangTiles ?? [];
 
   // 听牌辅助：14 张自由出牌阶段枚举全部「打哪张可听牌」，13 张/锁听阶段计算当前听口
   const { currentTingList, discardTingOptions, discardTingMap } = useMemo(() => {
@@ -888,30 +902,6 @@ export const GameHud: React.FC<GameHudProps> = ({
         durationSec={room.turnDurationSec}
         clockOffsetMs={serverClockOffsetMs}
       />
-
-      {/* 可选出牌大图提示 */}
-      {discard && room.phase === 'playing' && (
-        <div
-          key={discard.id}
-          role="status"
-          className="th-panel th-animate-callout pointer-events-none fixed left-1/2 top-16 z-30 flex -translate-x-1/2 items-center gap-3 rounded-xl px-3.5 py-2 max-sm:top-24"
-        >
-          <CatAvatar cat={room.players[discard.seat].catConfig} size={32} />
-          <div className="text-xs leading-snug">
-            <div className="font-bold text-[#e6c474]">{room.players[discard.seat].catConfig.name}</div>
-            <div className="font-semibold text-[#fff5e2]">
-              {discard.dice
-                ? `开骰 ${discard.dice.join('+')} · 亮 ${discard.tiles.length} 张`
-                : `打出 ${tileLabel(discard.tile)}`}
-            </div>
-          </div>
-          <div className="flex items-end gap-1">
-            {discard.tiles.map((tile, i) => (
-              <MahjongTile key={i} code={tile} size="md" backStyle={tileBackStyle} />
-            ))}
-          </div>
-        </div>
-      )}
 
       {/* ==================== 顶部极简悬浮条（按 16:9 视高比例自适配，兼顾 QHD / 21:9 / 390×844 竖屏） ==================== */}
       <div className="pointer-events-none mx-auto flex w-full max-w-[177.78vh] items-start justify-between gap-2 px-3 pt-2 max-sm:gap-1 max-sm:px-2 max-sm:pt-1.5 [@media(max-height:520px)]:px-2 [@media(max-height:520px)]:pt-1">
@@ -1303,34 +1293,61 @@ export const GameHud: React.FC<GameHudProps> = ({
               );
             })}
 
-          {room.viewerRole === 'player' && hasKaiShaiReveal && (
-            <div className="th-panel th-animate-callout pointer-events-auto flex flex-wrap items-center justify-center gap-3 rounded-xl border-[#e4c26b]/80 px-4 py-2">
-              <div className="text-left text-xs leading-tight">
-                <div className="font-display text-sm font-bold text-[#f2cf78]">
-                  开骰 {room.dice[0]} + {room.dice[1]} · 亮出 {myPlayer!.gangRevealTiles!.length} 张
-                </div>
-                <div className="text-[11px] text-[#d5c1a3]">过胡后将进入锁听状态</div>
+          {gang && gangPlayer && (
+            <div
+              key={gang.id}
+              role="status"
+              className="th-panel th-animate-callout flex max-w-full flex-wrap items-center justify-center gap-2 rounded-xl border-[#e4c26b]/80 px-3 py-1.5 text-xs max-sm:px-2"
+            >
+              <div className="leading-snug">
+                <div className="max-w-36 truncate font-bold text-[#f2cf78]">{gangPlayer.catConfig.name}</div>
+                <div>{gang.label?.split(' · ')[0] ?? '杠'}{gang.tile != null && ` · ${tileLabel(gang.tile)}`}</div>
               </div>
-              <div className="flex items-end gap-2 pt-1.5 pr-1">
-                {myPlayer!.gangRevealTiles!.map((tile, idx) => {
-                  const isWinTile =
-                    room.mySelfActions?.canHu && room.mySelfActions.gangHuTile === tile;
+              <MahjongTile code={gang.tile} faceDown={gang.tile == null} size="xs" backStyle={tileBackStyle} />
+              <div className="border-l border-[#e4c26b]/40 pl-2 text-[#f5dfa6]">
+                {gang.dice ? `开骰 ${gang.dice.join('+')}` : '补张'}
+                {gang.dice && !revealed.length && ' · 未亮牌'}
+                {hasKaiShaiReveal && <div className="text-[11px] text-[#d5c1a3]">过胡后锁听</div>}
+              </div>
+              <div className="flex items-end gap-1.5">
+                {revealed.map((tile, idx) => {
+                  const hit = hasKaiShaiReveal && room.mySelfActions?.gangHuTile === tile;
                   return (
-                    <MahjongTile
-                      key={`${tile}_${idx}`}
-                      code={tile}
-                      size="sm"
-                      backStyle={tileBackStyle}
-                      highlighted={Boolean(isWinTile)}
-                      badge={isWinTile ? '胡' : undefined}
-                      badgeTone="red"
-                    />
+                    <div key={idx} className="flex flex-col items-center gap-0.5 text-[11px]">
+                      <MahjongTile code={tile} size="xs" backStyle={tileBackStyle}
+                        highlighted={hit} badge={hit ? '胡' : undefined} badgeTone="red" />
+                      <span className={hit ? 'font-bold text-[#ffcb64]' : undefined}>{tileLabel(tile)}</span>
+                    </div>
                   );
                 })}
+                {!gang.dice && !revealed.length && <MahjongTile faceDown size="xs" backStyle={tileBackStyle} />}
               </div>
             </div>
           )}
 
+          {/* 可选出牌大图提示 */}
+          {discard && (!gang || (!discard.dice && discard.id > gang.id)) && (
+            <div
+              key={discard.id}
+              role="status"
+              className="th-panel th-animate-callout pointer-events-none flex max-w-full flex-wrap items-center justify-center gap-3 rounded-xl px-3.5 py-2"
+            >
+              <CatAvatar cat={room.players[discard.seat].catConfig} size={32} />
+              <div className="text-xs leading-snug">
+                <div className="font-bold text-[#e6c474]">{room.players[discard.seat].catConfig.name}</div>
+                <div className="font-semibold text-[#fff5e2]">
+                  {discard.dice
+                    ? `开骰 ${discard.dice.join('+')} · ${discard.tiles.map(tileLabel).join('、')}`
+                    : `打出 ${tileLabel(discard.tile)}`}
+                </div>
+              </div>
+              <div className="flex items-end gap-1">
+                {discard.tiles.map((tile, i) => (
+                  <MahjongTile key={i} code={tile} size="md" backStyle={tileBackStyle} />
+                ))}
+              </div>
+            </div>
+          )}
           {room.viewerRole === 'player' &&
             !hasKaiShaiReveal &&
             isMyDiscardTurn &&
@@ -1350,7 +1367,7 @@ export const GameHud: React.FC<GameHudProps> = ({
       {/* ==================== 动作横幅 / 打架格挡 / 打架轮盘 / 嘲讽菜单 ==================== */}
       <div className="pointer-events-none relative flex-1">
         {room.lastAnim?.label &&
-          room.lastAnim.type !== 'discard' &&
+          room.lastAnim.type !== 'discard' && room.lastAnim.type !== 'gang' &&
           visibleAnimId === room.lastAnim.id &&
           !hasKaiShaiReveal && (
             <div

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { sortTiles } from '../shared/mahjongRules';
+import { sortTiles, tileLabel } from '../shared/mahjongRules';
 import { CatAvatar } from './CatAvatar';
 import { MahjongBirdTile, MahjongHandSummary, MahjongTile } from './MahjongTile';
 import type {
@@ -341,41 +341,6 @@ export const SettlementModal: React.FC<SettlementModalProps> = ({
             </div>
           )}
 
-          {!showMatchView && hasGangReveal && (
-            <div className="flex flex-wrap items-center gap-2.5 rounded-lg border border-[#c9a45c]/35 bg-[#23150d] px-3 py-1.5">
-              <div className="text-right text-[11px] leading-tight">
-                <div className="font-bold text-[#f0cf80]">
-                  {st.winSource === 'gang_pao' ? '开骰明弃' : '开骰亮牌'}
-                  {st.gangRevealSeat !== null && st.gangRevealSeat !== undefined
-                    ? ` · ${snapshots[st.gangRevealSeat]?.catConfig.name}`
-                    : ''}
-                </div>
-                {st.dice && (
-                  <div className="mt-0.5 flex items-center justify-end gap-1">
-                    <MiniDieSvg value={st.dice[0]} />
-                    <MiniDieSvg value={st.dice[1]} />
-                  </div>
-                )}
-              </div>
-              <div className="flex items-end gap-1.5 pt-1.5 pr-1">
-                {st.gangRevealTiles!.map((code, idx) => {
-                  const hitWin = st.wins.some((w) => w.winningTile === code);
-                  return (
-                    <MahjongTile
-                      key={`${code}_${idx}`}
-                      code={code}
-                      size="xs"
-                      backStyle={backStyle}
-                      highlighted={hitWin}
-                      badge={hitWin ? '胡' : undefined}
-                      badgeTone="red"
-                    />
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
           {!showMatchView && !hasGangReveal && isHaiDiRound && st.seaTile !== null && st.seaTile !== undefined && (
             <div className="flex items-center gap-2.5 rounded-lg border border-[#c9a45c]/45 bg-[#26160e] px-3 py-1.5">
               <div className="text-right text-[11px] leading-tight">
@@ -398,6 +363,112 @@ export const SettlementModal: React.FC<SettlementModalProps> = ({
 
         {/* 主体区域：终局时默认展示整场输赢总榜，也可一键切看末局牌型 */}
         <div className="teahouse-scroll flex-1 space-y-2 overflow-y-auto px-4 py-2.5 sm:px-5 [@media(max-height:760px)]:space-y-1.5 [@media(max-height:760px)]:py-1.5">
+          {hasGangReveal && (
+            <div className="flex flex-wrap items-center gap-2.5 rounded-lg border border-[#c9a45c]/35 bg-[#23150d] px-3 py-1.5">
+              <div className="text-right text-[11px] leading-tight">
+                <div className="font-bold text-[#f0cf80]">
+                  {st.winSource === 'gang_pao' ? '开骰明弃' : '开骰亮牌'}
+                  {st.gangRevealSeat !== null && st.gangRevealSeat !== undefined
+                    ? ` · ${snapshots[st.gangRevealSeat]?.catConfig.name}`
+                    : ''}
+                </div>
+                {st.dice && (
+                  <div className="mt-0.5 flex items-center justify-end gap-1">
+                    <MiniDieSvg value={st.dice[0]} />
+                    <MiniDieSvg value={st.dice[1]} />
+                  </div>
+                )}
+              </div>
+              <div className="flex items-end gap-1.5 pt-1.5 pr-1">
+                {st.gangRevealTiles!.map((code, idx) => {
+                  const hitWin = st.wins.some((w) => w.winningTile === code);
+                  return (
+                    <div key={idx} className="flex flex-col items-center gap-0.5 text-[11px]">
+                      <MahjongTile code={code} size="xs" backStyle={backStyle}
+                        highlighted={hitWin} badge={hitWin ? '胡' : undefined} badgeTone="red" />
+                      <span>{tileLabel(code)}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* 抓鸟和开骰结果在总榜与单局明细中共用 */}
+          {winsWithBirds.length > 0 && (
+            <div className="space-y-2 rounded-lg border border-[#5d4229]/75 bg-[#150d08] px-3.5 py-2.5">
+              {winsWithBirds.map((win) => {
+                const winSnap = snapshots[win.winnerSeat];
+                const breakdown = buildPayoutBreakdown(win, st.loserSeat, snapshots);
+                const isSeaDoubleBird =
+                  win.birds.length === 1 && win.birds[0].times === 2 && isHaiDiRound;
+
+                return (
+                  <div
+                    key={win.winnerSeat}
+                    className="flex flex-col gap-2 border-b border-[#3a2618] pb-2 last:border-b-0 last:pb-0 lg:flex-row lg:items-center lg:justify-between"
+                  >
+                    <div className="space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className="font-display font-bold text-[#ecc977]">
+                          {showMatchView && '末局 · '}{isSeaDoubleBird ? '海底抓鸟开奖' : '抓鸟开奖'}
+                        </span>
+                        {st.wins.length > 1 && winSnap && (
+                          <span className="text-[#d6c2a2]">
+                            · 赢家 {winSnap.catConfig.name}（{win.fanNames.map(displayFan).join('/')}）
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-start gap-2">
+                        {win.birds.map((bird, bi) => {
+                          const hit =
+                            bird.targetSeat === win.winnerSeat ||
+                            st.loserSeat === null ||
+                            bird.targetSeat === st.loserSeat;
+                          const targetName =
+                            bird.targetSeat === win.winnerSeat
+                              ? '赢家'
+                              : snapshots[bird.targetSeat]?.catConfig.name ?? `座位${bird.targetSeat + 1}`;
+                          return (
+                            <MahjongBirdTile
+                              key={`${bird.tile}_${bi}`}
+                              bird={bird}
+                              winnerSeat={win.winnerSeat}
+                              targetName={targetName}
+                              hit={hit}
+                              isHaiDiBird={isSeaDoubleBird}
+                              backStyle={backStyle}
+                            />
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* 得分明细表 */}
+                    <div className="min-w-[240px] shrink-0 rounded-lg border border-[#3e2a1c] bg-[#1e130c] px-3 py-1.5 text-[11px]">
+                      <div className="mb-1 flex items-center justify-between font-semibold text-[#c9b18d]">
+                        <span>得分明细（基础 {win.basePoints} 分）</span>
+                        <span className="font-num font-bold text-[#72cf97]">
+                          +{win.scoreDeltas[win.winnerSeat]}分
+                        </span>
+                      </div>
+                      <div className="space-y-0.5">
+                        {breakdown.map((row) => (
+                          <div key={row.seat} className="flex items-center justify-between gap-3">
+                            <span className="text-[#d7c4a5]">
+                              {row.relLabel}（{row.name}）
+                            </span>
+                            <span className="font-num text-[#f0d8a5]">{row.formula}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
           {showMatchView && matchSummary ? (
             <div className="space-y-3">
               {/* 四家整场输赢总榜 */}
@@ -751,80 +822,6 @@ export const SettlementModal: React.FC<SettlementModalProps> = ({
             })}
           </div>
 
-          {/* 抓鸟开奖与逐家算分明细（紧凑横向并排，1080p 无需滚动一屏尽收眼底！） */}
-          {winsWithBirds.length > 0 && (
-            <div className="space-y-2 rounded-lg border border-[#5d4229]/75 bg-[#150d08] px-3.5 py-2.5">
-              {winsWithBirds.map((win) => {
-                const winSnap = snapshots[win.winnerSeat];
-                const breakdown = buildPayoutBreakdown(win, st.loserSeat, snapshots);
-                const isSeaDoubleBird =
-                  win.birds.length === 1 && win.birds[0].times === 2 && isHaiDiRound;
-
-                return (
-                  <div
-                    key={win.winnerSeat}
-                    className="flex flex-col gap-2 border-b border-[#3a2618] pb-2 last:border-b-0 last:pb-0 lg:flex-row lg:items-center lg:justify-between"
-                  >
-                    <div className="space-y-1.5">
-                      <div className="flex flex-wrap items-center gap-2 text-xs">
-                        <span className="font-display font-bold text-[#ecc977]">
-                          {isSeaDoubleBird ? '海底抓鸟开奖' : '抓鸟开奖'}
-                        </span>
-                        {st.wins.length > 1 && winSnap && (
-                          <span className="text-[#d6c2a2]">
-                            · 赢家 {winSnap.catConfig.name}（{win.fanNames.map(displayFan).join('/')}）
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex flex-wrap items-start gap-2">
-                        {win.birds.map((bird, bi) => {
-                          const hit =
-                            bird.targetSeat === win.winnerSeat ||
-                            st.loserSeat === null ||
-                            bird.targetSeat === st.loserSeat;
-                          const targetName =
-                            bird.targetSeat === win.winnerSeat
-                              ? '赢家'
-                              : snapshots[bird.targetSeat]?.catConfig.name ?? `座位${bird.targetSeat + 1}`;
-                          return (
-                            <MahjongBirdTile
-                              key={`${bird.tile}_${bi}`}
-                              bird={bird}
-                              winnerSeat={win.winnerSeat}
-                              targetName={targetName}
-                              hit={hit}
-                              isHaiDiBird={isSeaDoubleBird}
-                              backStyle={backStyle}
-                            />
-                          );
-                        })}
-                      </div>
-                    </div>
-
-                    {/* 得分明细表 */}
-                    <div className="min-w-[240px] shrink-0 rounded-lg border border-[#3e2a1c] bg-[#1e130c] px-3 py-1.5 text-[11px]">
-                      <div className="mb-1 flex items-center justify-between font-semibold text-[#c9b18d]">
-                        <span>得分明细（基础 {win.basePoints} 分）</span>
-                        <span className="font-num font-bold text-[#72cf97]">
-                          +{win.scoreDeltas[win.winnerSeat]}分
-                        </span>
-                      </div>
-                      <div className="space-y-0.5">
-                        {breakdown.map((row) => (
-                          <div key={row.seat} className="flex items-center justify-between gap-3">
-                            <span className="text-[#d7c4a5]">
-                              {row.relLabel}（{row.name}）
-                            </span>
-                            <span className="font-num text-[#f0d8a5]">{row.formula}</span>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
             </>
           )}
         </div>

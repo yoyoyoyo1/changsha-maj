@@ -52,6 +52,14 @@
     --th-dur-modal: 250ms;
   }
 
+  button, a, select, input {
+    touch-action: manipulation;
+  }
+
+  button:enabled:active {
+    filter: brightness(1.15);
+  }
+
   html,
   body,
   #root {

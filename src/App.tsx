@@ -81,6 +81,14 @@ import {
   X,
 } from './components/icons';
 
+function ModalLoading() {
+  return (
+    <div role="status" className="fixed inset-0 z-50 grid place-items-center bg-black/50">
+      <span className="th-pill rounded-lg px-4 py-2 text-sm text-[#f5dca2]">正在加载…</span>
+    </div>
+  );
+}
+
 export default function App() {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
@@ -120,6 +128,7 @@ export default function App() {
     DEFAULT_AI_PROFILE,
   ]);
   const [joinCodeInput, setJoinCodeInput] = useState('');
+  const [joining, setJoining] = useState<'solo' | 'friends' | 'watch' | 'sit' | 'peek' | null>(null);
   const [lobbyError, setLobbyError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -138,6 +147,16 @@ export default function App() {
 
   // 对局状态
   const [roomState, setRoomState] = useState<RoomStateSnapshot | null>(null);
+  // 无人能胡的杠牌会立即落河，不能依赖下一帧快照的 lastAnim。
+  const [gangAction, setGangAction] = useState<LastActionAnim | null>(null);
+  useEffect(() => {
+    if (!gangAction) return;
+    const timer = window.setTimeout(() => setGangAction(null), 3500);
+    return () => window.clearTimeout(timer);
+  }, [gangAction]);
+  useEffect(() => {
+    setGangAction(null);
+  }, [roomState?.roomCode, roomState?.roundNumber, roomState?.phase, roomState?.viewerSeat]);
   const [labels, setLabels] = useState<ProjectedLabel[]>([]);
   const [handActionBottomPx, setHandActionBottomPx] = useState<number | null>(null);
   const [handTileAnchors, setHandTileAnchors] = useState<ProjectedHandTileAnchor[]>([]);
@@ -364,6 +383,16 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sendWs]);
 
+  const backgroundCovered = showWorkshop || showSettingsModal || showPaipuModal ||
+    !!inviteModalTab || showPauseModal || roomState?.phase === 'round_end';
+  useEffect(() => {
+    sceneRef.current?.setBackgroundCovered(backgroundCovered);
+  }, [backgroundCovered]);
+
+  useEffect(() => {
+    sceneRef.current?.setTitleCat(user?.catConfig);
+  }, [user?.catConfig]);
+
   const wsPingRef = useRef<number | null>(null);
   const wsReconnectRef = useRef<number | null>(null);
   const activeSessionRef = useRef<{ roomCode: string; asSpectator: boolean } | null>(null);
@@ -412,6 +441,7 @@ export default function App() {
 
       ws.onclose = (ev) => {
         if (wsRef.current !== ws) return;
+        setJoining(null);
         if (wsPingRef.current) {
           clearInterval(wsPingRef.current);
           wsPingRef.current = null;
@@ -443,11 +473,13 @@ export default function App() {
         if (ws !== wsRef.current) return;
         if (type === 'game:action') {
           const action = msg.action as LastActionAnim;
+          if (action.type === 'gang') setGangAction(action);
           voiceManager.play(action);
           if ((action.type === 'gang' || action.type === 'qishou') && action.dice) {
             sceneRef.current?.rollGangDice(action.dice, action.seat, action.type === 'qishou', action.id);
           }
         } else if (type === 'room:state') {
+          setJoining(null);
           if (typeof msg.serverTime === 'number') {
             setServerClockOffsetMs(msg.serverTime - Date.now());
           }
@@ -508,6 +540,7 @@ export default function App() {
               : null,
           );
         } else if (type === 'error') {
+          setJoining(null);
           inFlightRef.current = null;
           setLobbyError(String(msg.message ?? '房间连接错误'));
         }
@@ -760,9 +793,12 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showPauseModal, showWorkshop, showPaipuModal, inviteModalTab, showSettingsModal, fightTarget, incomingFight, sendWs]);
+  }, [showPauseModal, showWorkshop, showPaipuModal, inviteModalTab, showSettingsModal, fightTarget, incomingFight,
+    sendWs, joining, quickKamoMode, quickTotalRounds, quickAIProfile, quickSeatAIProfiles]);
 
   const handleStartSinglePlayer = async () => {
+    if (joining) return;
+    setJoining('solo');
     setLobbyError(null);
     teahouseAudio.playDiceShuffle();
     try {
@@ -778,11 +814,14 @@ export default function App() {
       });
       connectAndJoinRoom(res.roomCode, false);
     } catch (err) {
+      setJoining(null);
       setLobbyError(err instanceof Error ? err.message : '开启单人牌局失败');
     }
   };
 
   const handleStartWatchAIMatch = async () => {
+    if (joining) return;
+    setJoining('watch');
     setLobbyError(null);
     updateSettings({ cameraPreset: 'spectator_follow' });
     teahouseAudio.playDiceShuffle();
@@ -800,11 +839,14 @@ export default function App() {
       });
       connectAndJoinRoom(res.roomCode, true);
     } catch (err) {
+      setJoining(null);
       setLobbyError(err instanceof Error ? err.message : '开启围观局失败');
     }
   };
 
   const handleCreateMultiplayerRoom = async () => {
+    if (joining) return;
+    setJoining('friends');
     setLobbyError(null);
     try {
       const res = await api.createRoom({
@@ -820,11 +862,13 @@ export default function App() {
       });
       connectAndJoinRoom(res.roomCode, false);
     } catch (err) {
+      setJoining(null);
       setLobbyError(err instanceof Error ? err.message : '创建联机房间失败');
     }
   };
 
   const handleJoinByCode = async (asSpectator: boolean) => {
+    if (joining) return;
     const code = joinCodeInput.trim().toUpperCase();
     if (code.length < 4) {
       setLobbyError('请输入 6 位房间号');
@@ -832,14 +876,17 @@ export default function App() {
     }
     setLobbyError(null);
     try {
+      setJoining(asSpectator ? 'peek' : 'sit');
       await api.getRoomSummary(code);
       connectAndJoinRoom(code, asSpectator);
     } catch (err) {
+      setJoining(null);
       setLobbyError(err instanceof Error ? err.message : '房间不存在或已解散');
     }
   };
 
   const handleLeaveRoom = () => {
+    setJoining(null);
     activeSessionRef.current = null;
     if (wsReconnectRef.current) {
       clearTimeout(wsReconnectRef.current);
@@ -917,7 +964,7 @@ export default function App() {
   const isInTitle = !roomState;
 
   return (
-    <div className="relative h-screen w-screen overflow-hidden bg-[#140d09] text-[#f6efe2]">
+    <div className="relative h-dvh w-screen overflow-hidden bg-[#140d09] text-[#f6efe2]">
       {/* 全屏 3D 岳麓茶馆实时场景 */}
       <div ref={canvasMountRef} data-testid="teahouse-canvas" className="fixed inset-0 z-0 h-full w-full" />
 
@@ -935,14 +982,14 @@ export default function App() {
 
       {/* ==================== 岳麓茶馆大厅（标题靠左上留白给 3D 茶馆与四猫） ==================== */}
       {isInTitle && (
-        <div className="pointer-events-none fixed inset-0 z-10 flex flex-col justify-between p-4 md:p-6">
+        <div className="pointer-events-none fixed inset-0 z-10 flex flex-col gap-2 p-3 sm:p-4 md:p-6 [@media(max-height:500px)]:p-2">
           {/* 顶部栏：左上精致岳麓茶馆牌匾 + 右上克制功能图标 */}
-          <div className="flex items-start justify-between gap-4">
-            <div className="pointer-events-auto space-y-2.5">
+          <div className="flex shrink-0 items-start justify-between gap-2">
+            <div className="pointer-events-auto min-w-0 space-y-2.5">
               {/* 中式漆金品牌牌匾（锚定左上，不遮挡茶桌与四猫） */}
               <svg
                 viewBox="0 0 420 124"
-                className="w-[260px] sm:w-[320px] drop-shadow-[0_10px_24px_rgba(0,0,0,0.75)]"
+                className={`w-[260px] max-w-full sm:w-[320px] drop-shadow-[0_10px_24px_rgba(0,0,0,0.75)] ${user ? 'max-sm:hidden [@media(max-height:560px)]:hidden' : ''}`}
                 role="img"
                 aria-label="岳麓茶馆 · 3D 长沙麻将"
               >
@@ -1015,8 +1062,10 @@ export default function App() {
 
               {/* 已登录茶客名片（紧凑展示头像、战绩与猫咪工坊入口） */}
               {user && (
-                <div className="th-panel inline-flex flex-wrap items-center gap-3 rounded-xl px-3.5 py-2.5 text-xs">
-                  <CatAvatar cat={user.catConfig} size={38} highlight />
+                <div className="th-panel flex w-fit max-w-full flex-wrap items-center gap-2 rounded-xl p-2 text-xs sm:gap-3 sm:px-3.5 sm:py-2.5">
+                  <button type="button" title="更换头像" aria-label="更换头像" className="cursor-pointer rounded-full" onClick={() => setShowWorkshop(true)}>
+                    <CatAvatar cat={user.catConfig} size={38} highlight />
+                  </button>
                   <div>
                     <div className="flex items-center gap-1.5 font-display text-sm font-bold text-[#fff3dd]">
                       <span>{user.catConfig.name}</span>
@@ -1060,7 +1109,7 @@ export default function App() {
             </div>
 
             {/* 右上极简图标栏（次要功能收纳于设置与图标） */}
-            <div className="pointer-events-auto flex items-center gap-1.5">
+            <div className="pointer-events-auto flex shrink-0 items-center gap-1.5 max-sm:grid max-sm:grid-cols-2">
               <button
                 type="button"
                 onClick={() => setShowSettingsModal(true)}
@@ -1120,8 +1169,8 @@ export default function App() {
           </div>
 
           {/* 右下 / 右中主操作区：让茶馆牌桌居中通透呈现 */}
-          <div className="flex flex-1 items-center justify-end">
-            <div className="th-title-actions pointer-events-auto max-h-[calc(100dvh-130px)] w-full max-w-[390px] overflow-y-auto teahouse-scroll">
+          <div className="flex min-h-0 flex-1 items-center justify-end">
+            <div className="th-title-actions pointer-events-auto max-h-full w-full max-w-[390px] overflow-y-auto overscroll-contain rounded-xl teahouse-scroll">
               <TitlePanel loggedIn={!!user} onCollapse={(collapsed) => sceneRef.current?.setTitleOverview(collapsed)}>
               {!authChecked ? (
                 <div className="p-6 text-center text-sm text-[#cbb38e]">
@@ -1142,30 +1191,33 @@ export default function App() {
                   <button
                     type="button"
                     data-start="true"
+                    disabled={!!joining}
                     onClick={handleStartSinglePlayer}
                     className="th-btn-primary mb-3 flex w-full items-center justify-center gap-2 rounded-lg py-3 font-display text-base font-bold"
                   >
                     <Play className="h-5 w-5" />
-                    快速开局（单人战三猫）
+                    {joining === 'solo' ? '正在开局…' : '快速开局（单人战三猫）'}
                   </button>
 
                   {/* 联机开房 & 侧后围观 */}
                   <div className="mb-3.5 grid grid-cols-2 gap-2">
                     <button
                       type="button"
+                      disabled={!!joining}
                       onClick={handleCreateMultiplayerRoom}
                       className="th-btn-secondary inline-flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-bold"
                     >
                       <Users className="h-4 w-4 text-[#dfc070]" />
-                      创建好友包厢
+                      {joining === 'friends' ? '正在开房…' : '创建好友包厢'}
                     </button>
                     <button
                       type="button"
+                      disabled={!!joining}
                       onClick={handleStartWatchAIMatch}
                       className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#6cb294]/45 bg-[#172c23] py-2 text-xs font-bold text-[#c6f2de] transition-colors hover:bg-[#213e31]"
                     >
                       <Eye className="h-4 w-4" />
-                      围观猫局
+                      {joining === 'watch' ? '正在开局…' : '围观猫局'}
                     </button>
                   </div>
 
@@ -1346,21 +1398,23 @@ export default function App() {
                         value={joinCodeInput}
                         onChange={(e) => setJoinCodeInput(e.target.value.toUpperCase())}
                         placeholder="如 YL8826"
-                        className="font-num flex-1 rounded-lg border border-[#5e422a] bg-[#130b07] px-3 py-1.5 text-sm uppercase tracking-widest text-[#ffe29e] placeholder-[#735c45] focus:border-[#e0b85e] focus:outline-none"
+                        className="font-num min-w-0 flex-1 rounded-lg border border-[#5e422a] bg-[#130b07] px-3 py-1.5 text-sm uppercase tracking-widest text-[#ffe29e] placeholder-[#735c45] focus:border-[#e0b85e] focus:outline-none"
                       />
                       <button
                         type="button"
+                        disabled={!!joining}
                         onClick={() => handleJoinByCode(false)}
                         className="th-btn-secondary rounded-lg px-3 py-1.5 text-xs font-bold whitespace-nowrap"
                       >
-                        入座
+                        {joining === 'sit' ? '入座中…' : '入座'}
                       </button>
                       <button
                         type="button"
+                        disabled={!!joining}
                         onClick={() => handleJoinByCode(true)}
                         className="rounded-lg border border-[#5b9b81]/45 bg-[#193026] px-3 py-1.5 text-xs font-bold text-[#bfeeda] hover:bg-[#244436] whitespace-nowrap"
                       >
-                        围观
+                        {joining === 'peek' ? '连接中…' : '围观'}
                       </button>
                     </div>
                   </div>
@@ -1380,7 +1434,7 @@ export default function App() {
           </div>
 
           {/* 底部极简提示（仅登录后显示，登录前保持画面纯粹） */}
-          <div className="flex justify-center">
+          <div className="hidden shrink-0 justify-center sm:flex [@media(max-height:560px)]:hidden">
             {user && (
               <div className="th-pill rounded-md px-3.5 py-1 text-[11px] text-[#cbb697]">
                 轻点手牌选牌 · 再点出牌 · 悬停牌河查看高清牌面 · 点击对手猫咪可发起茶馆互动
@@ -1411,6 +1465,7 @@ export default function App() {
         <GameHud
           room={roomState}
           myUserId={user.id}
+          gangAction={roomState.phase === 'playing' ? gangAction : null}
           labels={labels}
           handActionBottomPx={handActionBottomPx}
           handTileAnchors={handTileAnchors}
@@ -1456,7 +1511,7 @@ export default function App() {
 
       {/* ==================== 真实麻将牌型结算弹窗 ==================== */}
       {roomState && roomState.phase === 'round_end' && user && (
-        <Suspense fallback={null}>
+        <Suspense fallback={<ModalLoading />}>
           <SettlementModal
             room={roomState}
             myUserId={user.id}
@@ -1564,7 +1619,7 @@ export default function App() {
 
       {/* ==================== 统一游戏设置弹窗 ==================== */}
       {showSettingsModal && (
-        <Suspense fallback={null}>
+        <Suspense fallback={<ModalLoading />}>
           <SettingsModal
             settings={settings}
             isSpectator={roomState?.viewerRole === 'spectator'}
@@ -1576,7 +1631,7 @@ export default function App() {
 
       {/* ==================== 3D 猫咪白模与涂装工坊 ==================== */}
       {showWorkshop && user && (
-        <Suspense fallback={null}>
+        <Suspense fallback={<ModalLoading />}>
           <CatWorkshopModal
             initialConfig={user.catConfig}
             onSave={handleSaveCat}
@@ -1587,7 +1642,7 @@ export default function App() {
 
       {/* ==================== 我的牌谱历史复盘弹窗 ==================== */}
       {showPaipuModal && user && (
-        <Suspense fallback={null}>
+        <Suspense fallback={<ModalLoading />}>
           <PaipuModal
             backStyle={settings.tileBackStyle}
             onClose={() => setShowPaipuModal(false)}
@@ -1597,7 +1652,7 @@ export default function App() {
 
       {/* ==================== 注册码与账号管理 ==================== */}
       {inviteModalTab && user && (
-        <Suspense fallback={null}>
+        <Suspense fallback={<ModalLoading />}>
           <InviteCodeModal
             isAdmin={Boolean(user.isAdmin)}
             initialTab={inviteModalTab}

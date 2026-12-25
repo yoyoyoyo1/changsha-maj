@@ -376,7 +376,7 @@ export const MahjongBirdTile: React.FC<{
       </div>
       <div className="leading-tight">
         <div className={`text-[11px] font-bold ${hit ? 'text-[#f8e4b0]' : 'text-[#a38e73]'}`}>
-          {isHaiDiBird ? '海底双鸟' : tileLabel(bird.tile)}
+          {tileLabel(bird.tile)}{isHaiDiBird && ' · 海底双鸟'}
         </div>
         <div className="text-[10px] text-[#cbb697] whitespace-nowrap">
           {relLabel} · {targetName}

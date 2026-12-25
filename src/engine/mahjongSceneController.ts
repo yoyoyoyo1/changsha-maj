@@ -183,6 +183,8 @@ export class MahjongSceneController {
   private flyingTiles: FlyingTileAnim[] = [];
 
   private titleOverview = false;
+  private titleCat?: CatConfig;
+  private backgroundCovered = false;
   private mode: 'title' | 'game' = 'title';
   private cameraPreset: CameraPreset = 'classic';
   private tileBackStyle: TileBackStyle = 'jade';
@@ -515,7 +517,7 @@ export class MahjongSceneController {
     const demoBreeds: CatConfig[] = [
       createDefaultCatConfig('maine_coon', '缅因大掌柜'),
       createDefaultCatConfig('ragdoll', '花花掌柜'),
-      createDefaultCatConfig('siamese', '暹罗墨墨'),
+      this.titleCat ?? createDefaultCatConfig('siamese', '暹罗墨墨'),
       createDefaultCatConfig('american_shorthair', '黑猫警长'),
     ];
     for (let i = 0; i < 4; i++) {
@@ -532,6 +534,7 @@ export class MahjongSceneController {
   private ensureSeatRig(localSeat: number, config: CatConfig): CatRig {
     const fp = this.configFingerprint(config);
     if (this.seatRigs[localSeat] && this.seatRigFingerprints[localSeat] === fp) {
+      this.seatRigs[localSeat]!.setAvatar(config.avatar);
       this.seatRigs[localSeat]!.config = config;
       return this.seatRigs[localSeat]!;
     }
@@ -629,6 +632,16 @@ export class MahjongSceneController {
         this.choreographer.startTaunt(`seat:${localSeat}`, 'cheer_confetti', rig.root.position);
       }
     }
+  }
+
+  setTitleCat(config?: CatConfig): void {
+    // 保留无贴纸时的原大厅阵容，上传后在远端正面座位展示自己的猫。
+    this.titleCat = config?.avatar ? config : undefined;
+    if (this.mode === 'title') this.setupTitleDisplayCats();
+  }
+
+  setBackgroundCovered(covered: boolean): void {
+    this.backgroundCovered = covered;
   }
 
   setTitleOverview(collapsed: boolean): void {
@@ -928,6 +941,9 @@ export class MahjongSceneController {
         this.scene.add(rig.root);
         existing.rig = rig;
         existing.fingerprint = fp;
+      } else {
+        existing.rig.setAvatar(sp.catConfig.avatar);
+        existing.rig.config = sp.catConfig;
       }
       if (sp.jumping && existing.jumpY <= 0.01 && sp.id !== this.myUserId) {
         existing.jumpVy = 4.2;
@@ -1955,9 +1971,9 @@ export class MahjongSceneController {
       this.perfWindowMaxMs = 0;
       return;
     }
-    if (this.isSoftwareRenderer && now - this.lastRenderTime < 85) {
-      return;
-    }
+    // 大厅限制到约 30 FPS，弹窗下只保留低频背景动画，给交互和工坊预览留出渲染时间。
+    const minInterval = this.backgroundCovered ? 100 : this.isSoftwareRenderer ? 85 : this.mode === 'title' ? 32 : 0;
+    if (now - this.lastRenderTime < minInterval) return;
     this.lastRenderTime = now;
 
     const rawDtMs = now - this.lastFrameTime;

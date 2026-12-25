@@ -1197,7 +1197,15 @@ export class RoomManager {
       timestamp: Date.now(),
     };
     // 出牌后可能立即摸牌，单独推送公开动作，避免快照合并漏报或泄露暗牌。
-    if (type !== 'draw') this.broadcastEvent(room, { type: 'game:action', action: room.lastAnim });
+    if (type === 'gang') {
+      for (const [uid, client] of room.clients) {
+        if (client.ws.readyState !== 1) continue;
+        const action = this.visibleAnim(room, this.viewerForUser(room, uid).canSeeHand);
+        client.ws.send(JSON.stringify({ type: 'game:action', action }));
+      }
+    } else if (type !== 'draw') {
+      this.broadcastEvent(room, { type: 'game:action', action: room.lastAnim });
+    }
   }
 
   /** 按实体牌归属核验牌数，含未落河的开骰牌和唯一一张被抢的加杠牌。 */
@@ -2295,7 +2303,7 @@ export class RoomManager {
       label,
     });
     this.setAnim(room, 'gang', seatIdx, fromSeat, gangTile, label, {
-      gangTiles: seat.gangRevealTiles, dice, wallSlots: draw.pickedSlots,
+      gangTiles: draw.tiles, dice, wallSlots: draw.pickedSlots,
     });
 
     // 无可胡牌立即落河，零张仍锁定并顺延。可胡时才停下来询问。
@@ -3325,24 +3333,40 @@ export class RoomManager {
 
   // ==================== SNAPSHOT BUILDING & BROADCASTING ====================
 
+  private viewerForUser(room: InternalRoom, userId: string) {
+    const player = room.seats.find((s) => s.userId === userId);
+    const spectator = room.spectators.get(userId);
+    const viewerRole: 'player' | 'spectator' = player ? 'player' : 'spectator';
+    const viewerSeat = player?.seatIndex ?? normalizeWatchedSeat(spectator?.watchedSeat ?? 0);
+    const canSeeHand = (targetSeat: number) => Boolean(player || spectator) && shouldRevealSeatHand({
+      phase: room.phase,
+      viewerRole,
+      viewerSeat,
+      targetSeat,
+      spectatorCanPeek: room.settings.spectatorCanPeek,
+      isWatchAIOnly: room.isWatchAIOnly,
+    });
+    return { viewerRole, viewerSeat, canSeeHand };
+  }
+
+  /** 事件和快照须保持一致。开骰亮牌公开，普通补张与暗杠牌码遵循手牌可见性。 */
+  private visibleAnim(room: InternalRoom, canSeeHand: (seat: number) => boolean): LastActionAnim | null {
+    const action = room.lastAnim;
+    if (!action || (action.type !== 'draw' && action.type !== 'gang') || canSeeHand(action.seat)) return action;
+    if (action.type === 'draw') return { ...action, tile: undefined };
+    const concealed = room.seats[action.seat].melds.some(m => m.type === 'an_gang' && m.tiles[0] === action.tile);
+    return {
+      ...action,
+      tile: concealed ? undefined : action.tile,
+      gangTiles: action.dice ? action.gangTiles : undefined,
+    };
+  }
+
   /** 快照只公开墙牌槽号，过滤其他玩家的暗牌和已提交的响应。 */
   buildSnapshotForUser(room: InternalRoom, userId: string): RoomStateSnapshot {
-    const playerSeatObj = room.seats.find((s) => s.userId === userId);
-    const viewerRole: 'player' | 'spectator' = playerSeatObj ? 'player' : 'spectator';
-    const specObj = room.spectators.get(userId);
-    const viewerSeat = playerSeatObj
-      ? playerSeatObj.seatIndex
-      : normalizeWatchedSeat(specObj?.watchedSeat ?? 0);
-
+    const { viewerRole, viewerSeat, canSeeHand } = this.viewerForUser(room, userId);
     const players: ClientPlayerView[] = room.seats.map((s) => {
-      const reveal = Boolean(playerSeatObj || specObj) && shouldRevealSeatHand({
-        phase: room.phase,
-        viewerRole,
-        viewerSeat,
-        targetSeat: s.seatIndex,
-        spectatorCanPeek: room.settings.spectatorCanPeek,
-        isWatchAIOnly: room.isWatchAIOnly,
-      });
+      const reveal = canSeeHand(s.seatIndex);
       return {
         seatIndex: s.seatIndex,
         userId: s.userId,
@@ -3416,8 +3440,7 @@ export class RoomManager {
       mySelfActions,
       myQishouTypes,
       lastDiscard: room.lastDiscard,
-      lastAnim: room.lastAnim?.type === 'draw' && !players[room.lastAnim.seat].hand
-        ? { ...room.lastAnim, tile: undefined } : room.lastAnim,
+      lastAnim: this.visibleAnim(room, canSeeHand),
       settlement: room.phase === 'round_end' ? room.settlement : null,
     };
   }

@@ -1,3 +1,4 @@
+import { isCatAvatar } from './avatar.ts';
 import type { CatBreedId, CatColorPalette, CatConfig, CatPaintStroke, CatPattern } from './types.ts';
 
 export type CoreColorKey = 'body' | 'accent' | 'eyes' | 'outfitPrimary';
@@ -486,6 +487,7 @@ export function normalizeCatConfig(input: unknown, fallbackName = '岳麓橘座'
   }
 
   return resolveCatAppearance({
+    ...(isCatAvatar(obj.avatar) ? { avatar: obj.avatar } : {}),
     name,
     breed,
     pattern,

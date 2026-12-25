@@ -533,7 +533,14 @@ export function getTileFaceDataUrl(code: TileCode): string {
   const safeCode = Math.max(0, Math.min(26, Math.floor(code)));
   const cached = faceDataUrlCache.get(safeCode);
   if (cached) return cached;
-  const url = renderTileFaceCanvas(safeCode).toDataURL('image/png');
+  // HUD 最大牌宽 70 CSS px，只编码缩略图，避免首次结算同步编码数十张 4x 大图。
+  const preview = document.createElement('canvas');
+  preview.width = LOGICAL_W;
+  preview.height = LOGICAL_H;
+  const ctx = preview.getContext('2d')!;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(renderTileFaceCanvas(safeCode), 0, 0, LOGICAL_W, LOGICAL_H);
+  const url = preview.toDataURL('image/png');
   faceDataUrlCache.set(safeCode, url);
   return url;
 }
