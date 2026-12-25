@@ -1,3 +1,4 @@
+import type { SeatEmotion } from './catEmotion.ts';
 export type Suit = 'wan' | 'tiao' | 'tong';
 
 // 0..8 = 1-9万, 9..17 = 1-9条, 18..26 = 1-9筒
@@ -75,10 +76,11 @@ export type FightMoveId =
   | 'throw_mouse'
   | 'tea_splash'
   | 'dust_brawl'
-  | 'paper_ball';
+  | 'paper_ball'
+  | 'dog_bark';
 
 /** 服务器接受的全部互动招式（校验客户端消息用） */
-export const FIGHT_MOVE_IDS: readonly FightMoveId[] = ['table_punch', 'throw_mouse', 'tea_splash', 'dust_brawl', 'paper_ball'];
+export const FIGHT_MOVE_IDS: readonly FightMoveId[] = ['table_punch', 'throw_mouse', 'tea_splash', 'dust_brawl', 'paper_ball', 'dog_bark'];
 
 export type TauntId =
   | 'wiggle_butt'
@@ -562,6 +564,8 @@ export interface ClientPlayerView {
   isKaiShaiLocked: boolean;
   mustDiscardDrawnTile: boolean;
   gangRevealTiles?: TileCode[];
+  /** 猫的情绪（恐惧/犹豫/心情 0–100），由模型每巡换算，所有人可见；还没算过时为空 */
+  emotion?: SeatEmotion;
 }
 
 export interface RoomStateSnapshot {
@@ -607,6 +611,8 @@ export interface FightEvent {
   resolvedAt?: number;
   /** 丢纸团：被砸的猫误以为是这个座位（服务器座位号）的猫干的，两只猫随后对峙 */
   blameSeat?: number;
+  /** 狗叫：自动触发的原因（输牌 / 大胡听牌），点击触发时为空 */
+  dogReason?: 'lose' | 'big_hand';
 }
 
 export interface TauntEvent {

@@ -85,6 +85,7 @@ import type {
   TileReadingRadar,
   UserProfile,
 } from '../src/shared/types.ts';
+import { computeSeatEmotion, type SeatEmotion } from '../src/shared/catEmotion.ts';
 import { teahouseStore } from './store.ts';
 
 interface InternalSeat {
@@ -213,6 +214,14 @@ interface InternalRoom {
   turnStartedAt: number;
   activeFights: Map<string, FightEvent>;
   fightCooldowns: Map<string, number>;
+  /** 本局已因大胡听牌变过狗的座位，每局只吠一次 */
+  dogBigHandSeats: Set<number>;
+  /** 四个座位的情绪（恐惧/犹豫/心情），每巡由模型刷新，所有人可见 */
+  seatEmotions: (SeatEmotion | null)[];
+  /** 每个座位上次推理的 value，用来算摸牌前后的心情变化 */
+  emotionPrevValue: (number | null)[];
+  /** 每个座位最近一次摸牌带来的 value 变化（轮到别人时沿用） */
+  emotionDelta: number[];
   createdAt: number;
 }
 
@@ -220,6 +229,12 @@ const DISCARD_TIMEOUT_SEC = 15;
 const REACT_TIMEOUT_SEC = 10;
 // 给飞牌、伸爪及语音播报留出同步缓冲时间，避免动作过快抢跑。
 const ACTION_ANIMATION_MS = 650;
+/** 狗叫整段表演时长（客户端脚本同长） */
+const DOG_BARK_MS = 4200;
+/** 胡牌后等胡牌动画播完再让输家变狗 */
+const DOG_LOSE_DELAY_MS = 1400;
+/** 只认牌型大胡，海底、杠上花等场合番不算“大牌成型” */
+const DOG_SHAPE_DAHU = new Set(['将将胡', '七小对', '豪华七小对', '清一色', '碰碰胡', '全球人']);
 
 // Teahouse floor collision geometry (matches 3D scene!)
 const ROOM_HALF_SIZE = 7.2;
@@ -552,6 +567,10 @@ export class RoomManager {
       turnStartedAt: Date.now(),
       activeFights: new Map(),
       fightCooldowns: new Map(),
+      dogBigHandSeats: new Set(),
+      seatEmotions: [null, null, null, null],
+      emotionPrevValue: [null, null, null, null],
+      emotionDelta: [0, 0, 0, 0],
       createdAt: Date.now(),
     };
 
@@ -932,6 +951,10 @@ export class RoomManager {
     room.roundDecisionLogs = [[], [], [], []];
     // 起手胡、中途四喜即时给分。另存局初分数，结算和战绩才能反映完整收支。
     room.roundStartScores = room.seats.map(s => s.score);
+    room.dogBigHandSeats.clear();
+    room.seatEmotions = [null, null, null, null];
+    room.emotionPrevValue = [null, null, null, null];
+    room.emotionDelta = [0, 0, 0, 0];
 
     const d1 = crypto.randomInt(1, 7);
     const d2 = crypto.randomInt(1, 7);
@@ -1358,6 +1381,7 @@ export class RoomManager {
     room.turnDeadline = room.turnStartedAt + DISCARD_TIMEOUT_SEC * 1000 + ACTION_ANIMATION_MS;
 
     this.broadcastState(room);
+    void this.refreshSeatEmotions(room);
 
     const active = room.seats[room.currentTurnSeat];
     // 电脑也有独立兜底定时器。
@@ -1787,6 +1811,7 @@ export class RoomManager {
     room.pendingBuGang = null;
     this.setAnim(room, 'discard', seatIdx, undefined, tile);
     room.lastDiscard = { seat: seatIdx, tile, id: room.animSeq, tiles: [tile] };
+    this.checkDogBigHand(room, seatIdx);
 
     room.pendingReactions = collectReactions(room, seatIdx, 'discard', [tile]);
     room.submittedReactions.clear();
@@ -1870,6 +1895,7 @@ export class RoomManager {
     });
 
     this.broadcastState(room);
+    void this.refreshSeatEmotions(room);
 
     const turnId = room.turnId;
     // 统一超时按过（为飞牌动画预留 400ms 缓冲）。
@@ -2527,6 +2553,12 @@ export class RoomManager {
       };
     });
 
+    // 输家（本局净收支为负）变成狗狗狂吠，等胡牌动画先播完
+    const losers = [0, 1, 2, 3].filter((i) => roundDeltas[i] < 0);
+    this.trackRoomTimer(room, () => {
+      for (const i of losers) this.startDogBark(room, i, 'lose');
+    }, DOG_LOSE_DELAY_MS);
+
     const isMatchOver = room.roundNumber >= room.settings.totalRounds;
     const matchSummary = this.recordMatchRoundAndBuildSummary(
       room,
@@ -2968,9 +3000,16 @@ export class RoomManager {
       ? this.pickPaperBallBlame(room, targetType, targetId, attackerType === 'seat' ? Number(attackerId) : null)
       : undefined;
     if (move === 'paper_ball' && blameSeat === undefined) return;
+    // 狗叫只能点牌桌上的猫；先挡掉，免得无效请求吃掉冷却
+    if (move === 'dog_bark' && targetType !== 'seat') return;
 
     room.fightCooldowns.set(attackerId, now);
     this.store.recordFightStat(userId, 'started');
+
+    if (move === 'dog_bark') {
+      this.startDogBark(room, Number(targetId), undefined, attackerType, attackerId);
+      return;
+    }
 
     if (move === 'paper_ball') {
       // 偷偷丢的纸团没有格挡环节；对峙只是表现，服务器只保留飞行期间的记录
@@ -3035,6 +3074,89 @@ export class RoomManager {
         room.activeFights.delete(fight.id);
       }, 3600);
     }
+  }
+
+  /**
+   * 出牌 / 响应阶段开始时刷新情绪：只推理当下有决策的座位（模型要求有合法动作），其余座位保留上一次的情绪，
+   * 所以每一圈每只猫至少更新一次。Gen4 模型批量推理，按 src/shared/catEmotion.ts 的公式换算后广播。
+   * 只在服务器装了神经网络策略时运行；结果过期（已进入下一阶段）就丢弃；失败只打日志，不影响牌局。
+   */
+  private async refreshSeatEmotions(room: InternalRoom): Promise<void> {
+    if (!this.shouldUseNeuralPolicyForRoom(room)) return;
+    const turnId = room.turnId;
+    const stale = () => room.turnId !== turnId || room.phase !== 'playing';
+    try {
+      const policy = await this.resolveGen4AdvisorPolicy(room);
+      if (!policy || stale()) return;
+      const views = room.seats
+        .filter((s) => s.isAI || s.userId !== null)
+        .map((s) => this.buildPlayerView(room, s.seatIndex))
+        .filter((v) => v.legalActions.length > 0);
+      if (views.length === 0) return;
+      const seats = views.map((v) => v.seatIndex);
+      const preds = await policy.predict(views);
+      if (stale()) return;
+      seats.forEach((seat, k) => {
+        const pred = preds[k];
+        if (!pred) return;
+        const prev = room.emotionPrevValue[seat];
+        // 心情的“摸牌波动”只在刚摸牌的那家更新，其余座位沿用上一次
+        if (room.turnPhase === 'discard' && seat === room.currentTurnSeat) {
+          room.emotionDelta[seat] = prev === null ? 0 : pred.value - prev;
+        }
+        room.emotionPrevValue[seat] = pred.value;
+        room.seatEmotions[seat] = computeSeatEmotion(views[k], pred, room.emotionDelta[seat]);
+      });
+      this.broadcastEvent(room, { type: 'seat:emotion', emotions: room.seatEmotions });
+    } catch (err) {
+      console.warn('[RoomManager] 刷新猫情绪失败:', err);
+    }
+  }
+
+  /** 打出牌后若该座位听的是牌型大胡，本局第一次时自动变狗狂吠 */
+  private checkDogBigHand(room: InternalRoom, seatIdx: number): void {
+    if (room.dogBigHandSeats.has(seatIdx)) return;
+    const seat = room.seats[seatIdx];
+    const hand = fullHand(seat);
+    if (hand.length % 3 !== 1) return;
+    const waits = calculateTingInfo(hand, seat.melds, [], false);
+    if (!waits.some((w) => w.fanNames.some((f) => DOG_SHAPE_DAHU.has(f)))) return;
+    room.dogBigHandSeats.add(seatIdx);
+    this.startDogBark(room, seatIdx, 'big_hand');
+  }
+
+  /** 牌桌上的猫变成狗狗狂吠一阵：纯表演，不影响牌局；同一座位正在吠时不叠加 */
+  private startDogBark(
+    room: InternalRoom,
+    seatIdx: number,
+    dogReason?: 'lose' | 'big_hand',
+    attackerType: 'seat' | 'spectator' = 'seat',
+    attackerId = String(seatIdx),
+  ): void {
+    if (!Number.isInteger(seatIdx) || seatIdx < 0 || seatIdx > 3) return;
+    const s = room.seats[seatIdx];
+    if (!s.isAI && s.userId === null) return;
+    const targetId = String(seatIdx);
+    for (const f of room.activeFights.values()) {
+      if (f.move === 'dog_bark' && f.targetId === targetId) return;
+    }
+    const fight: FightEvent = {
+      id: `f_${crypto.randomBytes(4).toString('hex')}`,
+      move: 'dog_bark',
+      attackerType,
+      attackerId,
+      targetType: 'seat',
+      targetId,
+      startedAt: Date.now(),
+      parryWindowMs: 0,
+      outcome: 'hit',
+      dogReason,
+    };
+    room.activeFights.set(fight.id, fight);
+    this.broadcastEvent(room, { type: 'fight:start', fight });
+    this.trackRoomTimer(room, () => {
+      room.activeFights.delete(fight.id);
+    }, DOG_BARK_MS);
   }
 
   /** 被砸的猫看向左右两侧的邻座，优先怪那只无辜的（不是真正丢纸团的） */
@@ -3243,6 +3365,7 @@ export class RoomManager {
         isKaiShaiLocked: s.isKaiShaiLocked,
         mustDiscardDrawnTile: s.isKaiShaiLocked || (room.seaTile !== undefined && s.drawnTile !== null),
         gangRevealTiles: s.gangRevealTiles.length > 0 ? [...s.gangRevealTiles] : undefined,
+        emotion: room.seatEmotions[s.seatIndex] ?? undefined,
       };
     });
 

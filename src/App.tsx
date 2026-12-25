@@ -63,6 +63,7 @@ import type {
   LastActionAnim,
   UserProfile,
 } from './shared/types';
+import type { SeatEmotion } from './shared/catEmotion';
 import {
   Play,
   Users,
@@ -491,6 +492,8 @@ export default function App() {
           const fight = msg.fight as FightEvent;
           sceneRef.current?.handleFightEvent(fight, 'resolve');
           setIncomingFight((cur) => (cur?.id === fight.id ? null : cur));
+        } else if (type === 'seat:emotion') {
+          sceneRef.current?.setSeatEmotions(msg.emotions as (SeatEmotion | null)[]);
         } else if (type === 'taunt:trigger') {
           sceneRef.current?.handleTauntEvent(msg.taunt as TauntEvent);
         } else if (type === 'spectator:moved') {

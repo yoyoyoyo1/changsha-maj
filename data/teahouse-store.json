@@ -252,11 +252,11 @@
         "paintStrokes": []
       },
       "stats": {
-        "gamesPlayed": 0,
+        "gamesPlayed": 1,
         "wins": 0,
         "daHuWins": 0,
-        "totalScore": 0,
-        "fightsStarted": 6,
+        "totalScore": -1,
+        "fightsStarted": 21,
         "parriesWon": 0
       },
       "createdAt": "2026-12-24T08:25:24.917Z",
@@ -433,5 +433,422 @@
       "expiresAt": 1799310324917
     }
   ],
-  "paipuRecords": []
+  "paipuRecords": [
+    {
+      "id": "s_TBSHES_r1_f290cd95_s0",
+      "userId": "u_guest_61898aba56c6",
+      "playedAt": "2026-12-25T02:41:54.646Z",
+      "roomCode": "TBSHES",
+      "isSinglePlayer": true,
+      "roundNumber": 1,
+      "totalRounds": 4,
+      "mySeat": 0,
+      "dealerSeat": 0,
+      "settings": {
+        "birdCount": 2,
+        "kamoMode": true
+      },
+      "winSource": "self",
+      "winnerSeats": [
+        2
+      ],
+      "loserSeat": null,
+      "fanNames": [
+        "平胡"
+      ],
+      "myScoreDelta": -1,
+      "myFinalScore": 99,
+      "myOutcome": "loss",
+      "scoreDeltas": [
+        -1,
+        -2,
+        5,
+        -2
+      ],
+      "openingHands": [
+        [
+          0,
+          1,
+          1,
+          9,
+          10,
+          12,
+          13,
+          16,
+          17,
+          19,
+          19,
+          22,
+          23,
+          24
+        ],
+        [
+          3,
+          8,
+          10,
+          10,
+          11,
+          12,
+          16,
+          20,
+          20,
+          22,
+          24,
+          26,
+          26
+        ],
+        [
+          2,
+          3,
+          4,
+          5,
+          7,
+          12,
+          13,
+          14,
+          14,
+          15,
+          16,
+          21,
+          22
+        ],
+        [
+          0,
+          2,
+          3,
+          4,
+          6,
+          8,
+          11,
+          15,
+          18,
+          19,
+          20,
+          21,
+          21
+        ]
+      ],
+      "playerSnapshots": [
+        {
+          "seatIndex": 0,
+          "username": "岳麓茶客#C01F",
+          "catConfig": {
+            "name": "茶客#C01F",
+            "breed": "orange",
+            "pattern": "tabby",
+            "blush": true,
+            "isWhiteMold": false,
+            "colors": {
+              "body": "#f0a64c",
+              "belly": "#faf0de",
+              "ears": "#e08b32",
+              "innerEars": "#f4b7ae",
+              "limbs": "#f0a64c",
+              "paws": "#fcf8f0",
+              "pads": "#f0a1a7",
+              "tail": "#e8963d",
+              "eyes": "#c4842c",
+              "outfitPrimary": "#c6362b",
+              "outfitTrim": "#e4c269"
+            },
+            "paintStrokes": []
+          },
+          "isDealer": true,
+          "finalScore": 99,
+          "scoreDelta": -1,
+          "winDelta": -1,
+          "bonusDelta": 0,
+          "concealedHand": [
+            1,
+            1,
+            5,
+            6,
+            6,
+            10,
+            12,
+            13,
+            16,
+            17,
+            22,
+            23,
+            24
+          ],
+          "melds": [],
+          "finalDrawnTile": null,
+          "winningTile": null,
+          "roleTag": "none",
+          "fanNames": [],
+          "basePoints": 0
+        },
+        {
+          "seatIndex": 1,
+          "username": "狸花茶客",
+          "catConfig": {
+            "name": "狸花茶客",
+            "breed": "ragdoll",
+            "pattern": "calico",
+            "blush": false,
+            "isWhiteMold": false,
+            "colors": {
+              "body": "#fcfaf4",
+              "belly": "#fffdf6",
+              "ears": "#6f6861",
+              "innerEars": "#d6af96",
+              "limbs": "#a69d93",
+              "paws": "#fffdf6",
+              "pads": "#bc765c",
+              "tail": "#5d5751",
+              "eyes": "#dda12a",
+              "outfitPrimary": "#ffda32",
+              "outfitTrim": "#97421e"
+            },
+            "paintStrokes": []
+          },
+          "isDealer": false,
+          "finalScore": 98,
+          "scoreDelta": -2,
+          "winDelta": -2,
+          "bonusDelta": 0,
+          "concealedHand": [
+            2,
+            3,
+            3,
+            10,
+            10,
+            11,
+            12,
+            20,
+            20,
+            22,
+            26,
+            26,
+            26
+          ],
+          "melds": [],
+          "finalDrawnTile": null,
+          "winningTile": null,
+          "roleTag": "none",
+          "fanNames": [],
+          "basePoints": 0
+        },
+        {
+          "seatIndex": 2,
+          "username": "煤球公子",
+          "catConfig": {
+            "name": "煤球公子",
+            "breed": "siamese",
+            "pattern": "point",
+            "blush": false,
+            "isWhiteMold": false,
+            "colors": {
+              "body": "#efe6d8",
+              "belly": "#f7f1e6",
+              "ears": "#46352d",
+              "innerEars": "#8b7168",
+              "limbs": "#59453b",
+              "paws": "#4b3830",
+              "pads": "#674e47",
+              "tail": "#45342c",
+              "eyes": "#3c7ec2",
+              "outfitPrimary": "#6d3b66",
+              "outfitTrim": "#e0be6d"
+            },
+            "paintStrokes": []
+          },
+          "isDealer": false,
+          "finalScore": 105,
+          "scoreDelta": 5,
+          "winDelta": 5,
+          "bonusDelta": 0,
+          "concealedHand": [
+            3,
+            4,
+            5,
+            7,
+            7,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            21,
+            22
+          ],
+          "melds": [],
+          "finalDrawnTile": 23,
+          "winningTile": 23,
+          "roleTag": "self_draw",
+          "fanNames": [
+            "平胡"
+          ],
+          "basePoints": 1
+        },
+        {
+          "seatIndex": 3,
+          "username": "黑猫警长",
+          "catConfig": {
+            "name": "黑猫警长",
+            "breed": "american_shorthair",
+            "pattern": "tuxedo",
+            "blush": false,
+            "isWhiteMold": false,
+            "colors": {
+              "body": "#353439",
+              "belly": "#f5f3ee",
+              "ears": "#2c2b30",
+              "innerEars": "#8b7376",
+              "limbs": "#343338",
+              "paws": "#f6f4ef",
+              "pads": "#6d585e",
+              "tail": "#2e2d32",
+              "eyes": "#d49a3a",
+              "outfitPrimary": "#ede4d0",
+              "outfitTrim": "#b38332"
+            },
+            "paintStrokes": []
+          },
+          "isDealer": false,
+          "finalScore": 98,
+          "scoreDelta": -2,
+          "winDelta": -2,
+          "bonusDelta": 0,
+          "concealedHand": [
+            2,
+            3,
+            4,
+            6,
+            8,
+            11,
+            12,
+            15,
+            19,
+            20,
+            21,
+            21,
+            25
+          ],
+          "melds": [],
+          "finalDrawnTile": null,
+          "winningTile": null,
+          "roleTag": "none",
+          "fanNames": [],
+          "basePoints": 0
+        }
+      ],
+      "birds": [
+        {
+          "tile": 25,
+          "targetSeat": 1,
+          "times": 1
+        },
+        {
+          "tile": 5,
+          "targetSeat": 3,
+          "times": 1
+        }
+      ],
+      "dice": [
+        5,
+        2
+      ],
+      "gangRevealSeat": null,
+      "gangRevealTiles": [],
+      "seaTile": null,
+      "qishouRecords": [],
+      "actions": [
+        {
+          "seq": 1,
+          "seat": 0,
+          "type": "discard",
+          "tile": 19
+        },
+        {
+          "seq": 2,
+          "seat": 1,
+          "type": "discard",
+          "tile": 24
+        },
+        {
+          "seq": 3,
+          "seat": 2,
+          "type": "discard",
+          "tile": 25
+        },
+        {
+          "seq": 4,
+          "seat": 3,
+          "type": "discard",
+          "tile": 18
+        },
+        {
+          "seq": 5,
+          "seat": 0,
+          "type": "discard",
+          "tile": 9
+        },
+        {
+          "seq": 6,
+          "seat": 1,
+          "type": "discard",
+          "tile": 8
+        },
+        {
+          "seq": 7,
+          "seat": 2,
+          "type": "discard",
+          "tile": 2
+        },
+        {
+          "seq": 8,
+          "seat": 3,
+          "type": "discard",
+          "tile": 17
+        },
+        {
+          "seq": 9,
+          "seat": 0,
+          "type": "discard",
+          "tile": 19
+        },
+        {
+          "seq": 10,
+          "seat": 1,
+          "type": "discard",
+          "tile": 16
+        },
+        {
+          "seq": 11,
+          "seat": 2,
+          "type": "discard",
+          "tile": 14
+        },
+        {
+          "seq": 12,
+          "seat": 3,
+          "type": "discard",
+          "tile": 0
+        },
+        {
+          "seq": 13,
+          "seat": 0,
+          "type": "discard",
+          "tile": 0
+        },
+        {
+          "seq": 14,
+          "seat": 1,
+          "type": "discard",
+          "tile": 24
+        },
+        {
+          "seq": 15,
+          "seat": 2,
+          "type": "hu",
+          "tile": 23,
+          "label": "平胡"
+        }
+      ]
+    }
+  ]
 }

@@ -93,6 +93,7 @@ interface GameHudProps {
 
 const FIGHT_MOVES: { id: FightMoveId; label: string; desc: string; seatOnly?: boolean }[] = [
   { id: 'paper_ball', label: '偷丢纸团', desc: '悄悄砸它一下，它会以为是旁边的猫干的', seatOnly: true },
+  { id: 'dog_bark', label: '狗叫', desc: '噗的一声变成白狗，冲着牌桌狂吠', seatOnly: true },
   { id: 'table_punch', label: '贴脸重拳', desc: '沿红木框或下桌冲过去啪一巴掌' },
   { id: 'throw_mouse', label: '丢大老鼠', desc: '抓只灰老鼠狠狠丢脸，吓到原地炸毛' },
   { id: 'tea_splash', label: '推杯泼茶', desc: '推歪茶杯泼对方一身热茶' },

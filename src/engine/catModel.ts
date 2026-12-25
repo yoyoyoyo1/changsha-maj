@@ -1167,6 +1167,18 @@ function idleExtras(cycle: number) {
   };
 }
 
+/**
+ * 模型换算出的持续情绪（场景里已平滑过）：fear / hesitation 0..1，mood -1..1（0 为平静）。
+ * 与事件情绪 mood（胡牌开心、放炮失落等）叠加。
+ */
+export interface CatEmotionState {
+  fear: number;
+  hesitation: number;
+  mood: number;
+}
+
+const CALM: CatEmotionState = { fear: 0, hesitation: 0, mood: 0 };
+
 /** 坐姿待机、牌局情绪与轻点回应共享骨骼。摸牌/出牌时前爪交给牌桌的动作编排。 */
 export function updateCatIdleAnimation(
   rig: CatRig,
@@ -1177,15 +1189,23 @@ export function updateCatIdleAnimation(
   mood: 'neutral' | 'happy' | 'sad' | 'alert' = 'neutral',
   petTime = Infinity,
   action: 'idle' | 'draw' | 'discard' | 'meld' | 'dice' = 'idle',
+  emotion: CatEmotionState = CALM,
 ): void {
   const t = elapsed * TEMPO[rig.config.breed] + phaseOffset;
+  const fear = emotion.fear;
+  const doubt = emotion.hesitation;
+  const glad = Math.max(0, emotion.mood);
+  const gloom = Math.max(0, -emotion.mood);
+  // 极度恐惧时上身发抖（脚下不动），视线左右乱瞟
+  const panic = THREE.MathUtils.smoothstep(fear, 0.7, 1);
   const tabby = isTabbyWhite(rig.config);
   const playing = action !== 'idle';
   const happy = mood === 'happy';
   const sad = mood === 'sad';
   const alert = mood === 'alert' || action === 'draw';
   const cycle = t % IDLE_CYCLE;
-  const free = !playing && mood === 'neutral' && petTime > 1.7;
+  // 害怕或犹豫时没心思舔爪、伸懒腰
+  const free = !playing && mood === 'neutral' && petTime > 1.7 && fear < 0.5 && doubt < 0.5;
   const listen = free ? pulse(cycle, 1.5, 2.2) : 0;
   const stretch = free ? pulse(cycle, 5.6, 1.9) : 0;
   const call = free ? pulse(cycle, 6.02, 0.95) : 0;
@@ -1194,18 +1214,27 @@ export function updateCatIdleAnimation(
   const pet = pulse(petTime, 0, 1.68);
   const delight = pulse(petTime, 0.05, 1.25);
   const gaze = Math.sin(t * 1.22) * Math.max(0, Math.cos(t * 0.69)) ** 4;
-  const yaw = THREE.MathUtils.clamp(gazeYaw + gaze * 0.1 + listen * 0.23 + (extra?.yaw ?? 0), -0.36, 0.36);
+  const dart = panic * 0.2 * Math.sin(t * 3.1) * Math.sign(Math.sin(t * 0.9));
+  const yaw = THREE.MathUtils.clamp(gazeYaw + gaze * 0.1 + listen * 0.23 + (extra?.yaw ?? 0) + dart, -0.4, 0.4);
   const lift = (tabby ? -0.127 : -0.03) + (seated ? 0.067 : 0);
   const pitch = (sad ? 0.19 : lift) - (happy ? 0.09 : 0) + 0.09 * drowse + (extra?.pitch ?? 0)
-    - 0.16 * stretch - 0.105 * pet - 0.055 * listen + (action === 'discard' ? 0.11 : 0);
+    - 0.16 * stretch - 0.105 * pet - 0.055 * listen + (action === 'discard' ? 0.11 : 0)
+    // 害怕缩头、犹豫低头看牌、开心抬头、沮丧耷拉
+    + 0.12 * fear + 0.1 * doubt - 0.08 * glad + 0.14 * gloom;
 
   setCatRestPose(rig, 1 + Math.sin(t * 1.95) * 0.009 + 0.019 * stretch);
   rig.torsoGroup.rotation.x = 0;
   // 伸懒腰时胸口挺起、脖子往上伸
-  rig.chest.rotation.x = -0.1 * stretch;
-  rig.neck.rotation.x = -0.12 * stretch;
+  // 害怕时弓背缩脖子；发抖只抖胸口，前爪反向补偿，脚下立稳
+  const shake = panic * (0.009 * Math.sin(t * 47) + 0.005 * Math.sin(t * 71 + 1.3));
+  rig.chest.rotation.x = -0.1 * stretch + 0.08 * fear;
+  rig.chest.rotation.z = shake;
+  rig.neck.rotation.x = -0.12 * stretch + 0.07 * fear;
+  rig.leftArm.rotation.z -= shake;
+  rig.rightArm.rotation.z -= shake;
+  // 犹豫时头慢慢左右歪
   rig.headGroup.rotation.z = (tabby ? -0.075 : 0) + Math.sin(t * 0.92) * 0.024
-    + 0.21 * listen - 0.15 * stretch + 0.19 * pet + (extra?.roll ?? 0);
+    + 0.21 * listen - 0.15 * stretch + 0.19 * pet + (extra?.roll ?? 0) + 0.18 * doubt * Math.sin(t * 0.8);
   rig.headGroup.rotation.y += (yaw - rig.headGroup.rotation.y) * 0.11;
   rig.headGroup.rotation.x = pitch + 0.014 * Math.sin(t * 1.95 + 0.8);
 
@@ -1214,23 +1243,33 @@ export function updateCatIdleAnimation(
   const blink = pulse(blinkTime, period - 0.24, 0.24)
     + (phaseOffset > 2 ? pulse(blinkTime, period - 0.53, 0.19) : 0);
   const joy = happy ? 0.88 + 0.12 * Math.cos(5 * t) : 0;
-  const smile = sad ? -0.8 : Math.max(joy, delight, 0.38 * call);
-  const close = sad ? 0.33 : alert ? -0.11 : action === 'discard' ? 0.23 : 0;
-  const lids = Math.max(close + (1 - close) * blink, joy, 1.23 * delight, 1.14 * drowse, 0.36 * call,
+  // 心情好嘴角上扬、沮丧下垂；害怕和犹豫都让嘴角往下撇
+  const moodSmile = 0.75 * glad - 0.7 * gloom - 0.35 * fear - 0.15 * doubt;
+  const smile = sad ? -0.8 : THREE.MathUtils.clamp(Math.max(joy, delight, 0.38 * call) + moodSmile, -1, 1);
+  // 害怕瞪大眼、犹豫眯眼、沮丧眼皮半垂
+  const close = (sad ? 0.33 : alert ? -0.11 : action === 'discard' ? 0.23 : 0)
+    - 0.2 * fear + 0.3 * doubt + 0.3 * gloom;
+  const lids = Math.max(close + (1 - close) * blink, joy, 0.55 * glad, 1.23 * delight, 1.14 * drowse, 0.36 * call,
     extra?.lids ?? 0);
+  // 特别开心时时不时咧嘴笑，害怕时微微张嘴喘
+  const grin = THREE.MathUtils.smoothstep(glad, 0.7, 1) * 0.4 * Math.max(0, Math.sin(t * 1.3));
   const meow = Math.max(call, pulse(petTime, 0.16, 0.63), 0.58 * pulse(petTime, 0.8, 0.43),
-    extra?.mouth ?? 0);
+    extra?.mouth ?? 0, grin, 0.12 * fear);
+  // 犹豫时皱眉（只到眉眼斜压，不到龇牙的程度）
   rig.express(alert && blink === 0 ? close : lids, smile,
-    happy ? 0.48 + 0.19 * Math.sin(t * 8) : alert ? 0.31 : meow);
+    happy ? 0.48 + 0.19 * Math.sin(t * 8) : alert ? 0.31 : meow, 0.35 * doubt);
 
   // 先转耳听声，再跟着歪头。两耳各自轻弹，失落时向外放平。
   const earTime = (t + phaseOffset * 1.7) % 6.2;
   const left = pulse(earTime, 0.23, 0.27) * 0.24 - pulse(earTime, 0.5, 0.19) * 0.08;
   const right = pulse(earTime, 3.1, 0.27) * 0.23 - pulse(earTime, 3.37, 0.19) * 0.08;
+  // 害怕飞机耳压平、沮丧耷拉、开心竖起；犹豫时两耳一前一后
   const spread = rig.baseEarZ + (sad ? 0.4 : alert ? -0.125 : 0) + 0.16 * (drowse + pet)
-    + (extra?.ears ?? 0);
-  rig.leftEar.rotation.set(-0.15 * pet, -0.08 + 0.15 * gaze + left, spread + left);
-  rig.rightEar.rotation.set(-0.22 * listen, 0.08 + 0.15 * gaze - right - listen * 0.3, -spread - right - 0.16 * listen);
+    + (extra?.ears ?? 0) + 0.45 * fear + 0.25 * gloom - 0.1 * glad;
+  const waver = 0.18 * doubt * Math.sin(t * 0.8);
+  rig.leftEar.rotation.set(-0.15 * pet, -0.08 + 0.15 * gaze + left, spread + left + waver);
+  rig.rightEar.rotation.set(-0.22 * listen, 0.08 + 0.15 * gaze - right - listen * 0.3,
+    -spread - right - 0.16 * listen + waver);
 
   if (free || pet > 0) {
     const reach = pulse(petTime, 0.05, 1.46);
@@ -1239,8 +1278,15 @@ export function updateCatIdleAnimation(
     rig.leftArm.rotation.z -= 0.31 * paw;
     if (reach > 0) rig.leftArm.rotation.z += 0.16 * Math.sin(petTime * 14) * reach;
   }
+  // 犹豫时一只前爪抬起悬在胸前来回晃（出牌等动作时前爪交给牌桌编排）
+  if (!playing && doubt > 0) {
+    rig.rightArm.rotation.x -= 0.55 * doubt * (1 + 0.15 * Math.sin(t * 2.2));
+    rig.rightArm.rotation.y += 0.12 * doubt * Math.sin(t * 1.6);
+    rig.rightArm.rotation.z -= 0.15 * doubt;
+  }
   const groom = extra?.groom;
-  rig.torsoGroup.rotation.z = groom ? groom.lean : 0;
+  // 心情好时身子轻轻左右晃
+  rig.torsoGroup.rotation.z = groom ? groom.lean : 0.04 * glad * Math.sin(t * 2.6);
   if (groom) {
     rig.rightArm.rotation.x += groom.armX;
     rig.rightArm.rotation.y += groom.armY;
@@ -1248,10 +1294,13 @@ export function updateCatIdleAnimation(
     rig.rightElbow.rotation.set(groom.elbowX, groom.forearmTwist, 0);
     rig.rightWrist.rotation.set(groom.wristX, 0, groom.wristZ);
   }
-  const swish = t * (happy ? 3.8 : alert ? 3 : 1.9);
+  // 尾巴：开心摇得快，害怕夹住不摇，沮丧几乎不动，犹豫时尾尖不停轻弹
+  const swish = t * ((happy ? 3.8 : alert ? 3 : 1.9) + 2.2 * glad);
   const flick = extra?.flick ?? 0;
-  rig.tailPivot.rotation.set(0, Math.sin(swish) * (sad ? 0.012 : 0.032) + 0.16 * flick * Math.sin(t * 7), 0);
-  rig.tailTip.rotation.z = Math.sin(swish - 0.55) * 0.16 + (listen + pet) * 0.21 + 0.26 * flick;
+  const wag = (sad ? 0.012 : 0.032) * (1 + 1.5 * glad) * (1 - 0.9 * fear) * (1 - 0.6 * gloom);
+  rig.tailPivot.rotation.set(0, Math.sin(swish) * wag + 0.16 * flick * Math.sin(t * 7), 0);
+  rig.tailTip.rotation.z = Math.sin(swish - 0.55) * 0.16 * (1 - 0.7 * fear) + (listen + pet) * 0.21 + 0.26 * flick
+    + 0.25 * doubt * Math.sin(t * 6);
 }
 
 /** 待机和动作编排都从同一坐姿开始，缩放时以脚掌支撑面为原点。 */

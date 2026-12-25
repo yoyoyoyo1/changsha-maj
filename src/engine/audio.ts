@@ -345,6 +345,41 @@ class TeahouseAudioEngine {
     this.playNoiseBurst(0.025, 900, 2, 0.04, 0.05, pan);
   }
 
+  /** 狗叫“汪”：锯齿波快速下滑过一个开口共振峰，再叠一口喷气噪声；pitch 越低越凶 */
+  playBark(pan = 0, pitch = 1): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const t = ctx.currentTime;
+    const dur = 0.2;
+    const osc = ctx.createOscillator();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(380 * pitch, t);
+    osc.frequency.linearRampToValueAtTime(560 * pitch, t + 0.035);
+    osc.frequency.exponentialRampToValueAtTime(230 * pitch, t + dur);
+    // “汪”口型：开口时共振峰高，收口变暗
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.Q.value = 1.4;
+    filter.frequency.setValueAtTime(1500, t);
+    filter.frequency.exponentialRampToValueAtTime(650, t + dur);
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.0001, t);
+    gain.gain.linearRampToValueAtTime(0.2, t + 0.012);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    let tail: AudioNode = gain;
+    if (Math.abs(pan) > 0.02 && typeof ctx.createStereoPanner === 'function') {
+      const panner = ctx.createStereoPanner();
+      panner.pan.value = Math.max(-1, Math.min(1, pan));
+      gain.connect(panner);
+      tail = panner;
+    }
+    osc.connect(filter).connect(gain);
+    tail.connect(this.master!);
+    osc.start(t);
+    osc.stop(t + dur + 0.03);
+    this.playNoiseBurst(0.09, 1100 * pitch, 0.8, 0.12, 0, pan);
+  }
+
   playDustBrawl(): void {
     for (let i = 0; i < 8; i++) {
       const d = i * 0.22;
