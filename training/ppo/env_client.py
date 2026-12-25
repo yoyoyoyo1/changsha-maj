@@ -394,10 +394,11 @@ class MultiProcessVecEnv:
         max_steps: int = 10,
         opp_mode: str = "nn",
         hand_estimates: Optional[dict[tuple[int, int], list[float]]] = None,
+        multi_circle: bool = False,
     ) -> BranchStep:
         """
         specs: [(worker_id, snap_id, action_id), ...] 或 [(worker_id, snap_id, action_id, determinize_seed), ...]，
-        按 worker 并行克隆真实或无透视公开假设世界启动 1 圈推演；可选传 hand_estimates[(wid, snap_id)] 引导暗牌后验采样。
+        按 worker 并行克隆真实或无透视公开假设世界启动分支推演；multi_circle=True 推满 max_steps（约 4 圈）。
         """
         active_w = len(self._counts) if self._counts else self.workers_count
         per_w: list[list[dict]] = [[] for _ in range(active_w)]
@@ -411,6 +412,8 @@ class MultiProcessVecEnv:
                 "maxSteps": int(max_steps),
                 "oppMode": opp_mode,
             }
+            if multi_circle:
+                entry["multiCircle"] = True
             if len(item) >= 4 and item[3] is not None:
                 entry["determinizeSeed"] = int(item[3])
             per_w[wid].append(entry)

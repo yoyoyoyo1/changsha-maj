@@ -1141,10 +1141,11 @@ def generate_multiworld_targets_v5(
     worlds: int = 128,
     mpo_gamma: float = 1.0,
     mpo_tau: float = 4.0,
+    pess_beta: float = 0.0,
     batch_size: int = 2048,
     precomputed: dict | None = None,
 ):
-    """108 槽严格守恒 128 世界边际化 + 悲观不确定度惩罚 MPO + 4 语义情景桶蒸馏（A100 大块并行）。"""
+    """108 槽严格守恒 128 世界边际化 + 攻防平衡保锐度 MPO + 自适应 CVaR 4 语义情景桶蒸馏。"""
     actor.eval()
     teacher.eval()
     device = data['obs'].device
@@ -1205,11 +1206,12 @@ def generate_multiworld_targets_v5(
     idx = torch.nonzero(triggered, as_tuple=False).squeeze(1)
 
     if idx.numel() > max_states:
+        # 攻防均衡挑题：兼顾早中巡牌效分歧、吃碰抢听提速与高危防守读牌，避免纯防守题挤占进攻牌效学习
         priority = (
-            2.4 * max_hand_risk[idx]
-            + 1.3 * (1.0 - top1_p[idx])
-            + 1.0 * is_call[idx].float()
-            + 0.8 * tenpai_p_all[idx].amax(dim=1)
+            1.4 * max_hand_risk[idx]
+            + 1.6 * (1.0 - top1_p[idx])
+            + 1.3 * is_call[idx].float()
+            + 0.6 * tenpai_p_all[idx].amax(dim=1)
         )
         idx = idx[torch.topk(priority, k=max_states, largest=True).indices]
 
@@ -1271,9 +1273,8 @@ def generate_multiworld_targets_v5(
         mean_std = (q_std * legal_f).sum(dim=1) / legal_f.sum(dim=1).clamp_min(1.0)
         trust = (1.0 / (1.0 + 0.16 * mean_std)).clamp(0.25, 1.0)
 
-        # 零拉糊保锐度镜像下降 MPO：保留原先验 log_prior (gamma=1.0)，仅按悲观净分优势做有界定向纠偏 [-1.0, +1.0]
-        # 当上帝认同学生动作时 adv_bar==0 -> target_p===actor_p (kd===0)，彻底根治 0.84*log_prior 每轮强缩 logit 爆炸！
-        q_pess = q_bar - 0.10 * q_std
+        # 零拉糊保锐度镜像下降 MPO：保留原先验 log_prior (gamma=1.0)，默认纯期望 q_bar (pess_beta=0) 不压制高方差快攻/大胡
+        q_pess = (q_bar - pess_beta * q_std) if pess_beta > 0.0 else q_bar
         v_pi = (ap_c * q_pess).sum(dim=1, keepdim=True)
         adv_bar = (q_pess - v_pi).clamp(-5.0, 5.0)
         log_prior = ap_c.clamp_min(1e-7).log()
@@ -1303,9 +1304,10 @@ def generate_multiworld_targets_v5(
         q_tail = q_w.gather(1, tail_idx[:, :, None].expand(c, k_tail, 171)).mean(dim=1)
         w_q_t[:, 3, :] = q_tail
         w_q_m[:, 3] = True
-        # 路由目标分布：前 3 桶占 0.85 按实际情景比例分配，CVaR 保底槽占 0.15，彻底防路由坍缩
+        # 自适应 CVaR 路由权重：安全/早中巡仅占 3%（action_q 专注纯期望牌效与冲大胡），高危防守局平滑升至 12%
         p_012 = w_cnt[:, :3] / w_cnt[:, :3].sum(dim=1, keepdim=True).clamp_min(1.0)
-        w_target = torch.cat([p_012 * 0.85, torch.full((c, 1), 0.15, device=device)], dim=1)
+        cvar_w = (0.03 + 0.36 * max_hand_risk[sub]).clamp(0.03, 0.12).unsqueeze(1)
+        w_target = torch.cat([p_012 * (1.0 - cvar_w), cvar_w], dim=1)
 
         teacher_q[sub] = q_bar
         teacher_p[sub] = target_p

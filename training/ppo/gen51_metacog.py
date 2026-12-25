@@ -42,27 +42,62 @@ from gen5_model import (
     logit_excess_penalty,
     permute_suit_batch,
 )
-from gen5_train import paired_mirror_eval
+from gen5_train import forward_any_policy, load_compat_model, paired_mirror_eval
 from gen51_model import ExportGen51, Gen51Flagship, OUTPUTS_V51, metacog_loss_v51
 from ppo_train import masked_log_probs, save_atomic
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_OPP_ONNX = ROOT / 'models' / 'gen2.4' / 'Model_PPO.onnx'
+DEFAULT_OPP_ONNX = ROOT / 'models' / 'gen4' / 'Model_PPO.onnx.part1'
+FALLBACK_OPP_ONNX = ROOT / 'models' / 'gen2.4' / 'Model_PPO.onnx'
+
+
+def _resolve_onnx_path(path: Path) -> Path:
+    """支持目录、单文件 .onnx 或分片 .onnx.part1 自动解析。"""
+    p = Path(path)
+    if p.is_dir():
+        for name in ('Model_PPO.onnx', 'Model_PPO.onnx.part1', 'Model_V2_SL.onnx', 'Model_Weak.onnx'):
+            cand = p / name
+            if cand.is_file():
+                return cand
+    if not p.is_file() and not p.name.endswith('.part1'):
+        part1 = Path(f'{p}.part1')
+        if part1.is_file():
+            return part1
+    return p
+
+
+def _read_onnx_bytes(onnx_path: Path) -> bytes:
+    """读取单文件 ONNX 或按 .part1/.part2/... 拼接分片 ONNX 权重。"""
+    s = str(onnx_path)
+    if not s.endswith('.part1'):
+        return onnx_path.read_bytes()
+    prefix = s[:-len('part1')]
+    chunks = []
+    idx = 1
+    while True:
+        part = Path(f'{prefix}part{idx}')
+        if not part.is_file():
+            break
+        chunks.append(part.read_bytes())
+        idx += 1
+    if not chunks:
+        raise FileNotFoundError(f'找不到 ONNX 分片文件: {onnx_path}')
+    return b''.join(chunks)
 
 
 class OnnxOppPolicy:
-    """轻量级 ONNX 推演对手（默认 models/gen2.4/Model_PPO.onnx，V4 108ch，与线上 MC 推演对手 100% 同源）。"""
+    """ONNX 推演对手（兼容单文件与 .part1 分片 ONNX，支持 Gen 4.1 / Gen 2.5 / Gen 2.4）。"""
 
     def __init__(self, onnx_path: Path, threads: int = 0):
         import onnxruntime as ort
 
-        self.onnx_path = Path(onnx_path)
+        self.onnx_path = _resolve_onnx_path(Path(onnx_path))
         if not self.onnx_path.is_file():
             raise FileNotFoundError(f'找不到 MC 神经推演对手模型: {self.onnx_path}')
         meta_path = self.onnx_path.with_name('model.json')
         meta = json.loads(meta_path.read_text(encoding='utf8')) if meta_path.is_file() else {}
         self.channels = int(meta.get('channels', 108))
-        self.tier = str(meta.get('tier', self.onnx_path.parent.name))
+        self.tier = str(meta.get('arch') or meta.get('tier') or self.onnx_path.parent.name)
 
         opts = ort.SessionOptions()
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
@@ -73,10 +108,17 @@ class OnnxOppPolicy:
             if 'CUDAExecutionProvider' in avail
             else ['CPUExecutionProvider']
         )
-        self.session = ort.InferenceSession(str(self.onnx_path), sess_options=opts, providers=providers)
+        raw = _read_onnx_bytes(self.onnx_path)
+        self.session = ort.InferenceSession(raw, sess_options=opts, providers=providers)
         self.provider = self.session.get_providers()[0]
 
-    def choose_actions(self, features: np.ndarray, masks: np.ndarray, batch_size: int = 512) -> np.ndarray:
+    def choose_actions(
+        self,
+        features: np.ndarray,
+        masks: np.ndarray,
+        events: np.ndarray | None = None,
+        batch_size: int = 512,
+    ) -> np.ndarray:
         n = len(features)
         if n == 0:
             return np.zeros((0,), dtype=np.int32)
@@ -91,6 +133,72 @@ class OnnxOppPolicy:
         return out
 
 
+class TorchOppPolicy:
+    """GPU 原生 PyTorch 推演对手（直接加载 Gen 4.1 / V4 / Gen 5 .pt，BF16 大批推理极快且不胀训练包）。"""
+
+    def __init__(self, pt_path: Path, device: torch.device):
+        self.onnx_path = Path(pt_path)
+        if not self.onnx_path.is_file():
+            raise FileNotFoundError(f'找不到 PyTorch 推演对手权重: {self.onnx_path}')
+        self.net, state, self.kind = load_compat_model(self.onnx_path, device)
+        self.device = device
+        self.channels = int(state.get('channels', 108 if self.kind == 'gen41' else V5_CHANNELS))
+        self.tier = f"{state.get('arch', self.kind)}-u{state.get('update', 0)}"
+        self.provider = f'Torch({device.type})'
+        self.use_amp = device.type == 'cuda'
+        self.amp_dtype = torch.bfloat16 if (self.use_amp and torch.cuda.is_bf16_supported()) else torch.float16
+
+    @torch.no_grad()
+    def choose_actions(
+        self,
+        features: np.ndarray,
+        masks: np.ndarray,
+        events: np.ndarray | None = None,
+        batch_size: int = 1024,
+    ) -> np.ndarray:
+        n = len(features)
+        if n == 0:
+            return np.zeros((0,), dtype=np.int32)
+        out = np.empty((n,), dtype=np.int32)
+        for s0 in range(0, n, batch_size):
+            sl = slice(s0, min(n, s0 + batch_size))
+            x = torch.from_numpy(np.ascontiguousarray(features[sl], dtype=np.float32)).to(self.device)
+            m = torch.from_numpy(np.ascontiguousarray(masks[sl], dtype=np.float32)).to(self.device)
+            ev = (
+                torch.from_numpy(np.ascontiguousarray(events[sl], dtype=np.float32)).to(self.device)
+                if events is not None
+                else torch.zeros((len(x), V5_SEQ_LEN, V5_SEQ_DIM), device=self.device, dtype=torch.float32)
+            )
+            logits, _, _ = forward_any_policy(self.net, self.kind, x, ev, m, self.use_amp, self.amp_dtype)
+            logits = logits.masked_fill(m <= 0.5, -1e9)
+            out[sl] = logits.argmax(dim=1).cpu().numpy().astype(np.int32)
+        return out
+
+
+def load_opp_policy(opp_arg: str, device: torch.device) -> OnnxOppPolicy | TorchOppPolicy | None:
+    """按参数自动加载 MC 推演对手：支持 .pt (GPU Torch)、.onnx/.onnx.part1/目录、auto (优先 Gen 4.1) 与 self。"""
+    key = (opp_arg or '').strip()
+    low = key.lower()
+    if not key or low == 'self':
+        return None
+    if low == 'auto':
+        for cand in (
+            ROOT / 'models' / 'gen4',
+            ROOT / 'models' / 'gen2.5',
+            FALLBACK_OPP_ONNX,
+        ):
+            resolved = _resolve_onnx_path(cand)
+            if resolved.is_file():
+                return OnnxOppPolicy(resolved)
+        raise FileNotFoundError('未找到可用的默认 MC 推演对手模型 (models/gen4 / gen2.5 / gen2.4)')
+    opp_path = Path(key)
+    if not opp_path.is_absolute():
+        opp_path = ROOT / opp_path
+    if opp_path.suffix.lower() == '.pt':
+        return TorchOppPolicy(opp_path, device)
+    return OnnxOppPolicy(opp_path)
+
+
 @torch.no_grad()
 def run_public_mc_for_states(
     env: MultiProcessVecEnv,
@@ -99,10 +207,10 @@ def run_public_mc_for_states(
     device: torch.device,
     worlds: int = 16,
     opp_mode: str = 'nn',
-    opp_policy: OnnxOppPolicy | None = None,
-    max_steps: int = 10,
+    opp_policy: OnnxOppPolicy | TorchOppPolicy | None = None,
+    max_steps: int = 16,
 ):
-    """按与线上 decideWithDifficulty + monteCarlo.ts 完全一致的信念采样 + gen2.4 对手 + CVaR 规则，批量算出 a_search。"""
+    """按与线上 decideWithDifficulty + monteCarlo.ts (combined 先验翻盘护栏 + 16步多圈推演) 完全一致的规则批量算出 a_search。"""
     use_amp = device.type == 'cuda'
     amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
 
@@ -132,6 +240,7 @@ def run_public_mc_for_states(
         max_steps=max_steps,
         opp_mode=opp_mode,
         hand_estimates=hand_estimates or None,
+        multi_circle=True,
     )
     vals = np.full(len(specs), np.nan, dtype=np.float32)
 
@@ -164,7 +273,7 @@ def run_public_mc_for_states(
 
     harvest(b_step)
     guard = 0
-    while len(b_step.active_meta) > 0 and guard < max_steps + 6:
+    while len(b_step.active_meta) > 0 and guard < max_steps + 10:
         n_act = len(b_step.active_meta)
         if opp_policy is not None:
             acts = np.empty((n_act,), dtype=np.int32)
@@ -184,6 +293,7 @@ def run_public_mc_for_states(
                 acts[opp_idx] = opp_policy.choose_actions(
                     b_step.active_features[opp_idx],
                     b_step.active_masks[opp_idx],
+                    b_step.active_events[opp_idx],
                 )
         else:
             acts = infer_net_acts(b_step.active_features, b_step.active_events, b_step.active_masks)
@@ -206,7 +316,7 @@ def run_public_mc_for_states(
         for k, bidx in enumerate(leaf_bidx):
             vals[bidx] = float(v_np[k])
 
-    # 按与线上 decideWithDifficulty (selectionMode='expected_value', priorWeight=4.5) + CVaR 桶 3 一致的公式决定 a_search
+    # 按与线上 monteCarlo.ts (selectionMode='combined') 完全一致的先验翻盘护栏 + 高危 CVaR 规则决定 a_search
     sum_v = [np.zeros(len(cands), dtype=np.float64) for cands in cand_lists]
     cnt_v = [np.zeros(len(cands), dtype=np.int32) for cands in cand_lists]
     for bidx, (si, ci, _) in enumerate(meta):
@@ -214,24 +324,35 @@ def run_public_mc_for_states(
             sum_v[si][ci] += vals[bidx]
             cnt_v[si][ci] += 1
 
-    prior_weight = 4.5
+    min_rel = max(4, worlds // 2)
     chosen_ids = []
     for si, (st, cands) in enumerate(zip(states, cand_lists)):
         ww = st['world_weights']
         wq_cvar = st['world_q_cvar']
-        tail_alpha = max(0.10, min(0.35, float(ww[3]) + 0.35 * float(ww[2])))
+        raw_tail = float(ww[3]) + 0.35 * float(ww[2])
+        tail_alpha = min(0.35, raw_tail) if raw_tail >= 0.08 else 0.0
         cvar_vals = [float(wq_cvar[cid]) for cid, _, _, _ in cands]
-        max_cvar = max(cvar_vals)
 
-        best_id = cands[0][0]
-        best_ret = -1e9
-        for ci, (cid, _clogit, cq, _cd) in enumerate(cands):
+        first_id, first_logit, first_q, first_d = cands[0]
+        cnt0 = int(cnt_v[si][0])
+        ref_val = float(sum_v[si][0] / cnt0) if cnt0 > 0 else first_q
+
+        best_id = first_id
+        best_score = first_logit
+        for ci in range(1, len(cands)):
+            cid, clogit, cq, cd = cands[ci]
             cnt = int(cnt_v[si][ci])
-            blended = (cq * prior_weight + float(sum_v[si][ci])) / (prior_weight + cnt)
-            cvar_pen = tail_alpha * min(4.0, max(0.0, max_cvar - cvar_vals[ci])) * 0.65
-            exp_ret = blended - cvar_pen
-            if exp_ret > best_ret:
-                best_ret = exp_ret
+            mc_val = float(sum_v[si][ci] / cnt) if cnt > 0 else cq
+            gain = mc_val - ref_val
+            prior_cost = 0.18 + 1.2 * math.tanh(max(0.0, first_logit - clogit) / 4.0)
+            q_gain = max(-2.0, min(2.0, cq - first_q))
+            safer = max(-0.25, min(0.25, first_d - cd))
+            cvar_gain = max(-3.0, min(3.0, cvar_vals[ci] - cvar_vals[0])) * tail_alpha * 0.5
+            reliable = (cnt >= min_rel) and (cnt0 >= min_rel) and (gain > 0.08)
+            margin = 0.75 * gain + 0.25 * q_gain + safer + cvar_gain - prior_cost
+            score = first_logit + (margin if reliable else min(-0.01, margin))
+            if score > best_score:
+                best_score = score
                 best_id = cid
         chosen_ids.append(best_id)
     return chosen_ids
@@ -509,6 +630,10 @@ def refine_trunk_on_hard_cases(
 
     for ep in range(1, args.refine_epochs + 1):
         net.train()
+        # 冻结全部 BatchNorm1d 统计量，防止 50% 难例偏斜微批污染主干移动均值/方差
+        for _m in net.modules():
+            if isinstance(_m, torch.nn.BatchNorm1d):
+                _m.eval()
         ref_net.eval()
         p_hard = hard_idx[torch.randperm(len(hard_idx))]
         h_loss_sum, kl_sum, cnt = 0.0, 0.0, 0
@@ -606,9 +731,10 @@ def refine_trunk_on_hard_cases(
 def train_meta_head(net: Gen51Flagship, ds: dict, device: torch.device, args, tag: str = '阶段 A'):
     """冻结主干训练 35 KB search_meta 元认知门控头，返回验证集扫表报告。"""
     n = len(ds['y_gain'])
-    if n < 32:
+    min_samples = 16 if args.smoke else 32
+    if n < min_samples:
         raise RuntimeError(f'{tag} 有效元认知标定样本不足: {n}')
-    split = int(n * 0.85)
+    split = max(1, min(n - 1, int(n * 0.85)))
     perm_all = torch.randperm(n)
     tr_idx, va_idx = perm_all[:split], perm_all[split:]
 
@@ -837,23 +963,10 @@ def run(args):
     for p in net.meta_parameters():
         p.requires_grad_(True)
 
-    opp_policy: OnnxOppPolicy | None = None
+    opp_policy: OnnxOppPolicy | TorchOppPolicy | None = None
     if args.opp_mode == 'nn':
-        opp_arg = (args.opp_onnx or '').strip()
-        if opp_arg.lower() == 'auto':
-            g25 = ROOT / 'models' / 'gen2.5' / 'Model_PPO.onnx'
-            opp_path = g25 if g25.is_file() else DEFAULT_OPP_ONNX
-            opp_policy = OnnxOppPolicy(opp_path)
-            print(
-                f'MC 推演对手已自动锁定: {opp_policy.tier} ({opp_policy.onnx_path.name}, '
-                f'{opp_policy.channels}ch, {opp_policy.provider})',
-                flush=True,
-            )
-        elif opp_arg and opp_arg.lower() != 'self':
-            opp_path = Path(opp_arg)
-            if not opp_path.is_absolute():
-                opp_path = ROOT / opp_path
-            opp_policy = OnnxOppPolicy(opp_path)
+        opp_policy = load_opp_policy(args.opp_onnx, device)
+        if opp_policy is not None:
             print(
                 f'MC 推演对手已锁定: {opp_policy.tier} ({opp_policy.onnx_path.name}, '
                 f'{opp_policy.channels}ch, {opp_policy.provider})',
@@ -908,6 +1021,17 @@ def run(args):
                     net.search_meta[-1].bias.copy_(torch.tensor([0.0, -2.0, -1.5], device=device))
                 final_meta_report = train_meta_head(net, ds_b, device, args, tag='阶段 B 重标')
 
+        # 若使用 PyTorch 强基线对手（如 Gen 4.1），顺手跑一次纯直觉镜像对比，直接验证是否压过基线
+        vs_opp_eval = None
+        if isinstance(opp_policy, TorchOppPolicy):
+            vs_opp_eval = paired_mirror_eval(
+                env, net, opp_policy.net, opp_policy.kind, device, args.refine_eval_deals, 965000000,
+            )
+            print(
+                f'=== 最终纯直觉镜像验收 vs {opp_policy.tier} ({args.refine_eval_deals} 种子): {vs_opp_eval} ===',
+                flush=True,
+            )
+
         report = dict(
             baseUpdate=base_update,
             mcWorlds=args.mc_worlds,
@@ -916,6 +1040,7 @@ def run(args):
             stageA=stage_a_report,
             stageB=stage_b_report,
             finalMeta=final_meta_report,
+            vsOppEval=vs_opp_eval,
         )
         (out / 'metacog_report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf8')
         print('=== Gen 5.1 全流程完成 ===', json.dumps(report, ensure_ascii=False), flush=True)
@@ -947,7 +1072,7 @@ def main():
         '--opp-onnx',
         type=str,
         default='auto',
-        help='MC 推演对手 ONNX 路径（auto 优先 models/gen2.5 否则 models/gen2.4，填 self 改用 Gen 5.0/5.1 自身）',
+        help='MC 推演对手路径（支持 .pt GPU 推理、.onnx/.onnx.part1/目录；auto 优先 models/gen4 否则 gen2.5/gen2.4；填 self 用自身）',
     )
     parser.add_argument('--lr', type=float, default=1.5e-3)
     parser.add_argument('--gain-thr', type=float, default=0.06)
@@ -964,7 +1089,7 @@ def main():
         parser.add_argument('--' + k.replace('_', '-'), type=int, default=v)
     args = parser.parse_args()
     if args.smoke:
-        args.games, args.recal_games, args.chunk_games, args.states_per_chunk = 16, 12, 16, 24
+        args.games, args.recal_games, args.chunk_games, args.states_per_chunk = 16, 12, 16, 40
         args.mc_worlds, args.workers, args.epochs, args.refine_epochs, args.refine_eval_deals, args.batch = 4, 2, 2, 1, 2, 16
         args.hard_gain_thr = 0.01
     run(args)

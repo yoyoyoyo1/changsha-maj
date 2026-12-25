@@ -206,8 +206,10 @@ params = stage0_args + [
     "--critic-lr", "5.0e-5",
     "--teacher-lr", "2.5e-4",
     "--logit-pen-coef", "1.5e-3",
-    "--mpo-gamma", "1.0",           # 保锐度镜像下降 MPO（保留 100% 先验锐度，仅按悲观净分优势定向纠偏）
+    "--mpo-gamma", "1.0",           # 保锐度镜像下降 MPO（保留 100% 先验锐度，仅按纯期望净分优势定向纠偏）
     "--mpo-tau", "4.0",
+    "--pess-beta", "0.0",           # 纯期望 q_bar 不扣方差分，放开牌效与冲大胡
+    "--base-opp-floor", "0.40",     # 快攻基线 Gen 4.1 最低 40% 保底出场，打破慢桌内卷
     "--teacher-worlds", "0",
     "--teacher-states", "4096",
     "--branch-states", "0",
@@ -344,6 +346,145 @@ run_live(trainer + ["--out", str(out)] + stage0_args)
 print("60 万局 PPO 全部完成！回传包:", out / "Gen5.0-return.zip")
 '''
 
+SPEED_FINETUNE = '''#@title 一键单格热启：Gen 5.0 牌效快攻强化特训（30 万局 · L4 22GB / A100 满血通用）
+from pathlib import Path
+from google.colab import drive
+import hashlib, os, shutil, subprocess, sys, zipfile, torch
+
+RESUME_WEIGHT_ON_DRIVE = ""     # 留空自动搜云盘最新 Gen 5.0 last_ppo.pt（完整继承 Actor/Critic/成熟上帝）
+BASE_WEIGHT_ON_DRIVE = ""       # 留空自动搜云盘最新 Gen 4.1 best_ppo.pt
+TARGET_UPDATES = 300            # 300 × 1,000 = 300,000 局牌效强化特训（L4 约 5.5 小时 / A100 约 2.5 小时，每 3 万局自动更新回传包）
+
+if not torch.cuda.is_available():
+    raise RuntimeError("请选择 L4 / A100 GPU 运行时")
+vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+n_cpu = os.cpu_count() or 8
+print(f"GPU: {torch.cuda.get_device_name(0)} ({vram_gb:.1f}GB) | CPU: {n_cpu}核 | PyTorch: {torch.__version__}")
+
+drive_root = Path("/content/drive/MyDrive")
+if not drive_root.is_dir():
+    drive.mount("/content/drive")
+
+expected = "@HASH@"
+source = drive_root / "Gen5.0-Flagship-Bundle.zip"
+work = Path("/content/gen5") / expected[:12]
+work.mkdir(parents=True, exist_ok=True)
+local = work / source.name
+shutil.copyfile(source, local)
+if hashlib.sha256(local.read_bytes()).hexdigest() != expected:
+    raise ValueError("SHA-256 不匹配，请先将新版 Gen5.0-Flagship-Bundle.zip 覆盖上传至云盘根目录")
+with zipfile.ZipFile(local) as zf:
+    zf.extractall(work)
+
+# 1) 自动检索 Gen 4.1 快攻陪练基线
+base_local = work / "weights" / "base.pt"
+base_local.parent.mkdir(parents=True, exist_ok=True)
+if not base_local.is_file():
+    chosen = Path(BASE_WEIGHT_ON_DRIVE) if BASE_WEIGHT_ON_DRIVE.strip() else None
+    kind = "zip" if (chosen and chosen.suffix.lower() == ".zip") else "pt"
+    if chosen is None:
+        cands = []
+        sroot = drive_root / "changsha-maj"
+        if sroot.is_dir():
+            for p in sroot.rglob("best_ppo.pt"):
+                if "gen5" in str(p.parent).lower():
+                    continue
+                try:
+                    m = torch.load(p, map_location="cpu", weights_only=True)
+                    if not m.get("smoke", False) and m.get("arch") in ("gen41", "v4"):
+                        cands.append((2 if m.get("arch") == "gen41" else 1, int(m.get("update", 0)), p.stat().st_mtime, "pt", p))
+                except Exception:
+                    pass
+        if not cands:
+            raise FileNotFoundError("未找到 Gen 4.1 基线权重，请填写 BASE_WEIGHT_ON_DRIVE")
+        cands.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+        _, _, _, kind, chosen = cands[0]
+    print(f"命中快攻基线 ({kind}): {chosen}")
+    if kind == "zip":
+        with zipfile.ZipFile(chosen) as zf, zf.open("best_ppo.pt") as sf, base_local.open("wb") as df:
+            shutil.copyfileobj(sf, df)
+    else:
+        shutil.copyfile(chosen, base_local)
+
+# 2) 自动检索云盘最新 Gen 5.0 权重（优先带成熟上帝的 last_ppo.pt，排除本次输出目录）
+out = drive_root / "changsha-maj" / ("gen5-speed-ft-" + expected[:12])
+resume_args = []
+if not (out / "last_ppo.pt").is_file():
+    rw = Path(RESUME_WEIGHT_ON_DRIVE) if RESUME_WEIGHT_ON_DRIVE.strip() else None
+    if rw is None and (drive_root / "changsha-maj").is_dir():
+        cands = []
+        for fname, pri in (("last_ppo.pt", 2), ("best_ppo.pt", 1)):
+            for p in (drive_root / "changsha-maj").rglob(fname):
+                p_low = str(p.parent).lower()
+                if "gen5" not in p_low or "speed-ft" in p_low or "gen51" in p_low:
+                    continue
+                try:
+                    m = torch.load(p, map_location="cpu", weights_only=True)
+                    if "model" in m and int(m.get("update", 0)) >= 20 and not m.get("smoke", False):
+                        cands.append((pri if "teacher" in m else 1, int(m.get("update", 0)), p.stat().st_mtime, p))
+                except Exception:
+                    pass
+        if not cands:
+            raise FileNotFoundError("未找到现成 Gen 5.0 权重，请填写 RESUME_WEIGHT_ON_DRIVE")
+        cands.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+        rw = cands[0][3]
+    rw_local = work / "weights" / "resume_gen5.pt"
+    shutil.copyfile(rw, rw_local)
+    if rw.name != "last_ppo.pt" and (rw.parent / "last_ppo.pt").is_file():
+        shutil.copyfile(rw.parent / "last_ppo.pt", work / "weights" / "last_ppo.pt")
+    print(f"命中 Gen 5.0 热启底座: {rw}")
+    resume_args = ["--resume-weights", str(rw_local)]
+else:
+    print(f"检测到特训断点 {out / 'last_ppo.pt'}，直接无缝续训！")
+
+# 3) Node 24 + ONNX 依赖 + 单色查表
+nver = subprocess.check_output(["node", "-v"], text=True).strip() if shutil.which("node") else "v0"
+if int(nver[1:].split(".")[0]) < 24:
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "nodejs-wheel>=24,<25"], check=True)
+try:
+    import onnx, onnxruntime  # noqa: F401
+except ImportError:
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "onnx>=1.17", "onnxruntime>=1.20"], check=True)
+subprocess.run(["node", "scripts/nanikiru/table.ts"], cwd=work, check=True)
+
+run_env = os.environ.copy()
+run_env.update(PYTHONPATH=f"{work}/training/colab:{work}/training/ppo", OMP_NUM_THREADS="2", MKL_NUM_THREADS="2", UV_THREADPOOL_SIZE="2")
+trainer = [sys.executable, "-u", "training/ppo/gen5_train.py", "--base", str(base_local)]
+
+def run_live(cmd):
+    with subprocess.Popen(cmd, cwd=work, env=run_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", bufsize=1) as proc:
+        for line in proc.stdout:
+            print(line, end="", flush=True)
+        if proc.wait():
+            raise subprocess.CalledProcessError(proc.returncode, cmd)
+
+# 牌效快攻强化：50%对抗(30% 1v3 + 20% 3v1) | 40%快攻基线保底 | pess=0纯期望 | 自适应CVaR(3%~12%) | MPO(1.0/4.0)
+run_live(
+    trainer
+    + [
+        "--out", str(out),
+        "--warm", "2",
+        "--updates", str(TARGET_UPDATES),
+        "--actor-lr", "1.8e-5",
+        "--mpo-gamma", "1.0",
+        "--mpo-tau", "4.0",
+        "--pess-beta", "0.0",
+        "--base-opp-floor", "0.40",
+        "--teacher-worlds", "128",
+        "--branch-states", "1024",
+        "--batch", "2048",
+        "--infer-batch", "4096",
+        "--workers", str(min(11, max(6, n_cpu - 1))),
+        "--eval-workers", str(min(8, max(4, n_cpu // 2))),
+        "--eval-every", "30",
+        "--pool-every", "40",
+        "--save-every", "10",
+    ]
+    + resume_args
+)
+print("Gen 5.0 牌效快攻强化特训完成！回传包:", out / "Gen5.0-return.zip")
+'''
+
 
 def build_notebook(digest: str):
     intro = """# 长沙麻将 Gen 5.0 旗舰版 · A100 满血 60 万局 PPO 一键炼丹包
@@ -352,7 +493,7 @@ def build_notebook(digest: str):
 ### 本版核心升级（A100 满血榨干 + 动力学根治）
 - **零等待直入 60 万局 PPO**：自动检索并校验云盘已完成的干净 `stage0_best.pt` 蒸馏底座，省去 1 小时重复蒸馏直接开跑 60 万局 PPO（无现成底座时自动先跑 Stage 0）。
 - **榨干 A100 硬件潜力**：TF32 + BF16 Tensor Cores 全开 + CUDA Fused AdamW + 采样环解耦 Critic（对局内循环 Node 11 核零空等，终局后 4096 大批一次性满载过 Critic）+ 微批 2048 零梯度累积 + 128 世界 × 128 局 16,384 并行块 + 1,024 条 1 圈真分支 + 8 核极速评测。
-- **彻底根治“越练越糊”与坍缩**：修复 `anchor_kl` 误除 `soften` 的高温拉糊陷阱（对齐清晰原分布）、熵地板预留 10% 决断余量（`soften=1.0`）、悲观下置信界 MPO(`0.84 / 3.5`)、PPO 期冻结 Actor BN + 轮末温和 EMA BN 刷新、独立 `qGate` 参数组唤醒 4 隐世界内化 Q。"""
+- **彻底根治“越练越糊”与偏守掉速**：修复 `anchor_kl` 误除 `soften` 陷阱、保锐度 `MPO(1.0 / 4.0)`、纯期望 `pess_beta=0.0` + 自适应 CVaR（安全/早中巡仅 3%，高危升至 12%）、攻防均衡 4,096 题库、50% 强对手对抗（30% 1v3 + 20% 3v1）与 40% 快攻基线保底、PPO 期冻结 Actor BN + 轮末温和 EMA BN 刷新。"""
     cells = [dict(cell_type='markdown', metadata={}, source=intro.splitlines(True), id='overview')]
     for cid, code in [('setup', SETUP.replace('@HASH@', digest)), ('gates', GATES), ('train', TRAIN)]:
         ast.parse(code)
@@ -426,9 +567,15 @@ def main():
     one_cell_path = args.out / 'run_gen5_a100_60w.py'
     one_cell_path.write_text(one_cell, encoding='utf8')
 
+    speed_ft = SPEED_FINETUNE.replace('@HASH@', digest)
+    ast.parse(speed_ft)
+    speed_ft_path = args.out / 'run_gen5_speed_finetune.py'
+    speed_ft_path.write_text(speed_ft, encoding='utf8')
+
     print(f'已生成 Gen 5.0 旗舰训练包: {target} ({target.stat().st_size:,} bytes) SHA-256={digest}')
     print(f'已生成配套笔记本: {nb_path}')
     print(f'已生成单格一键脚本: {one_cell_path}')
+    print(f'已生成牌效热启特训脚本: {speed_ft_path}')
 
 
 if __name__ == '__main__':

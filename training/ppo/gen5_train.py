@@ -296,11 +296,16 @@ def rollout_stage0_sl(env: MultiProcessVecEnv, base_net, base_kind: str, device:
 
 
 def roles_for_v5(n: int, update: int):
-    """70% 自博弈 + 30% 对抗 PFSP 强对手池，轮换 1v3 / 3v1 座位。"""
+    """50% 自博弈 + 50% 对抗 PFSP 强对手池（30% 1v3 高压快攻 + 20% 3v1 控场），轮换座位。"""
     modes = []
     for i in range(n):
         k = (i * 7 + update) % 10
-        count = 3 if k < 3 else 0
+        if k < 3:
+            count = 3  # 30% 1v3：单挑三家强对手，专练牌效与抢听速度
+        elif k < 5:
+            count = 1  # 20% 3v1：三打一强对手，兼顾慢桌防守与围剿
+        else:
+            count = 0  # 50% 四家自博弈
         offset = (i // 10 + update) % 4
         seats = [(offset + j) % 4 for j in range(count)]
         modes.append([int(s in seats) for s in range(4)])
@@ -661,14 +666,24 @@ class PFSPPool:
             drop_idx = max(range(1, len(self.entries) - 1), key=lambda i: self.entries[i]['ema_net'])
             self.entries.pop(drop_idx)
 
-    def sample(self, rng: np.random.Generator) -> dict:
+    def sample(self, rng: np.random.Generator, base_floor: float = 0.40) -> dict:
         if len(self.entries) == 1:
             return self.entries[0]
-        # PFSP：我们赢越少（ema_net 越低）的强对手抽中权重越高
+        # PFSP：我们赢越少（ema_net 越低）的强对手抽中权重越高；同时给第 0 项快攻基线保底 base_floor，防慢桌内卷
         scores = np.array([-e['ema_net'] / 0.6 for e in self.entries], dtype=np.float64)
         scores -= scores.max()
         probs = np.exp(scores)
         probs = 0.85 * (probs / probs.sum()) + 0.15 / len(self.entries)
+        floor = max(0.0, min(0.85, float(base_floor)))
+        # 动态快攻保底：未打赢基线 (ema_net <= 0) 时守住 floor，打正后平滑衰减至 0.15 防遗忘底线，把局数交给更强的新锚点
+        if floor > 0.15 and self.entries[0]['games'] > 0 and self.entries[0]['ema_net'] > 0.0:
+            floor = max(0.15, floor - 0.5 * float(self.entries[0]['ema_net']))
+        if floor > 0.0 and probs[0] < floor:
+            rem = float(probs[1:].sum())
+            if rem > 1e-12:
+                probs[1:] *= (1.0 - floor) / rem
+            probs[0] = floor
+        probs /= probs.sum()
         idx = int(rng.choice(len(self.entries), p=probs))
         return self.entries[idx]
 
@@ -800,8 +815,9 @@ def run(args):
     last_ckpt = out / 'last_ppo.pt'
     best_ckpt = out / 'best_ppo.pt'
 
+    has_resume_weights = args.resume_weights is not None and args.resume_weights.is_file()
     # 若外部传入了现成通过验收的 stage0_best.pt，严格校验结构后直接复用，零等待直入 60 万局 PPO
-    if not last_ckpt.exists() and not stage0_ckpt.exists() and args.stage0_from is not None and args.stage0_from.is_file():
+    if not last_ckpt.exists() and not has_resume_weights and not stage0_ckpt.exists() and args.stage0_from is not None and args.stage0_from.is_file():
         s0_ext = torch.load(args.stage0_from, map_location='cpu', weights_only=True)
         actor.load_state_dict(s0_ext['model'])
         critic.load_state_dict(s0_ext['critic'])
@@ -818,7 +834,7 @@ def run(args):
             # =====================================================================
             # STAGE 0: 流式知识蒸馏冷启动（6× 花色增广 + V5 Critic + 追平基线硬门槛）
             # =====================================================================
-            if not last_ckpt.exists() and not stage0_ckpt.exists():
+            if not last_ckpt.exists() and not has_resume_weights and not stage0_ckpt.exists():
                 sl_opt = _make_adamw(
                     list(actor.parameters()) + list(critic.parameters()),
                     lr=args.sl_lr,
@@ -914,12 +930,12 @@ def run(args):
             pfsp = PFSPPool(max_size=8)
             pfsp.add(base_name, base_kind, base_net.state_dict())
 
-            _hw_keys = {'workers', 'eval_workers', 'batch', 'infer_batch', 'stage0_from'}
+            _hw_keys = {'workers', 'eval_workers', 'batch', 'infer_batch', 'stage0_from', 'resume_weights'}
             signature = {
                 k: v for k, v in vars(args).items()
                 if not isinstance(v, Path) and v is not None and k not in _hw_keys
             }
-            signature['upgrade'] = 'gen5-a100-ppo60w-v3'
+            signature['upgrade'] = 'gen5-a100-ppo60w-v4-speed'
             start_u, record, anchor_version, history = 0, -float('inf'), 0, []
 
             if last_ckpt.exists():
@@ -940,6 +956,36 @@ def run(args):
                 for pe in saved.get('pfspPool', []):
                     pfsp.entries.append(pe)
                 del saved
+            elif has_resume_weights:
+                rw = torch.load(args.resume_weights, map_location='cpu', weights_only=True)
+                actor.load_state_dict(rw['model'])
+                if 'critic' in rw:
+                    critic.load_state_dict(rw['critic'])
+                if 'teacher' in rw:
+                    teacher.load_state_dict(rw['teacher'])
+                    teacher_src = args.resume_weights.name
+                else:
+                    sibling_last = args.resume_weights.parent / 'last_ppo.pt'
+                    if sibling_last.is_file():
+                        sl = torch.load(sibling_last, map_location='cpu', weights_only=True)
+                        if 'teacher' in sl:
+                            teacher.load_state_dict(sl['teacher'])
+                            teacher_src = 'sibling last_ppo.pt'
+                        else:
+                            teacher.init_from_actor(actor)
+                            teacher_src = 'fresh-init'
+                        del sl
+                    else:
+                        teacher.init_from_actor(actor)
+                        teacher_src = 'fresh-init'
+                anchor.load_state_dict(actor.state_dict())
+                pfsp.add('gen5-init', 'v5', actor.state_dict())
+                print(
+                    f'=== 牌效热启特训：已继承 {args.resume_weights} (update={rw.get("update", "?")}, '
+                    f'teacher={teacher_src})，重置锚点直入强化！ ===',
+                    flush=True,
+                )
+                del rw
             else:
                 s0 = torch.load(stage0_ckpt, map_location='cpu', weights_only=True)
                 actor.load_state_dict(s0['model'])
@@ -957,7 +1003,7 @@ def run(args):
             print(
                 f'=== Stage 1 Gen 5.0 旗舰 PPO: {max(0, start_u - args.warm) * args.envs:,}/{goal:,} 局 | '
                 f'{args.teacher_worlds}世界×{args.teacher_states}局 | 1圈分支×{args.branch_states}局 | '
-                f'MPO({args.mpo_gamma}/{args.mpo_tau}) ===',
+                f'MPO({args.mpo_gamma}/{args.mpo_tau}, pess={args.pess_beta}) | 快攻保底={int(args.base_opp_floor * 100)}% ===',
                 flush=True,
             )
 
@@ -986,8 +1032,8 @@ def run(args):
                 teacher_opt.param_groups[0]['lr'] = 0.0 if warm else t_lr * 0.2
                 teacher_opt.param_groups[1]['lr'] = t_lr
 
-                # PFSP 抽样对手（仅把抽中的 1 个对手搬上 GPU，零显存膨胀）
-                opp_entry = pfsp.sample(rng_pfsp)
+                # PFSP 抽样对手（仅把抽中的 1 个对手搬上 GPU，带快攻基线保底防慢桌内卷）
+                opp_entry = pfsp.sample(rng_pfsp, base_floor=args.base_opp_floor)
                 opp_net = pfsp.build_model_on(opp_entry, device, base_net)
 
                 t_roll = monotonic()
@@ -1049,7 +1095,7 @@ def run(args):
                 )
                 teacher_sec = monotonic() - t_tea
 
-                # 108 槽严格守恒 128 世界边际化 + 4 语义桶 + 悲观下置信 MPO
+                # 108 槽严格守恒 128 世界边际化 + 攻防平衡保锐度 MPO + 自适应 CVaR 4 语义桶
                 t_mw = monotonic()
                 t_states, t_weight = 0, 0.0
                 if not warm:
@@ -1059,6 +1105,7 @@ def run(args):
                         worlds=args.teacher_worlds,
                         mpo_gamma=args.mpo_gamma,
                         mpo_tau=args.mpo_tau,
+                        pess_beta=args.pess_beta,
                         batch_size=args.infer_batch,
                         precomputed=precomputed_beliefs,
                     )
@@ -1204,6 +1251,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--base', type=Path, default=ROOT / 'weights/base.pt')
     parser.add_argument('--stage0-from', type=Path, default=None, help='可选：直接复用已有 stage0_best.pt，零等待直入 60 万局 PPO')
+    parser.add_argument('--resume-weights', type=Path, default=None, help='可选：热启已有 Gen 5.0 last_ppo.pt / best_ppo.pt 做牌效快攻强化微调（不触发旧签名冲突）')
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--smoke', action='store_true')
     parser.add_argument('--sl-lr', type=float, default=3e-4)
@@ -1215,6 +1263,8 @@ def main():
     parser.add_argument('--logit-pen-coef', type=float, default=1.5e-3)
     parser.add_argument('--mpo-gamma', type=float, default=1.0)
     parser.add_argument('--mpo-tau', type=float, default=4.0)
+    parser.add_argument('--pess-beta', type=float, default=0.0, help='多世界方差悲观扣分系数（默认 0.0 纯期望，不压制快攻与冲大胡）')
+    parser.add_argument('--base-opp-floor', type=float, default=0.40, help='PFSP 对手池快攻基线最低出场保底比例（默认 0.40）')
     # 设为 0 的硬件吞吐参数由 resolve_hardware_profile 按 A100 (>=38GB) / L4 自动满血适配
     for key, val in dict(
         envs=1000, workers=0, eval_workers=0, sl_updates=120, sl_eval_deals=256,
