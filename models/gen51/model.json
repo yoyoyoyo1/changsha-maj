@@ -52,7 +52,7 @@
   ],
   "opset": 17,
   "smoke": false,
-  "sha256": "374c8a7763fee4936a404107ea59c22a1fa09ca5f83b068405d311711b90f59e",
+  "sha256": "9202713821f2fbe9db699cdeb12caba5eea21af18adb724a55f021b795dbd7e1",
   "verifiedBatchSizes": [
     1,
     16
@@ -196,5 +196,6 @@
         "drawRate": 0.0439
       }
     }
-  }
+  },
+  "weightDtype": "float16"
 }

@@ -108,6 +108,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   const attachVite = options.attachVite ?? true;
 
   let ownedPolicy: GameAIPolicy | null = null;
+  let aiLoadError: string | null = null;
   if (options.aiPolicy !== undefined) {
     rm.setAIPolicy(options.aiPolicy);
   } else if (!rm.getAIPolicy()) {
@@ -118,8 +119,11 @@ export async function createAppServer(options: AppServerOptions = {}) {
         console.log(
           `[AI] 已接入 ONNX 实战策略 ${ownedPolicy.name} (${ownedPolicy.modelPath}, epoch=${ownedPolicy.info?.epoch ?? '?'})`,
         );
+      } else {
+        aiLoadError = '未检测到可用模型目录 (models/gen51)';
       }
     } catch (err) {
+      aiLoadError = err instanceof Error ? err.message : String(err);
       console.error('[AI] ONNX 模型加载失败，回退内置规则策略:', err);
     }
   }
@@ -174,7 +178,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
   // ==================== REST API ROUTES ====================
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, service: 'yuelu-teahouse-mahjong', ai: rm.getAIStatus() });
+    res.json({
+      ok: true,
+      service: 'yuelu-teahouse-mahjong',
+      ai: rm.getAIStatus(),
+      ...(aiLoadError ? { aiLoadError } : {}),
+    });
   });
 
   app.get('/api/ai/profiles', (_req, res) => {

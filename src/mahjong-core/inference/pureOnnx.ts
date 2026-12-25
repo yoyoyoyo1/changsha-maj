@@ -204,7 +204,9 @@ function decodeTensorProto(buf: Uint8Array): { name: string; tensor: InternalTen
     data = new Float32Array(size);
   }
 
-  return { name, tensor: { data, dims, dtype } };
+  // FP16/FP64 权重已解码为 Float32Array，统一标为 dtype=1 以便全部驻留 Wasm SIMD128 高速权重区
+  const outDtype = dtype === 10 || dtype === 11 ? 1 : dtype;
+  return { name, tensor: { data, dims, dtype: outDtype } };
 }
 
 function decodeAttributeProto(buf: Uint8Array): { name: string; attr: OnnxAttr } {
