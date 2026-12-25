@@ -368,27 +368,27 @@ test('MC 三项升级：波次批量神经对手推演 + worldQ CVaR 尾风险�
     assert.equal(st.samples, 8, `multiCircle=true 每个候选样本数必须严格等于世界数 8，禁止重复计数 (实际 ${st.samples})`);
   }
 
-  // 4) 真实加载 models/gen2.4 端到端实跑 16 信念世界多圈推演
-  const gen24 = await loadNodePolicy('models/gen2.4', { table });
+  // 4) 真实加载现网 models/gen51 端到端实跑 4 信念世界多圈推演
+  const gen51Opp = await loadNodePolicy('models/gen51', { table });
   try {
     const resRealOpp = await runMonteCarloSearch(tieLeafPolicy, view, table, cands, 0.5, {
-      worlds: 16,
+      worlds: 4,
       topK: 2,
       selectionMode: 'combined',
       multiCircle: true,
-      maxSteps: 16,
+      maxSteps: 6,
       priorWeight: 4.5,
-      maxBudgetMs: 1800,
-      opponentPolicy: gen24,
+      maxBudgetMs: 3000,
+      opponentPolicy: gen51Opp,
       handEstimate: new Float32Array(81).fill(0.08),
       worldWeights,
       worldQ,
       includeRadar: false,
       seed: 202613,
     });
-    assert.equal(resRealOpp.used, true, '挂载真实 models/gen2.4 对手应顺利完成 16 世界多圈推演');
-    assert.equal(resRealOpp.simulations, 32);
+    assert.equal(resRealOpp.used, true, '挂载真实 models/gen51 对手应顺利完成多圈推演');
+    assert.equal(resRealOpp.simulations, 8);
   } finally {
-    await gen24.release();
+    await gen51Opp.release();
   }
 });

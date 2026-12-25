@@ -293,9 +293,11 @@ export async function buildAIAdvice(
   options: { deep?: boolean } = {},
 ): Promise<AIAdviceResult> {
   const [pred] = await policy.predict([view]);
-  const candidates = options.deep ? searchCandidates(view, pred) :
+  // 线上默认纯裸网直出，仅当显式设置 MAHJONG_ENABLE_MC=1 时允许开启深度 MC 推演
+  const allowDeepMC = options.deep === true && process.env.MAHJONG_ENABLE_MC === '1';
+  const candidates = allowDeepMC ? searchCandidates(view, pred) :
     extractTopCandidates(view, pred.logits, pred.id, 3).candidates;
-  if (!options.deep || candidates.length < 2) {
+  if (!allowDeepMC || candidates.length < 2) {
     return {
       turnId,
       turnPhase: view.turnPhase as AIAdviceResult['turnPhase'],
@@ -393,19 +395,20 @@ export async function buildAIAdvice(
   };
 }
 
-/** 房间 AI 决策入口：统一按 4 档难度策略选牌；Gen 5.1 在满血档（quehao）下默认按 'auto' 自主决定是否开启蒙特卡洛。 */
+/** 房间 AI 决策入口：统一按 5 档纯神经网裸网直出（默认全局关闭在线 MC 搜索）。 */
 export async function predictWithThinking(
   policy: GameAIPolicy,
   view: PlayerView,
-  thinkingMode: boolean | 'auto' = 'auto',
+  thinkingMode: boolean | 'auto' = false,
   existingPred?: GameAIPrediction,
   difficulty: AIProfileId = DEFAULT_AI_DIFFICULTY,
 ): Promise<GameAIPrediction> {
   const diffId: AIDifficultyId = normalizeAIProfile(difficulty);
   const table = policy.table ?? loadOrBuildSuitTable();
+  const enableMC: boolean | 'auto' = process.env.MAHJONG_ENABLE_MC === '1' ? thinkingMode : false;
   const res = await decideWithDifficulty(policy, view, diffId, {
-    enableMC: thinkingMode,
-    opponentPolicy: () => loadFastSearchOpponentPolicy(table),
+    enableMC,
+    opponentPolicy: enableMC ? () => loadFastSearchOpponentPolicy(table) : undefined,
     existingPred,
     table,
     includeRadar: false,

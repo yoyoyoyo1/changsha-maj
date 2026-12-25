@@ -88,7 +88,7 @@ export const AI_DIFFICULTY_CONFIGS: Readonly<Record<AIDifficultyId, AIDifficulty
     shortLabel: '雀豪',
     title: '雀豪 · 满血高手',
     badge: '满血',
-    description: 'Gen 5.1 旗舰满血最优解（含元认知自适应思考），攻守兼备，稳健灵动',
+    description: 'Gen 5.1 旗舰裸网满血最优解，攻守兼备，极速灵动',
     enableMC: false,
     qGap: 0.0,
     temp: 0.0,

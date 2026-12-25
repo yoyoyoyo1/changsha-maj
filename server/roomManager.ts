@@ -1465,7 +1465,7 @@ export class RoomManager {
       const pred = await predictWithThinking(
         policy,
         view,
-        'auto',
+        false,
         undefined,
         getSeatAIDifficulty(room.settings, seatIdx),
       );
@@ -1965,7 +1965,7 @@ export class RoomManager {
         for (let i = 0; i < seats.length; i++) {
           if (room.submittedReactions.has(seats[i])) continue;
           const seatDiff = getSeatAIDifficulty(room.settings, seats[i]);
-          preds[i] = await predictWithThinking(policy, views[i], 'auto', preds[i], seatDiff);
+          preds[i] = await predictWithThinking(policy, views[i], false, preds[i], seatDiff);
         }
         if (room.turnId !== turnId || room.phase !== 'playing' || room.turnPhase !== 'react') return;
         for (let i = 0; i < seats.length; i++) {
@@ -2377,7 +2377,7 @@ export class RoomManager {
             const pred = await predictWithThinking(
               policy,
               view,
-              'auto',
+              false,
               undefined,
               getSeatAIDifficulty(room.settings, seatIdx),
             );
