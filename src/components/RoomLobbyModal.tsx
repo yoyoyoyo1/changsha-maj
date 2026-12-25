@@ -2,11 +2,22 @@ import React, { useState } from 'react';
 import { BREED_MAP } from '../shared/catBreeds';
 import {
   AI_PROFILE_CATALOG,
+  DEFAULT_AI_PROFILE,
   getAIProfileShortLabel,
+  getSeatAIDifficulty,
+  isUniformSeatAIProfiles,
+  normalizeAIProfile,
+  normalizeSeatAIProfiles,
   VALID_TOTAL_ROUNDS,
 } from '../shared/matchConfig';
 import { CatAvatar } from './CatAvatar';
-import type { AIProfileOption, RoomSettings, RoomStateSnapshot } from '../shared/types';
+import type {
+  AIDifficultyId,
+  AIProfileOption,
+  RoomSettings,
+  RoomStateSnapshot,
+  SeatAIDifficulties,
+} from '../shared/types';
 import { Copy, Check, Eye, Play, Users, LogOut, Sparkles } from './icons';
 
 interface RoomLobbyModalProps {
@@ -43,10 +54,27 @@ export const RoomLobbyModal: React.FC<RoomLobbyModalProps> = ({
     AI_PROFILE_CATALOG.map((item) => ({
       ...item,
       available: true,
-      isDefault: item.id === 'gen4',
+      isDefault: item.id === DEFAULT_AI_PROFILE,
     }))
   ).filter((p) => p.available);
-  const currentAIProfile = room.settings.aiProfile ?? 'auto';
+  const currentAIProfile = normalizeAIProfile(room.settings.aiProfile);
+  const seatAIProfiles = normalizeSeatAIProfiles(room.settings.seatAIProfiles, currentAIProfile);
+  const aiSeats = room.players.filter((p) => p.isAI).map((p) => p.seatIndex);
+  const allSeatsUniform =
+    aiSeats.length > 0
+      ? aiSeats.every((seat) => seatAIProfiles[seat] === seatAIProfiles[aiSeats[0]])
+      : isUniformSeatAIProfiles(seatAIProfiles);
+  const uniformProfileId: AIDifficultyId | null = allSeatsUniform
+    ? aiSeats.length > 0
+      ? seatAIProfiles[aiSeats[0]]
+      : seatAIProfiles[0]
+    : null;
+
+  const handleSeatDifficultyChange = (seatIdx: number, diffId: AIDifficultyId) => {
+    const nextSeats = [...seatAIProfiles] as SeatAIDifficulties;
+    nextSeats[seatIdx] = diffId;
+    onUpdateSettings({ seatAIProfiles: nextSeats });
+  };
 
   const inviteUrl = `${window.location.origin}${window.location.pathname}?room=${room.roomCode}`;
 
@@ -155,23 +183,9 @@ export const RoomLobbyModal: React.FC<RoomLobbyModalProps> = ({
           </div>
 
           <div className="flex flex-col justify-between">
-            <div className="mb-1.5 text-xs font-semibold text-[#e6c37a]">抓鸟数量</div>
-            <div className="grid grid-cols-4 gap-1">
-              {([0, 2, 4, 6] as const).map((cnt) => (
-                <button
-                  key={cnt}
-                  type="button"
-                  disabled={!isHost}
-                  onClick={() => onUpdateSettings({ birdCount: cnt })}
-                  className={`font-num rounded py-1.5 text-xs font-bold transition-colors ${
-                    room.settings.birdCount === cnt
-                      ? 'bg-[#c99b44] text-[#1a1008]'
-                      : 'bg-[#26180f] text-[#bca585] hover:bg-[#382417]'
-                  } disabled:cursor-not-allowed disabled:opacity-75`}
-                >
-                  {cnt}鸟
-                </button>
-              ))}
+            <div className="mb-1.5 text-xs font-semibold text-[#e6c37a]">抓鸟规则</div>
+            <div className="font-num flex items-center justify-center rounded border border-[#4a3320] bg-[#1e130c] py-1.5 text-xs font-bold text-[#e6c37a]">
+              固定扎 2 鸟
             </div>
           </div>
 
@@ -209,26 +223,31 @@ export const RoomLobbyModal: React.FC<RoomLobbyModalProps> = ({
 
           <div className="border-t border-[#2e1e13] pt-2.5 sm:col-span-2 lg:col-span-4">
             <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1 text-xs">
-              <span className="font-semibold text-[#e6c37a]">AI 补位类别</span>
+              <span className="font-semibold text-[#e6c37a]">AI 难度（一键统一 / 下方可按座位单设）</span>
               <span className="text-[11px] text-[#9b8366]">
-                {(
-                  availableAIProfiles.find((p) => p.id === currentAIProfile) ??
-                  availableAIProfiles.find((p) => p.isDefault) ??
-                  availableAIProfiles[0]
-                )?.description ?? ''}
+                {uniformProfileId === null
+                  ? '当前各 AI 座位为混搭强度'
+                  : (
+                      availableAIProfiles.find((p) => p.id === uniformProfileId) ??
+                      availableAIProfiles.find((p) => p.isDefault) ??
+                      availableAIProfiles[0]
+                    )?.description ?? ''}
               </span>
             </div>
             <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
               {availableAIProfiles.map((profile) => {
-                const active =
-                  currentAIProfile === profile.id ||
-                  (currentAIProfile === 'auto' && Boolean(profile.isDefault));
+                const active = uniformProfileId === profile.id;
                 return (
                   <button
                     key={profile.id}
                     type="button"
                     disabled={!isHost}
-                    onClick={() => onUpdateSettings({ aiProfile: profile.id })}
+                    onClick={() =>
+                      onUpdateSettings({
+                        aiProfile: profile.id,
+                        seatAIProfiles: [profile.id, profile.id, profile.id, profile.id],
+                      })
+                    }
                     className={`flex items-center justify-between gap-1.5 rounded px-2.5 py-1.5 text-xs font-bold transition-colors ${
                       active
                         ? 'bg-[#c99b44] text-[#1a1008]'
@@ -247,28 +266,6 @@ export const RoomLobbyModal: React.FC<RoomLobbyModalProps> = ({
                 );
               })}
             </div>
-            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[#2e1e13]/80 pt-2 text-xs">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="font-semibold text-[#e6c37a]">AI 深度思考</span>
-                <span className="text-[11px] text-[#9b8366]">
-                  关键局面自动蒙特卡洛多世界推演（普通巡目仍秒出）
-                </span>
-              </div>
-              <button
-                type="button"
-                disabled={!isHost}
-                onClick={() =>
-                  onUpdateSettings({ aiThinkingMode: !room.settings.aiThinkingMode })
-                }
-                className={`rounded px-2.5 py-1 text-xs font-bold transition-colors disabled:cursor-not-allowed disabled:opacity-55 ${
-                  room.settings.aiThinkingMode
-                    ? 'bg-[#c99b44] text-[#1a1008]'
-                    : 'bg-[#26180f] text-[#bca585] hover:bg-[#382417]'
-                }`}
-              >
-                {room.settings.aiThinkingMode ? '蒙特卡洛长考 · 开启' : '极速直觉 · 关闭'}
-              </button>
-            </div>
           </div>
         </div>
 
@@ -277,6 +274,7 @@ export const RoomLobbyModal: React.FC<RoomLobbyModalProps> = ({
           {room.players.map((p) => {
             const isMine = p.userId === myUserId;
             const breed = BREED_MAP[p.catConfig.breed];
+            const seatDiff = getSeatAIDifficulty(room.settings, p.seatIndex);
             return (
               <div
                 key={p.seatIndex}
@@ -295,7 +293,7 @@ export const RoomLobbyModal: React.FC<RoomLobbyModalProps> = ({
                     </span>
                     <span>
                       {p.isAI
-                        ? `AI · ${getAIProfileShortLabel(room.settings.aiProfile)}`
+                        ? `AI · ${getAIProfileShortLabel(seatDiff)}`
                         : isMine
                           ? '我'
                           : '茶客'}
@@ -315,6 +313,30 @@ export const RoomLobbyModal: React.FC<RoomLobbyModalProps> = ({
                 </div>
 
                 <div className="mt-3 space-y-1.5">
+                  {p.isAI && (
+                    <div className="grid grid-cols-4 gap-1" role="group" aria-label={`${WIND_LABELS[p.seatIndex]} AI 强度`}>
+                      {availableAIProfiles.map((profile) => {
+                        const seatActive = seatDiff === profile.id;
+                        return (
+                          <button
+                            key={profile.id}
+                            type="button"
+                            disabled={!isHost}
+                            aria-label={`${WIND_LABELS[p.seatIndex]} AI 设为${profile.label}`}
+                            aria-pressed={seatActive}
+                            onClick={() => handleSeatDifficultyChange(p.seatIndex, profile.id)}
+                            className={`rounded py-1 text-[10px] font-bold transition-colors ${
+                              seatActive
+                                ? 'bg-[#c99b44] text-[#1a1008]'
+                                : 'bg-[#26180f] text-[#bca585] hover:bg-[#382417]'
+                            } disabled:cursor-not-allowed disabled:opacity-75`}
+                          >
+                            {profile.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                   {!isMine && p.seatIndex !== mySeat && (
                     <button
                       type="button"

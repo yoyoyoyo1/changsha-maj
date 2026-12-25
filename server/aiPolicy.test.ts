@@ -7,7 +7,13 @@ import { chooseGen0 } from '../src/mahjong-core/ai/gen0.ts';
 import { encodeBatch } from '../src/mahjong-core/features/encoder.ts';
 import { loadOrBuildSuitTable } from '../src/mahjong-core/inference/nodePolicy.ts';
 import { createDefaultCatConfig } from '../src/shared/catBreeds.ts';
-import { getAIProfileLabel, getAIProfileShortLabel, normalizeAIProfile } from '../src/shared/matchConfig.ts';
+import {
+  formatRoomAISummary,
+  getAIProfileLabel,
+  getAIProfileShortLabel,
+  getSeatAIDifficulty,
+  normalizeAIProfile,
+} from '../src/shared/matchConfig.ts';
 import type { PaipuAIReview, PaipuRecord, UserProfile } from '../src/shared/types.ts';
 import {
   analyzeRoundDecisions,
@@ -458,74 +464,77 @@ test('AI 一选提示与牌谱复盘分析可输出合法 Top-3、预期净分�
   }
 });
 
-test('开房可以切换四档 AI，蒸馏模型独立加载并兼容下线旧编号', async () => {
+test('单模型 Gen 4.1 驱动四档纯网难度（初心/雀士/雀杰/雀豪），支持各座位独立配置强度并默认2鸟无深度思考', async () => {
   const profiles = listAIProfileOptions();
+  assert.deepEqual(
+    profiles.map((p) => p.id),
+    ['chuxin', 'queshi', 'quejie', 'quehao'],
+  );
   const byId = new Map(profiles.map((p) => [p.id, p]));
-  assert.equal(byId.get('gen4')?.available, true);
-  assert.equal(byId.get('gen4')?.isDefault, true);
-  assert.equal(byId.get('gen3.5')?.available, true);
-  assert.equal(byId.get('gen3.5')?.isDefault, false);
-  assert.equal(normalizeAIProfile('gen3.8'), 'auto');
-  assert.equal(normalizeAIProfile('gen3.4'), 'auto');
-  assert.equal(normalizeAIProfile('v2-gen3'), 'auto');
-  assert.equal(normalizeAIProfile('gen1'), 'auto');
-  assert.equal(normalizeAIProfile('rule'), 'auto');
-  assert.equal(getAIProfileLabel('gen4'), 'V4 Gen 4.1 · 雀圣');
-  assert.equal(getAIProfileShortLabel('gen4'), 'Gen4.1');
-  assert.ok(!byId.has('gen3.4' as never));
-  assert.ok(!byId.has('v2-gen3' as never));
-  assert.ok(!byId.has('gen1' as never));
-  assert.ok(!byId.has('rule' as never));
+  assert.equal(byId.get('quehao')?.available, true);
+  assert.equal(byId.get('quehao')?.isDefault, true);
+  assert.equal(byId.get('quejie')?.available, true);
+  assert.equal(byId.get('queshi')?.available, true);
+  assert.equal(byId.get('chuxin')?.available, true);
+
+  // 旧编号兼容映射
+  assert.equal(normalizeAIProfile('auto'), 'quehao');
+  assert.equal(normalizeAIProfile('quesheng'), 'quehao');
+  assert.equal(normalizeAIProfile('gen4'), 'quehao');
+  assert.equal(normalizeAIProfile('gen3.5'), 'quejie');
+  assert.equal(normalizeAIProfile('gen2.4'), 'queshi');
+  assert.equal(normalizeAIProfile('gen1.5'), 'chuxin');
+  assert.equal(getAIProfileLabel('quehao'), '雀豪 · 满血高手');
+  assert.equal(getAIProfileShortLabel('quehao'), '雀豪');
+  assert.equal(getAIProfileShortLabel('chuxin'), '初心');
 
   const policy = await loadDefaultGamePolicy();
-  assert.ok(policy, '应加载默认 V4 Gen 4 模型');
+  assert.ok(policy, '应加载默认 Gen 4.1 ONNX 单模型');
   const manager = new RoomManager(noopStore, policy);
   try {
-    const lobbyRoom = manager.createRoom(host, {
+    // 默认开房应绑定为雀豪、2鸟、关闭深度思考，且四座初始化为雀豪
+    const defaultRoom = manager.createRoom(host, {
       isSinglePlayer: false,
-      settings: { totalRounds: 1, birdCount: 2, aiProfile: 'gen4' },
+      settings: { totalRounds: 1 },
     });
-    assert.equal(await manager.resolveRoomAIPolicy(lobbyRoom), policy, '同档位应直接复用默认策略实例');
+    assert.equal(defaultRoom.settings.birdCount, 2);
+    assert.equal(defaultRoom.settings.aiProfile, 'quehao');
+    assert.deepEqual(defaultRoom.settings.seatAIProfiles, ['quehao', 'quehao', 'quehao', 'quehao']);
+    assert.equal(defaultRoom.settings.aiThinkingMode, false);
+    assert.equal(await manager.resolveRoomAIPolicy(defaultRoom), policy);
 
-    // 切换到 Gen 3.5，按需加载 models/gen3.5 (92ch) 并缓存
-    manager.updateSettings(lobbyRoom.roomCode, host.id, { aiProfile: 'gen3.5' });
-    assert.equal(lobbyRoom.settings.aiProfile, 'gen3.5');
-    const gen35Policy = await manager.resolveRoomAIPolicy(lobbyRoom);
-    assert.ok(gen35Policy);
-    assert.equal(gen35Policy.name, 'v3-gen3.5-ppo');
-    assert.equal(gen35Policy.info?.channels, 92);
-    assert.equal(policyMatchesProfile(gen35Policy, 'gen3.5'), true);
-    assert.equal(policyMatchesProfile(gen35Policy, 'gen4'), false);
-    assert.equal(await manager.resolveRoomAIPolicy(lobbyRoom), gen35Policy);
-
-    // 用一副真实起手牌验证当前 Gen 4 策略能返回合法动作。
+    // 验证 Gen 4.1 推理输出已完整解包 9 项辅助头
     const engine = new RuleAdapter(885000000, { birdCount: 2, dealerSeat: 0, kamoMode: true }, policy.table);
     const view = engine.getPublicState(engine.getDecisionSeat());
     const [prediction] = await policy.predict([view]);
     assert.ok(view.legalActionIds.includes(prediction.id));
+    assert.equal(prediction.actionQ?.length, 171);
+    assert.equal(prediction.danger?.length, 27);
+    assert.equal(prediction.opponentDiscard?.length, 81);
+    assert.equal(prediction.meldPlan?.length, 108);
+    assert.equal(prediction.handEstimate?.length, 81);
+    assert.equal(prediction.waitEstimate?.length, 81);
 
-    // 切换到两个蒸馏模型，确认按所选档位真实推理，并且切回时能复用对应实例。
-    for (const id of ['gen2.4', 'gen1.5'] as const) {
-      assert.equal(byId.get(id)?.available, true);
-      assert.equal(byId.get(id)?.isDefault, false);
-      assert.equal(normalizeAIProfile(id), id);
-      assert.equal(getAIProfileShortLabel(id), id === 'gen2.4' ? 'Gen2.4' : 'Gen1.5');
-      manager.updateSettings(lobbyRoom.roomCode, host.id, { aiProfile: id });
-      assert.equal(lobbyRoom.settings.aiProfile, id);
-      const student = await manager.resolveRoomAIPolicy(lobbyRoom);
-      assert.ok(student);
-      assert.equal(student.name, `v4-${id}-distill`);
-      assert.equal(student.info?.channels, 108);
-      for (const other of profiles) {
-        assert.equal(policyMatchesProfile(student, other.id), other.id === id);
-      }
-      const [move] = await student.predict([view]);
-      assert.ok(view.legalActionIds.includes(move.id));
-      assert.ok(Number.isFinite(move.value));
-      assert.equal(await manager.resolveRoomAIPolicy(lobbyRoom), student);
+    // 切换四档统一难度均复用同一份 Gen 4.1 模型实例且始终关闭深度思考
+    for (const id of ['chuxin', 'queshi', 'quejie', 'quehao'] as const) {
+      manager.updateSettings(defaultRoom.roomCode, host.id, { aiProfile: id });
+      assert.equal(defaultRoom.settings.aiProfile, id);
+      assert.deepEqual(defaultRoom.settings.seatAIProfiles, [id, id, id, id]);
+      assert.equal(defaultRoom.settings.aiThinkingMode, false);
+      assert.equal(policyMatchesProfile(policy, id), true);
+      assert.equal(await manager.resolveRoomAIPolicy(defaultRoom), policy);
     }
-    manager.updateSettings(lobbyRoom.roomCode, host.id, { aiProfile: 'gen4' });
-    assert.equal(await manager.resolveRoomAIPolicy(lobbyRoom), policy);
+
+    // 支持按座位分别配置不同 AI 强度（混搭）
+    manager.updateSettings(defaultRoom.roomCode, host.id, {
+      seatAIProfiles: ['chuxin', 'queshi', 'quejie', 'quehao'],
+    });
+    assert.equal(getSeatAIDifficulty(defaultRoom.settings, 0), 'chuxin');
+    assert.equal(getSeatAIDifficulty(defaultRoom.settings, 1), 'queshi');
+    assert.equal(getSeatAIDifficulty(defaultRoom.settings, 2), 'quejie');
+    assert.equal(getSeatAIDifficulty(defaultRoom.settings, 3), 'quehao');
+    assert.equal(formatRoomAISummary(defaultRoom.settings, [1, 2, 3]), '雀士/雀杰/雀豪');
+    assert.equal(formatRoomAISummary(defaultRoom.settings, [2]), '雀杰');
   } finally {
     manager.destroy();
     await policy.release();

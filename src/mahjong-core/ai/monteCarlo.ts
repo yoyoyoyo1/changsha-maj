@@ -13,7 +13,7 @@ import type {
   TileCode,
   TileReadingRadar,
 } from '../../shared/types.ts';
-import { RuleAdapter, decodeAction } from '../engine/RuleAdapter.ts';
+import { ACTION_ID, RuleAdapter, decodeAction } from '../engine/RuleAdapter.ts';
 import { collectReactions } from '../engine/roundRules.ts';
 import { nextRandom, type OracleState, type Scores, type SeatState } from '../engine/state.ts';
 import type { PlayerView } from '../features/encoder.ts';
@@ -21,18 +21,34 @@ import type { SuitTable } from '../lookup/suitTable.ts';
 import { chooseGen0, knownTiles } from './gen0.ts';
 
 export interface SearchPolicyLike {
-  predict(views: PlayerView[]): Promise<Array<{ id: number; value: number; logits?: Float32Array }>>;
+  predict(
+    views: PlayerView[],
+  ): Promise<
+    Array<{
+      id: number;
+      value: number;
+      logits?: Float32Array;
+      actionQ?: Float32Array;
+      danger?: Float32Array;
+      handEstimate?: Float32Array;
+      waitEstimate?: Float32Array;
+    }>
+  >;
 }
 
 export interface MonteCarloCandidateInput {
   id: number;
   prob: number;
   logit: number;
+  actionQ?: number;
+  danger?: number;
 }
 
 export interface MonteCarloCandidateStats {
   id: number;
   mcValue: number;
+  /** 跨暗牌世界加权平均期望收益（含先验平滑与可选防守偏置）。 */
+  expectedReturn: number;
   mcDealInRate: number;
   mcWinRate: number;
   combinedScore: number;
@@ -45,33 +61,114 @@ export interface MonteCarloSearchResult {
   expectedValue: number;
   simulations: number;
   searchMs: number;
+  timedOut?: boolean;
   stats: Map<number, MonteCarloCandidateStats>;
   radar?: TileReadingRadar;
 }
 
 export interface MonteCarloOptions {
-  /** 采样多少组未知暗牌世界（默认 8；玩家深度提示可用 10）。 */
+  /** 采样多少组未知暗牌世界（默认 8；雀圣可配 10）。 */
   worlds?: number;
-  /** 仅重排前 K 个高概率候选动作（默认 3）。 */
+  /** 仅重排前 K 个高竞争力候选动作（默认 3，雀圣支持 3~4）。 */
   topK?: number;
-  /** 搜索均值相对原神经网络 logits 的融合强度，受限于 [-1.5, +1.5] 防乱翻盘。 */
+  /** 搜索均值相对原神经网络 logits 的融合强度（仅在 combined 模式下使用）。 */
   valueWeight?: number;
-  /** 可选确定性随机种子（测试用）。 */
+  /** 选优模式：combined 兼容玩家提示重排；expected_value 严格按跨世界平均期望收益择优。 */
+  selectionMode?: 'combined' | 'expected_value';
+  /** 将 Gen 4.1 的 action_q 作为贝叶斯先验等效世界权重（默认 0；雀圣推荐 4.5）。 */
+  priorWeight?: number;
+  /** 防守偏置（正数进一步降低高危牌期望收益，匹配雀圣 defBias）。 */
+  defBias?: number;
+  /** danger 概率映射到分数惩罚的倍率（默认 6.0）。 */
+  dangerScoreScale?: number;
+  /** 单步搜索时间预算上限（ms），超预算时优雅回退。 */
+  maxBudgetMs?: number;
+  /** Gen 4.1 辅助输出：放铳风险 [27]、对手手牌估计 [81]、听口估计 [81]、动作 Q 值 [171]。 */
+  danger?: Float32Array;
+  handEstimate?: Float32Array;
+  waitEstimate?: Float32Array;
+  actionQ?: Float32Array;
+  /** 是否构建读牌雷达（房间 AI 实战可关闭以省 CPU，玩家提示默认开启）。 */
+  includeRadar?: boolean;
+  /** 可选确定性随机种子（测试与评测用）。 */
   seed?: number;
 }
 
-/** 仅在关键分歧步自动触发房间 AI 长考（常规巡目保持 ~25ms 秒出）。 */
+export interface Gen41TriggerOptions {
+  dangerTrigger?: number;
+  top1SkipProb?: number;
+  top1SplitProb?: number;
+}
+
+/** 仅在关键分歧步自动触发房间 AI 长考（保留兼容旧测试的轻量触发规则）。 */
 export function shouldTriggerMonteCarlo(
   view: PlayerView,
   candidates: readonly MonteCarloCandidateInput[],
 ): boolean {
   if (candidates.length < 2) return false;
+  if (view.legal_action_mask[ACTION_ID.hu] > 0.5) return false;
   if (view.turnPhase === 'qishou') return false;
   if (view.turnPhase === 'react' && !view.lastDiscard) return false;
   if (view.turnPhase === 'haidi') return true;
   const top1 = candidates[0];
   if (view.turnPhase === 'react') return top1.prob < 0.85;
   return top1.prob < 0.72;
+}
+
+/** 计算当前手牌（含刚摸起的牌）在 Gen 4.1 danger 输出中的最高放铳风险。 */
+export function computeMaxHandDanger(view: PlayerView, danger?: Float32Array): number {
+  if (!danger || danger.length < 27) return 0;
+  let maxD = 0;
+  for (const t of view.hand) {
+    if (t >= 0 && t < 27 && danger[t] > maxD) maxD = danger[t];
+  }
+  if (view.drawnTile !== null && view.drawnTile >= 0 && view.drawnTile < 27) {
+    if (danger[view.drawnTile] > maxD) maxD = danger[view.drawnTile];
+  }
+  return maxD;
+}
+
+/**
+ * Gen 4.1 雀圣智能触发器（偏向防守高危 & 关键抉择）：
+ * - 跳过强制动作、可胡局面、以及明显必打局面（首选概率 > 0.95 且手牌最高 danger < 0.12 且非吃碰抉择）；
+ * - 在中后巡高危防守（手牌存在 danger >= 0.12）、吃碰抉择、海底抉择或策略有分歧（Top-1 < 0.88）时触发。
+ */
+export function shouldTriggerGen41MonteCarlo(
+  view: PlayerView,
+  candidates: readonly MonteCarloCandidateInput[],
+  danger?: Float32Array,
+  options: Gen41TriggerOptions = {},
+): boolean {
+  if (candidates.length < 2 || view.legalActionIds.length <= 1) return false;
+  if (view.legal_action_mask[ACTION_ID.hu] > 0.5) return false;
+  if (view.turnPhase === 'qishou') return false;
+  if (view.turnPhase === 'react' && !view.lastDiscard) return false;
+  if (view.turnPhase === 'haidi') return true;
+
+  const dangerTrigger = options.dangerTrigger ?? 0.12;
+  const top1SkipProb = options.top1SkipProb ?? 0.95;
+  const top1SplitProb = options.top1SplitProb ?? 0.88;
+
+  const isCallDecision =
+    view.turnPhase === 'react' &&
+    (view.legal_action_mask[ACTION_ID.chi_low] > 0.5 ||
+      view.legal_action_mask[ACTION_ID.chi_middle] > 0.5 ||
+      view.legal_action_mask[ACTION_ID.chi_high] > 0.5 ||
+      view.legal_action_mask[ACTION_ID.peng] > 0.5 ||
+      view.legal_action_mask[ACTION_ID.gang] > 0.5);
+
+  if (isCallDecision) return true;
+
+  const top1Prob = candidates[0]?.prob ?? 1;
+  const maxHandDanger = computeMaxHandDanger(view, danger);
+
+  if (top1Prob > top1SkipProb && maxHandDanger < dangerTrigger) {
+    return false;
+  }
+  if (maxHandDanger >= dangerTrigger) {
+    return true;
+  }
+  return top1Prob < top1SplitProb;
 }
 
 function shuffleInPlace(arr: number[], rng: { rng: number }): void {
@@ -84,8 +181,118 @@ function shuffleInPlace(arr: number[], rng: { rng: number }): void {
 }
 
 /**
+ * 利用 Gen 4.1 的 hand_estimate[81] 引导未知牌在三家对手与牌墙之间的 100% 公平采样：
+ * - 严格只消费公开视角与模型预测的 hand_estimate，零透视；
+ * - 牌数守恒由逐张容量约束严格保证，不会出现超张或少张。
+ */
+function sampleGuidedBuckets(
+  pool: number[],
+  needs: [number, number, number, number], // [rel1Need, rel2Need, rel3Need, wallNeed]
+  handEstimate: Float32Array,
+  rng: { rng: number },
+): [number[], number[], number[], number[]] {
+  const buckets: [number[], number[], number[], number[]] = [[], [], [], []];
+  const remCap = [needs[0], needs[1], needs[2], needs[3]];
+  const totalStart = Math.max(1, remCap[0] + remCap[1] + remCap[2] + remCap[3]);
+  const wallBaseRate = Math.max(0.08, remCap[3] / totalStart);
+
+  // 先打乱未知牌处理顺序，避免牌码编号靠前的牌系统性占满容量
+  const order = pool.slice();
+  shuffleInPlace(order, rng);
+
+  for (const tile of order) {
+    let w0 = 0;
+    let w1 = 0;
+    let w2 = 0;
+    let w3 = 0;
+    if (remCap[0] > 0) w0 = remCap[0] * (0.04 + Math.max(0, handEstimate[tile]));
+    if (remCap[1] > 0) w1 = remCap[1] * (0.04 + Math.max(0, handEstimate[27 + tile]));
+    if (remCap[2] > 0) w2 = remCap[2] * (0.04 + Math.max(0, handEstimate[54 + tile]));
+    if (remCap[3] > 0) w3 = remCap[3] * (0.04 + wallBaseRate * 0.25);
+
+    const sum = w0 + w1 + w2 + w3;
+    let pick = 3;
+    if (sum > 0) {
+      let r = nextRandom(rng) * sum;
+      if ((r -= w0) < 0) pick = 0;
+      else if ((r -= w1) < 0) pick = 1;
+      else if ((r -= w2) < 0) pick = 2;
+      else pick = 3;
+    } else {
+      for (let b = 0; b < 4; b++) {
+        if (remCap[b] > 0) {
+          pick = b;
+          break;
+        }
+      }
+    }
+    buckets[pick].push(tile);
+    remCap[pick]--;
+  }
+
+  return buckets;
+}
+
+/**
+ * 使用 Gen 4.1 的 hand_estimate[81] 与 wait_estimate[81] 为每个公平采样世界打一致性权重：
+ * - 与模型读河猜牌分布和对手听口估计更契合的世界获得更高权重；
+ * - 权重平滑限幅在 [0.4, 2.5]，防止单世界垄断导致有效样本数坍塌。
+ */
+function scoreWorldConsistency(
+  world: RuleAdapter,
+  viewer: number,
+  kamoMode: boolean,
+  handEstimate?: Float32Array,
+  waitEstimate?: Float32Array,
+): number {
+  if (!handEstimate && !waitEstimate) return 1.0;
+  const st = world.getOracleState();
+  let logScore = 0;
+
+  for (let rel = 1; rel <= 3; rel++) {
+    const seatIdx = (viewer + rel) % 4;
+    const seat = st.seats[seatIdx];
+    const base = (rel - 1) * 27;
+
+    if (handEstimate && handEstimate.length >= 81 && seat.hand.length > 0) {
+      let sumP = 0;
+      for (const t of seat.hand) {
+        sumP += Math.max(0.01, handEstimate[base + t]);
+      }
+      const avgP = sumP / seat.hand.length;
+      // 相对均匀基线 (~0.07) 的温和对数加权
+      logScore += Math.log(avgP / 0.07) * 0.35;
+    }
+
+    if (waitEstimate && waitEstimate.length >= 81 && seat.hand.length % 3 === 1) {
+      let maxWaitEst = 0;
+      for (let t = 0; t < 27; t++) {
+        const w = waitEstimate[base + t];
+        if (w > maxWaitEst) maxWaitEst = w;
+      }
+      // 仅当模型认为该对手有一定听牌可能时计算听口匹配度，节省无听牌早巡开销
+      if (maxWaitEst >= 0.03) {
+        const waits = calculateTingInfo(seat.hand, seat.melds, [], kamoMode);
+        if (waits.length > 0) {
+          let matched = 0;
+          for (const wt of waits) {
+            matched += Math.max(0, waitEstimate[base + wt.tile]);
+          }
+          logScore += Math.min(0.8, matched * 1.4);
+        } else if (maxWaitEst >= 0.25) {
+          logScore -= 0.2;
+        }
+      }
+    }
+  }
+
+  return Math.max(0.4, Math.min(2.5, Math.exp(logScore)));
+}
+
+/**
  * 100% 公平无透视的公开视角世界采样器：
  * - 仅使用 viewer 自己可见的手牌、副露、河牌、余墙张数与起手胡/四喜公开亮牌；
+ * - 可选传入 Gen 4.1 的 handEstimate（同样仅由公开视角算出）引导采样分布；
  * - 绝不读取对手真实暗手或真实牌墙顺序；
  * - 返回通过 auditState 牌数守恒校验的独立 RuleAdapter 沙盘。
  */
@@ -93,6 +300,7 @@ export function determinizeFromView(
   view: PlayerView,
   table: SuitTable,
   seed: number,
+  handEstimate?: Float32Array,
 ): RuleAdapter | null {
   if (view.turnPhase !== 'discard' && view.turnPhase !== 'react' && view.turnPhase !== 'haidi') {
     return null;
@@ -161,14 +369,57 @@ export function determinizeFromView(
     }
   }
 
-  // 3) 将其余全部未知牌打乱，依次发给三家对手暗手与余墙
+  // 3) 将其余全部未知牌分配给三家对手暗手与余墙（若有 handEstimate 则按读牌后验引导分配）
   const pool: number[] = [];
   for (let t = 0; t < 27; t++) {
     for (let c = 0; c < rem[t]; c++) pool.push(t);
   }
-  shuffleInPlace(pool, rng);
 
-  let cursor = 0;
+  const relSeats: [number, number, number] = [
+    (viewer + 1) % 4,
+    (viewer + 2) % 4,
+    (viewer + 3) % 4,
+  ];
+  const relNeeds: [number, number, number] = [
+    view.players[relSeats[0]].handCount - preAssigned[relSeats[0]].length,
+    view.players[relSeats[1]].handCount - preAssigned[relSeats[1]].length,
+    view.players[relSeats[2]].handCount - preAssigned[relSeats[2]].length,
+  ];
+  if (
+    relNeeds[0] < 0 ||
+    relNeeds[1] < 0 ||
+    relNeeds[2] < 0 ||
+    relNeeds[0] + relNeeds[1] + relNeeds[2] + view.wallRemaining !== pool.length
+  ) {
+    return null;
+  }
+
+  const oppDrawn: [number[], number[], number[]] = [[], [], []];
+  let wall: number[];
+  if (handEstimate && handEstimate.length >= 81) {
+    const [b0, b1, b2, bWall] = sampleGuidedBuckets(
+      pool,
+      [relNeeds[0], relNeeds[1], relNeeds[2], view.wallRemaining],
+      handEstimate,
+      rng,
+    );
+    oppDrawn[0] = b0;
+    oppDrawn[1] = b1;
+    oppDrawn[2] = b2;
+    shuffleInPlace(bWall, rng);
+    wall = bWall;
+  } else {
+    shuffleInPlace(pool, rng);
+    let cursor = 0;
+    for (let r = 0; r < 3; r++) {
+      oppDrawn[r] = pool.slice(cursor, cursor + relNeeds[r]);
+      cursor += relNeeds[r];
+    }
+    wall = pool.slice(cursor);
+  }
+
+  if (wall.length !== view.wallRemaining) return null;
+
   const seats: SeatState[] = view.players.map((p, idx) => {
     let hand: TileCode[];
     let drawnTile: TileCode | null = null;
@@ -176,13 +427,8 @@ export function determinizeFromView(
       hand = view.hand.slice();
       drawnTile = view.drawnTile;
     } else {
-      const need = p.handCount - preAssigned[idx].length;
-      if (need < 0 || cursor + need > pool.length) {
-        hand = [];
-      } else {
-        hand = sortTiles([...preAssigned[idx], ...pool.slice(cursor, cursor + need)]);
-        cursor += need;
-      }
+      const rel = (idx - viewer + 4) % 4;
+      hand = sortTiles([...preAssigned[idx], ...oppDrawn[rel - 1]]);
     }
     return {
       seatIndex: idx,
@@ -200,9 +446,6 @@ export function determinizeFromView(
     };
   });
 
-  const wall = pool.slice(cursor);
-  if (wall.length !== view.wallRemaining) return null;
-
   const startScores: Scores = [
     seats[0].score,
     seats[1].score,
@@ -214,7 +457,9 @@ export function determinizeFromView(
         seat: view.lastDiscard.seat,
         tile: view.lastDiscard.tile,
         tiles: view.lastDiscard.tiles.slice(),
-        ...(view.lastDiscard.dice ? { dice: [view.lastDiscard.dice[0], view.lastDiscard.dice[1]] as [number, number] } : {}),
+        ...(view.lastDiscard.dice
+          ? { dice: [view.lastDiscard.dice[0], view.lastDiscard.dice[1]] as [number, number] }
+          : {}),
       }
     : null;
 
@@ -268,10 +513,11 @@ export function determinizeFromView(
 }
 
 /**
- * 神经网络引导的浅层蒙特卡洛思考器（1 圈安全推演 + 单次批量神经网络估值截断）：
- * - 对 Top-K 候选在 W 个无透视可能世界里推演到「本局终局」或「本人下一次行动」；
- * - 立刻捕获直接放炮 / 被吃碰杠 / 摸牌进张变化，所有非终局叶子打包成 1 次批量 NN 推理估值；
- * - 避免弱规则打完整局带来的风格污染，同时将单次思考严格控制在 ~0.2–0.6 秒内。
+ * 神经网络引导的蒙特卡洛搜索（1 圈安全推演 + 单次批量神经网络估值截断）：
+ * - 对 Top-K（3~4）候选在 W 个无透视可能世界里推演到「本局终局」或「本人下一次行动」；
+ * - 支持结合 Gen 4.1 的 hand_estimate / wait_estimate 引导暗牌世界采样与一致性加权；
+ * - 严格先对多个暗牌世界的期望收益求加权平均，再选平均期望收益最高的动作（绝不对各世界动作概率平均）；
+ * - 内置延迟保护预算，超时优雅回退到当前已算出的最优候选或基线动作。
  */
 export async function runMonteCarloSearch(
   policy: SearchPolicyLike,
@@ -282,13 +528,25 @@ export async function runMonteCarloSearch(
   options: MonteCarloOptions = {},
 ): Promise<MonteCarloSearchResult> {
   const t0 = performance.now();
-  const topK = Math.max(2, Math.min(3, options.topK ?? 3, candidates.length));
-  const targetWorlds = Math.max(4, Math.min(16, options.worlds ?? 8));
+  const topK = Math.max(2, Math.min(4, options.topK ?? 3, candidates.length));
+  const targetWorlds = Math.max(4, Math.min(24, options.worlds ?? 8));
   const valueWeight = options.valueWeight ?? 0.25;
-  // 始终保留前 2 名；第 3 名仅在先验概率 >= 5% 时纳入推演，避免在 <1% 极弱候选上白耗 33% CPU 算力
-  const activeCands = candidates
-    .slice(0, topK)
-    .filter((c, idx) => idx < 2 || c.prob >= 0.05);
+  const selectionMode = options.selectionMode ?? 'combined';
+  const priorWeight = Math.max(0, options.priorWeight ?? 0);
+  const defBias = options.defBias ?? 0;
+  const dangerScoreScale = options.dangerScoreScale ?? 6.0;
+  const maxBudgetMs = options.maxBudgetMs ?? 0;
+  const includeRadar = options.includeRadar ?? true;
+
+  // 始终保留前 2 名；后续候选若先验概率 >= 3% 或 actionQ 明显具有竞争力则纳入展开
+  const top0Q = candidates[0]?.actionQ ?? options.actionQ?.[candidates[0]?.id ?? 0];
+  const activeCands = candidates.slice(0, topK).filter((c, idx) => {
+    if (idx < 2) return true;
+    if (c.prob >= 0.03) return true;
+    const cq = c.actionQ ?? options.actionQ?.[c.id];
+    if (top0Q !== undefined && cq !== undefined && cq >= top0Q - 0.6) return true;
+    return false;
+  });
 
   if (
     activeCands.length < 2 ||
@@ -313,11 +571,34 @@ export async function runMonteCarloSearch(
       (Date.now() & 0xffffffff)) >>>
       0);
 
-  // 先构建 W 个共享世界（Common Random Numbers 降方差：同一世界里公平对比 Top-3 候选！）
+  // 先构建 W 个共享世界（Common Random Numbers 降方差：同一世界里公平对比所有候选）
   const baseWorlds: RuleAdapter[] = [];
+  const worldWeights: number[] = [];
+  let timedOut = false;
+
   for (let attempt = 0; attempt < targetWorlds * 3 && baseWorlds.length < targetWorlds; attempt++) {
-    const sim = determinizeFromView(view, table, (baseSeed + attempt * 1000003) >>> 0);
-    if (sim) baseWorlds.push(sim);
+    if (maxBudgetMs > 0 && baseWorlds.length >= 2 && performance.now() - t0 > maxBudgetMs * 0.35) {
+      timedOut = true;
+      break;
+    }
+    const sim = determinizeFromView(
+      view,
+      table,
+      (baseSeed + attempt * 1000003) >>> 0,
+      options.handEstimate,
+    );
+    if (sim) {
+      baseWorlds.push(sim);
+      worldWeights.push(
+        scoreWorldConsistency(
+          sim,
+          view.seatIndex,
+          view.settings.kamoMode,
+          options.handEstimate,
+          options.waitEstimate,
+        ),
+      );
+    }
   }
 
   if (baseWorlds.length === 0) {
@@ -333,14 +614,21 @@ export async function runMonteCarloSearch(
 
   const viewer = view.seatIndex;
   const leafViews: PlayerView[] = [];
-  const leafMeta: Array<{ candIdx: number }> = [];
+  const leafMeta: Array<{ candIdx: number; weight: number }> = [];
 
-  const sumVal = new Float64Array(activeCands.length);
+  const sumWeightedVal = new Float64Array(activeCands.length);
+  const sumWeights = new Float64Array(activeCands.length);
   const cntSamples = new Int32Array(activeCands.length);
   const cntWins = new Int32Array(activeCands.length);
   const cntDealIns = new Int32Array(activeCands.length);
 
+  let completedWorlds = 0;
   for (let w = 0; w < baseWorlds.length; w++) {
+    if (maxBudgetMs > 0 && completedWorlds >= 2 && performance.now() - t0 > maxBudgetMs * 0.68) {
+      timedOut = true;
+      break;
+    }
+    const worldW = worldWeights[w];
     for (let c = 0; c < activeCands.length; c++) {
       const sim = baseWorlds[w].clone();
       const candId = activeCands[c].id;
@@ -360,7 +648,7 @@ export async function runMonteCarloSearch(
           const nextView = sim.getPublicState(viewer);
           if (nextView.legalActions.length > 0) {
             leafViews.push(nextView);
-            leafMeta.push({ candIdx: c });
+            leafMeta.push({ candIdx: c, weight: worldW });
             break;
           }
         }
@@ -373,62 +661,95 @@ export async function runMonteCarloSearch(
       if (sim.isTerminal()) {
         const res = sim.getResult()!;
         const delta = res.scoreDeltas[viewer];
-        sumVal[c] += delta;
+        sumWeightedVal[c] += delta * worldW;
+        sumWeights[c] += worldW;
         cntSamples[c]++;
         if (res.wins.some((win) => win.winnerSeat === viewer)) cntWins[c]++;
         if (res.loserSeat === viewer) cntDealIns[c]++;
       } else if (steps >= maxSteps) {
-        // 超过步数上限尚未回到本家，用基线估值兜底
-        sumVal[c] += baseExpectedValue;
+        sumWeightedVal[c] += baseExpectedValue * worldW;
+        sumWeights[c] += worldW;
         cntSamples[c]++;
       }
     }
+    completedWorlds++;
   }
 
-  // 所有非终局叶子打包成 1 次批量神经网络推理，兼顾速度与高段位估值准确度
+  // 所有非终局叶子打包成 1 次批量神经网络推理；若已严重超预算则跳过叶子评估并回退
   if (leafViews.length > 0) {
+    if (maxBudgetMs > 0 && performance.now() - t0 > maxBudgetMs * 1.15) {
+      timedOut = true;
+      return {
+        used: false,
+        bestId: candidates[0].id,
+        expectedValue: baseExpectedValue,
+        simulations: completedWorlds * activeCands.length,
+        searchMs: Math.max(1, Math.round(performance.now() - t0)),
+        timedOut: true,
+        stats: new Map(),
+      };
+    }
     const leafPreds = await policy.predict(leafViews);
     for (let i = 0; i < leafViews.length; i++) {
-      const c = leafMeta[i].candIdx;
+      const { candIdx: c, weight: worldW } = leafMeta[i];
       const v = leafPreds[i].value;
-      sumVal[c] += v;
+      sumWeightedVal[c] += v * worldW;
+      sumWeights[c] += worldW;
       cntSamples[c]++;
       if (v > 2.5) cntWins[c]++;
     }
   }
 
-  const mcValues = activeCands.map((_, c) =>
-    cntSamples[c] > 0 ? sumVal[c] / cntSamples[c] : baseExpectedValue,
+  // 严格先对多个暗牌世界的期望收益求加权平均，再根据平均期望收益选最优动作
+  const mcRawMeans = activeCands.map((_, c) =>
+    sumWeights[c] > 0 ? sumWeightedVal[c] / sumWeights[c] : baseExpectedValue,
   );
-  const refVal = mcValues[0];
+  const expectedReturns = activeCands.map((cand, c) => {
+    const rawMean = mcRawMeans[c];
+    const priorQ = cand.actionQ ?? options.actionQ?.[cand.id];
+    const blended =
+      priorWeight > 0 && priorQ !== undefined && Number.isFinite(priorQ)
+        ? (priorQ * priorWeight + sumWeightedVal[c]) / (priorWeight + sumWeights[c])
+        : rawMean;
+    const tileDanger =
+      cand.id >= 0 && cand.id < 54
+        ? (cand.danger ?? options.danger?.[cand.id % 27] ?? 0)
+        : 0;
+    const defPenalty = defBias !== 0 && tileDanger > 0 ? defBias * tileDanger * dangerScoreScale : 0;
+    return blended - defPenalty;
+  });
 
+  const refVal = mcRawMeans[0];
   const stats = new Map<number, MonteCarloCandidateStats>();
   let bestId = activeCands[0].id;
-  let bestCombined = -Infinity;
-  let bestMcValue = mcValues[0];
+  let bestObjective = -Infinity;
+  let bestExpectedValue = expectedReturns[0];
 
   for (let c = 0; c < activeCands.length; c++) {
     const cand = activeCands[c];
     const n = Math.max(1, cntSamples[c]);
-    const mcVal = Number(mcValues[c].toFixed(2));
+    const mcVal = Number(mcRawMeans[c].toFixed(3));
+    const expRet = Number(expectedReturns[c].toFixed(3));
     const dealInRate = Number((cntDealIns[c] / n).toFixed(4));
     const winRate = Number((cntWins[c] / n).toFixed(4));
-    // 保守融合：MC 相对第一候选的净分差按 valueWeight 换算为 logit 修正，限幅 [-1.5, +1.5]
     const deltaBonus = Math.max(-1.5, Math.min(1.5, (mcVal - refVal) * valueWeight));
     const combinedScore = Number((cand.logit + deltaBonus).toFixed(4));
 
     stats.set(cand.id, {
       id: cand.id,
       mcValue: mcVal,
+      expectedReturn: expRet,
       mcDealInRate: dealInRate,
       mcWinRate: winRate,
       combinedScore,
       samples: cntSamples[c],
     });
-    if (combinedScore > bestCombined) {
-      bestCombined = combinedScore;
+
+    const objective = selectionMode === 'expected_value' ? expRet : combinedScore;
+    if (objective > bestObjective) {
+      bestObjective = objective;
       bestId = cand.id;
-      bestMcValue = mcVal;
+      bestExpectedValue = selectionMode === 'expected_value' ? expRet : mcVal;
     }
   }
 
@@ -438,14 +759,17 @@ export async function runMonteCarloSearch(
     3: '上家',
   };
 
-  const radar = buildTileReadingRadarFromWorlds(view, baseWorlds, relLabels, t0);
+  const radar = includeRadar
+    ? buildTileReadingRadarFromWorlds(view, baseWorlds.slice(0, completedWorlds), relLabels, t0)
+    : undefined;
 
   return {
     used: true,
     bestId,
-    expectedValue: Number(bestMcValue.toFixed(2)),
-    simulations: baseWorlds.length * activeCands.length,
+    expectedValue: Number(bestExpectedValue.toFixed(2)),
+    simulations: completedWorlds * activeCands.length,
     searchMs: Math.max(1, Math.round(performance.now() - t0)),
+    timedOut,
     stats,
     radar,
   };

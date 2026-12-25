@@ -42,11 +42,13 @@ import {
   AI_PROFILE_CATALOG,
   DEFAULT_AI_PROFILE,
   DEFAULT_TOTAL_ROUNDS,
+  isUniformSeatAIProfiles,
+  normalizeAIProfile,
   VALID_TOTAL_ROUNDS,
 } from './shared/matchConfig';
 import { loadGameSettings, saveGameSettings, type GameSettings } from './shared/gameSettings';
 import type {
-  AIProfileId,
+  AIDifficultyId,
   AIProfileOption,
   CameraPreset,
   CatConfig,
@@ -54,6 +56,7 @@ import type {
   FightMoveId,
   MatchRoundLimit,
   RoomStateSnapshot,
+  SeatAIDifficulties,
   TauntEvent,
   TauntId,
   TileCode,
@@ -74,7 +77,6 @@ import {
   Sliders,
   ScrollText,
   Shield,
-  Zap,
   X,
 } from './components/icons';
 
@@ -99,19 +101,23 @@ export default function App() {
     });
   }, []);
 
-  // 大厅快捷对局配置
-  const [quickBirdCount, setQuickBirdCount] = useState<0 | 2 | 4 | 6>(4);
+  // 大厅快捷对局配置（抓鸟固定 2 鸟，AI 支持全桌统一或按座位分别选定强度）
   const [quickKamoMode, setQuickKamoMode] = useState<boolean>(true);
   const [quickTotalRounds, setQuickTotalRounds] = useState<MatchRoundLimit>(DEFAULT_TOTAL_ROUNDS);
   const [aiProfiles, setAIProfiles] = useState<AIProfileOption[]>(() =>
     AI_PROFILE_CATALOG.map((item) => ({
       ...item,
       available: true,
-      isDefault: item.id === 'gen4',
+      isDefault: item.id === DEFAULT_AI_PROFILE,
     })),
   );
-  const [quickAIProfile, setQuickAIProfile] = useState<AIProfileId>(DEFAULT_AI_PROFILE);
-  const [quickAIThinkingMode, setQuickAIThinkingMode] = useState<boolean>(false);
+  const [quickAIProfile, setQuickAIProfile] = useState<AIDifficultyId>(DEFAULT_AI_PROFILE);
+  const [quickSeatAIProfiles, setQuickSeatAIProfiles] = useState<SeatAIDifficulties>(() => [
+    DEFAULT_AI_PROFILE,
+    DEFAULT_AI_PROFILE,
+    DEFAULT_AI_PROFILE,
+    DEFAULT_AI_PROFILE,
+  ]);
   const [joinCodeInput, setJoinCodeInput] = useState('');
   const [lobbyError, setLobbyError] = useState<string | null>(null);
 
@@ -122,10 +128,6 @@ export default function App() {
       .then((res) => {
         if (!alive || !Array.isArray(res.profiles) || res.profiles.length === 0) return;
         setAIProfiles(res.profiles);
-        const def = res.profiles.find((p) => p.isDefault && p.available) ?? res.profiles.find((p) => p.available);
-        if (def) {
-          setQuickAIProfile((prev) => (prev === 'auto' ? def.id : prev));
-        }
       })
       .catch(() => {});
     return () => {
@@ -764,11 +766,11 @@ export default function App() {
       const res = await api.createRoom({
         isSinglePlayer: true,
         settings: {
-          birdCount: quickBirdCount,
+          birdCount: 2,
           kamoMode: quickKamoMode,
           totalRounds: quickTotalRounds,
           aiProfile: quickAIProfile,
-          aiThinkingMode: quickAIThinkingMode,
+          seatAIProfiles: quickSeatAIProfiles,
         },
       });
       connectAndJoinRoom(res.roomCode, false);
@@ -785,12 +787,12 @@ export default function App() {
       const res = await api.createRoom({
         isWatchAIOnly: true,
         settings: {
-          birdCount: quickBirdCount,
+          birdCount: 2,
           kamoMode: quickKamoMode,
           spectatorCanPeek: true,
           totalRounds: quickTotalRounds,
           aiProfile: quickAIProfile,
-          aiThinkingMode: quickAIThinkingMode,
+          seatAIProfiles: quickSeatAIProfiles,
         },
       });
       connectAndJoinRoom(res.roomCode, true);
@@ -805,12 +807,12 @@ export default function App() {
       const res = await api.createRoom({
         isSinglePlayer: false,
         settings: {
-          birdCount: quickBirdCount,
+          birdCount: 2,
           kamoMode: quickKamoMode,
           spectatorCanPeek: false,
           totalRounds: quickTotalRounds,
           aiProfile: quickAIProfile,
-          aiThinkingMode: quickAIThinkingMode,
+          seatAIProfiles: quickSeatAIProfiles,
         },
       });
       connectAndJoinRoom(res.roomCode, false);
@@ -1117,12 +1119,6 @@ export default function App() {
           {/* 右下 / 右中主操作区：让茶馆牌桌居中通透呈现 */}
           <div className="flex flex-1 items-center justify-end">
             <div className="th-title-actions pointer-events-auto max-h-[calc(100dvh-130px)] w-full max-w-[390px] overflow-y-auto teahouse-scroll">
-              {/* 单人闯关独立于登录状态，进入时不携带房间与自动建房参数。 */}
-              <a href="?mode=turbo" className="th-panel mb-3 flex items-center gap-2 rounded-xl px-5 py-3 text-[#ffe19a] transition-colors hover:border-[#f1cd80]">
-                <Zap className="h-5 w-5" />
-                <strong className="font-display">单人闯关</strong>
-                <span className="ml-auto text-xs font-bold tracking-widest">TURBO MAHJONG ›</span>
-              </a>
               <TitlePanel loggedIn={!!user} onCollapse={(collapsed) => sceneRef.current?.setTitleOverview(collapsed)}>
               {!authChecked ? (
                 <div className="p-6 text-center text-sm text-[#cbb38e]">
@@ -1188,22 +1184,9 @@ export default function App() {
                         </button>
                       </div>
                       <div>
-                        <div className="mb-1 text-[11px] text-[#b49c7c]">抓鸟数量</div>
-                        <div className="grid grid-cols-4 gap-1">
-                          {([0, 2, 4, 6] as const).map((cnt) => (
-                            <button
-                              key={cnt}
-                              type="button"
-                              onClick={() => setQuickBirdCount(cnt)}
-                              className={`font-num rounded py-1.5 text-xs font-bold ${
-                                quickBirdCount === cnt
-                                  ? 'bg-[#c99b44] text-[#1a1008]'
-                                  : 'bg-[#261810] text-[#baa282] hover:bg-[#362216]'
-                              }`}
-                            >
-                              {cnt}
-                            </button>
-                          ))}
+                        <div className="mb-1 text-[11px] text-[#b49c7c]">抓鸟规则</div>
+                        <div className="font-num flex items-center justify-center rounded border border-[#4a3320] bg-[#1e130c] py-1.5 text-xs font-bold text-[#e6c37a]">
+                          固定扎 2 鸟
                         </div>
                       </div>
                     </div>
@@ -1230,33 +1213,33 @@ export default function App() {
 
                     <div className="space-y-1.5 border-t border-[#2f1e13] pt-2">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-[11px] text-[#b49c7c]">AI 类别</span>
+                        <span className="shrink-0 text-[11px] text-[#b49c7c]">AI 难度</span>
                         <span className="truncate text-[10px] text-[#8f785d]">
-                          {(
-                            aiProfiles.find((p) => p.id === quickAIProfile) ??
-                            aiProfiles.find((p) => p.isDefault && p.available) ??
-                            aiProfiles.find((p) => p.available)
-                          )?.description ?? ''}
+                          {!isUniformSeatAIProfiles(quickSeatAIProfiles)
+                            ? '各座位已单独配置强度'
+                            : (
+                                aiProfiles.find((p) => p.id === quickAIProfile) ??
+                                aiProfiles.find((p) => p.isDefault && p.available) ??
+                                aiProfiles.find((p) => p.available)
+                              )?.description ?? ''}
                         </span>
                       </div>
-                      <div
-                        className={`grid gap-1 ${
-                          aiProfiles.filter((p) => p.available).length >= 4
-                            ? 'grid-cols-2'
-                            : 'grid-cols-3'
-                        }`}
-                      >
+                      <div className="grid grid-cols-4 gap-1">
                         {aiProfiles
                           .filter((p) => p.available)
                           .map((profile) => {
                             const active =
-                              quickAIProfile === profile.id ||
-                              (quickAIProfile === 'auto' && Boolean(profile.isDefault));
+                              isUniformSeatAIProfiles(quickSeatAIProfiles) &&
+                              quickSeatAIProfiles[0] === profile.id;
                             return (
                               <button
                                 key={profile.id}
                                 type="button"
-                                onClick={() => setQuickAIProfile(profile.id)}
+                                onClick={() => {
+                                  const id = normalizeAIProfile(profile.id);
+                                  setQuickAIProfile(id);
+                                  setQuickSeatAIProfiles([id, id, id, id]);
+                                }}
                                 title={profile.description}
                                 className={`flex flex-col items-center justify-center rounded px-1.5 py-1.5 text-center transition-colors ${
                                   active
@@ -1265,7 +1248,7 @@ export default function App() {
                                 }`}
                               >
                                 <span className="text-[11px] font-bold leading-tight">
-                                  {profile.shortLabel}
+                                  {profile.label}
                                 </span>
                                 <span
                                   className={`mt-0.5 text-[9px] leading-none ${
@@ -1278,22 +1261,43 @@ export default function App() {
                             );
                           })}
                       </div>
-                    </div>
-
-                    <div className="flex items-center justify-between gap-2 pt-0.5">
-                      <span className="text-[11px] text-[#b49c7c]">AI 深度思考</span>
-                      <button
-                        type="button"
-                        onClick={() => setQuickAIThinkingMode((v) => !v)}
-                        title="关键局面自动进行多世界蒙特卡洛推演，常规巡目仍保持秒出"
-                        className={`rounded px-2.5 py-1 text-xs font-bold transition-colors ${
-                          quickAIThinkingMode
-                            ? 'border border-[#e6b75e]/80 bg-[#462f12] text-[#ffe8ad]'
-                            : 'bg-[#261810] text-[#baa282] hover:bg-[#362216]'
-                        }`}
-                      >
-                        {quickAIThinkingMode ? '蒙特卡洛长考 · 开启' : '极速直觉 · 关闭'}
-                      </button>
+                      <div className="pt-1">
+                        <div className="mb-1 flex items-center justify-between text-[10px] text-[#9b8366]">
+                          <span>各座位 AI 强度（可混搭）</span>
+                          {!isUniformSeatAIProfiles(quickSeatAIProfiles) && (
+                            <span className="text-[#dfc070]">混搭</span>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-4 gap-1">
+                          {(['东位', '南位', '西位', '北位'] as const).map((wind, seatIdx) => (
+                            <label key={wind} className="flex flex-col gap-0.5">
+                              <span className="text-center text-[10px] text-[#8f785d]">{wind}</span>
+                              <select
+                                aria-label={`${wind} AI 强度`}
+                                value={quickSeatAIProfiles[seatIdx]}
+                                onChange={(e) => {
+                                  const nextId = normalizeAIProfile(e.target.value);
+                                  const nextSeats: SeatAIDifficulties = [...quickSeatAIProfiles] as SeatAIDifficulties;
+                                  nextSeats[seatIdx] = nextId;
+                                  setQuickSeatAIProfiles(nextSeats);
+                                  if (isUniformSeatAIProfiles(nextSeats)) {
+                                    setQuickAIProfile(nextId);
+                                  }
+                                }}
+                                className="rounded border border-[#4a3320] bg-[#1d120b] px-1 py-1 text-center text-[11px] font-semibold text-[#f3dfb8] focus:border-[#dfc070] focus:outline-none"
+                              >
+                                {aiProfiles
+                                  .filter((p) => p.available)
+                                  .map((profile) => (
+                                    <option key={profile.id} value={profile.id}>
+                                      {profile.label}
+                                    </option>
+                                  ))}
+                              </select>
+                            </label>
+                          ))}
+                        </div>
+                      </div>
                     </div>
 
                     <div className="flex items-center justify-between gap-2 pt-0.5">

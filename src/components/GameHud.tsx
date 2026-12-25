@@ -7,7 +7,7 @@ import {
   tileLabel,
   type DiscardTingOption,
 } from '../shared/mahjongRules';
-import { getAIProfileShortLabel } from '../shared/matchConfig';
+import { formatRoomAISummary } from '../shared/matchConfig';
 import { teahouseAudio } from '../engine/audio';
 import { CatAvatar } from './CatAvatar';
 import { MahjongTile } from './MahjongTile';
@@ -569,8 +569,7 @@ export const GameHud: React.FC<GameHudProps> = ({
   const [discard, setDiscard] = useState<RoomStateSnapshot['lastDiscard']>(null);
   const [visibleAnimId, setVisibleAnimId] = useState<number | null>(null);
   const [nnAdvice, setNnAdvice] = useState<AIAdviceResult | null>(null);
-  const [nnAdviceLoadingMode, setNnAdviceLoadingMode] = useState<'fast' | 'mc' | null>(null);
-  const nnAdviceLoading = nnAdviceLoadingMode !== null;
+  const [nnAdviceLoading, setNnAdviceLoading] = useState(false);
   const [nnAdviceError, setNnAdviceError] = useState<string | null>(null);
   const [nnAdviceDismissedTurn, setNnAdviceDismissedTurn] = useState<number | null>(null);
   const [tileRadar, setTileRadar] = useState<TileReadingRadar | null>(null);
@@ -579,34 +578,31 @@ export const GameHud: React.FC<GameHudProps> = ({
   useEffect(() => {
     setNnAdvice(null);
     setNnAdviceError(null);
-    setNnAdviceLoadingMode(null);
+    setNnAdviceLoading(false);
     setNnAdviceDismissedTurn(null);
     setTileRadar(null);
     setTileRadarLoading(false);
   }, [room.turnId, room.turnPhase, room.phase, room.roomCode]);
 
-  const handleRequestNNAdvice = useCallback(
-    async (deep = false) => {
-      const reqTurnId = room.turnId;
-      setNnAdviceDismissedTurn(null);
-      setNnAdviceLoadingMode(deep ? 'mc' : 'fast');
-      setNnAdviceError(null);
-      try {
-        const res = await api.getRoomAIAdvice(room.roomCode, deep);
-        if (res.advice.turnId === reqTurnId) {
-          setNnAdvice(res.advice);
-          if (res.advice.radar) {
-            setTileRadar(res.advice.radar);
-          }
+  const handleRequestNNAdvice = useCallback(async () => {
+    const reqTurnId = room.turnId;
+    setNnAdviceDismissedTurn(null);
+    setNnAdviceLoading(true);
+    setNnAdviceError(null);
+    try {
+      const res = await api.getRoomAIAdvice(room.roomCode, false);
+      if (res.advice.turnId === reqTurnId) {
+        setNnAdvice(res.advice);
+        if (res.advice.radar) {
+          setTileRadar(res.advice.radar);
         }
-      } catch (err) {
-        setNnAdviceError(err instanceof Error ? err.message : '获取 AI 一选失败');
-      } finally {
-        setNnAdviceLoadingMode(null);
       }
-    },
-    [room.roomCode, room.turnId],
-  );
+    } catch (err) {
+      setNnAdviceError(err instanceof Error ? err.message : '获取 AI 一选失败');
+    } finally {
+      setNnAdviceLoading(false);
+    }
+  }, [room.roomCode, room.turnId]);
 
   const handleRequestTileRadar = useCallback(async () => {
     if (tileRadar && tileRadar.turnId === room.turnId) {
@@ -942,8 +938,10 @@ export const GameHud: React.FC<GameHudProps> = ({
               <>
                 <span className="hidden text-[#6f5840] sm:inline">·</span>
                 <span className="hidden font-semibold text-[#8ee6bd] whitespace-nowrap sm:inline">
-                  {getAIProfileShortLabel(room.settings.aiProfile)}
-                  {room.settings.aiThinkingMode ? ' · MC' : ''}
+                  {formatRoomAISummary(
+                    room.settings,
+                    room.players.filter((p) => p.isAI).map((p) => p.seatIndex),
+                  )}
                 </span>
               </>
             )}
@@ -1740,42 +1738,22 @@ export const GameHud: React.FC<GameHudProps> = ({
 
           <div className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-2.5 sm:gap-3 max-sm:gap-2 [@media(max-height:520px)]:gap-1.5">
             {canRequestNNAdvice && (
-              <>
-                <button
-                  type="button"
-                  disabled={nnAdviceLoading}
-                  onClick={() => void handleRequestNNAdvice(false)}
-                  title="调用神经网络快速查询当前回合 AI 一选与 Top-3 推荐"
-                  className={`inline-flex h-[40px] items-center gap-1.5 rounded-xl border px-3 text-xs font-bold shadow-md transition-all active:scale-95 disabled:opacity-60 max-sm:h-[36px] max-sm:px-2.5 [@media(max-height:520px)]:h-[34px] ${
-                    activeNNAdvice && activeNNAdvice.mode !== 'mc'
-                      ? 'border-[#7cf2be] bg-[#16523a] text-[#ecfff6]'
-                      : 'border-[#48a87e]/80 bg-[#123628]/92 text-[#b8f5da] hover:border-[#7cf2be] hover:bg-[#184b36]'
-                  }`}
-                >
-                  <Lightbulb
-                    className={`h-3.5 w-3.5 ${nnAdviceLoadingMode === 'fast' ? 'animate-pulse' : ''}`}
-                  />
-                  <span>{nnAdviceLoadingMode === 'fast' ? '算牌中…' : 'AI 一选'}</span>
-                </button>
-                {room.turnPhase !== 'qishou' && (
-                  <button
-                    type="button"
-                    disabled={nnAdviceLoading}
-                    onClick={() => void handleRequestNNAdvice(true)}
-                    title="对高概率候选做无透视多世界蒙特卡洛推演（约 1 秒左右），展示模拟期望分与放铳风险"
-                    className={`inline-flex h-[40px] items-center gap-1.5 rounded-xl border px-3 text-xs font-bold shadow-md transition-all active:scale-95 disabled:opacity-60 max-sm:h-[36px] max-sm:px-2.5 [@media(max-height:520px)]:h-[34px] ${
-                      activeNNAdvice?.mode === 'mc'
-                        ? 'border-[#ffd985] bg-[#664112] text-[#fff6de]'
-                        : 'border-[#c9953e]/80 bg-[#33210d]/92 text-[#fce0a4] hover:border-[#ffd985] hover:bg-[#4a3012]'
-                    }`}
-                  >
-                    <Sparkles
-                      className={`h-3.5 w-3.5 ${nnAdviceLoadingMode === 'mc' ? 'animate-spin' : ''}`}
-                    />
-                    <span>{nnAdviceLoadingMode === 'mc' ? '推演中…' : '深度思考'}</span>
-                  </button>
-                )}
-              </>
+              <button
+                type="button"
+                disabled={nnAdviceLoading}
+                onClick={() => void handleRequestNNAdvice()}
+                title="调用神经网络快速查询当前回合 AI 一选与 Top-3 推荐"
+                className={`inline-flex h-[40px] items-center gap-1.5 rounded-xl border px-3 text-xs font-bold shadow-md transition-all active:scale-95 disabled:opacity-60 max-sm:h-[36px] max-sm:px-2.5 [@media(max-height:520px)]:h-[34px] ${
+                  activeNNAdvice
+                    ? 'border-[#7cf2be] bg-[#16523a] text-[#ecfff6]'
+                    : 'border-[#48a87e]/80 bg-[#123628]/92 text-[#b8f5da] hover:border-[#7cf2be] hover:bg-[#184b36]'
+                }`}
+              >
+                <Lightbulb
+                  className={`h-3.5 w-3.5 ${nnAdviceLoading ? 'animate-pulse' : ''}`}
+                />
+                <span>{nnAdviceLoading ? '算牌中…' : 'AI 一选'}</span>
+              </button>
             )}
             {room.phase === 'playing' && room.viewerRole === 'player' && (
               <button

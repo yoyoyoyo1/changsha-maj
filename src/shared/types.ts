@@ -97,10 +97,21 @@ export type TauntId =
 
 export type MatchRoundLimit = 1 | 4 | 8 | 16;
 
-export type AIProfileId = 'auto' | 'gen4' | 'gen3.5' | 'gen2.4' | 'gen1.5';
+export type AIDifficultyId = 'chuxin' | 'queshi' | 'quejie' | 'quehao';
+
+export type AIProfileId =
+  | AIDifficultyId
+  | 'quesheng'
+  | 'auto'
+  | 'gen4'
+  | 'gen3.5'
+  | 'gen2.4'
+  | 'gen1.5';
+
+export type SeatAIDifficulties = [AIDifficultyId, AIDifficultyId, AIDifficultyId, AIDifficultyId];
 
 export interface AIProfileOption {
-  id: AIProfileId;
+  id: AIDifficultyId;
   label: string;
   shortLabel: string;
   description: string;
@@ -115,6 +126,9 @@ export interface RoomSettings {
   spectatorCanPeek: boolean;
   totalRounds: MatchRoundLimit;
   aiProfile?: AIProfileId;
+  /** 四个座位独立的 AI 难度配置（东/南/西/北），未传时默认回退到 aiProfile。 */
+  seatAIProfiles?: SeatAIDifficulties;
+  /** @deprecated 已移除 AI 深度思考，仅保留可选字段兼容旧客户端消息。 */
   aiThinkingMode?: boolean;
 }
 

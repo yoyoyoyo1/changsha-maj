@@ -7,8 +7,10 @@ import {
 } from '../src/mahjong-core/engine/RuleAdapter.ts';
 import type { PlayerView } from '../src/mahjong-core/features/encoder.ts';
 import {
+  decideWithDifficulty,
+} from '../src/mahjong-core/ai/difficultyPolicy.ts';
+import {
   runMonteCarloSearch,
-  shouldTriggerMonteCarlo,
 } from '../src/mahjong-core/ai/monteCarlo.ts';
 import {
   loadNodePolicy,
@@ -18,12 +20,17 @@ import {
   type NodePolicyHandle,
 } from '../src/mahjong-core/inference/nodePolicy.ts';
 import type { SuitTable } from '../src/mahjong-core/lookup/suitTable.ts';
-import { AI_PROFILE_CATALOG } from '../src/shared/matchConfig.ts';
+import {
+  AI_PROFILE_CATALOG,
+  DEFAULT_AI_DIFFICULTY,
+  normalizeAIProfile,
+} from '../src/shared/matchConfig.ts';
 import { sortTiles, tileLabel } from '../src/shared/mahjongRules.ts';
 import type {
   AIActionCandidate,
   AIAdviceResult,
   AIDecisionRating,
+  AIDifficultyId,
   AIProfileId,
   AIProfileOption,
   PaipuAIDecisionReview,
@@ -63,18 +70,8 @@ export interface GameAIStatus {
   fallbacks: number;
 }
 
-/** 各可选 AI 类别对应的模型目录映射。 */
-const PROFILE_MODEL_DIRS: Record<Exclude<AIProfileId, 'auto'>, string> = {
-  gen4: 'models/gen4',
-  'gen3.5': 'models/gen3.5',
-  'gen2.4': 'models/gen2.4',
-  'gen1.5': 'models/gen1.5',
-};
-
-/** 根据开房列表的顺序查找默认模型，保证自动选择和大厅推荐一致。 */
-const DEFAULT_MODEL_CANDIDATES = AI_PROFILE_CATALOG.flatMap(({ id }) =>
-  id === 'auto' ? [] : [PROFILE_MODEL_DIRS[id]],
-);
+/** 单模型架构：统一优先加载 Gen 4.1（models/gen4），仅在缺失时应急回退 gen3.5。 */
+const DEFAULT_MODEL_CANDIDATES = ['models/gen4', 'models/gen3.5'] as const;
 const ADVICE_TEMPERATURE = 1.6;
 
 /** 模型权重与描述文件齐全时才允许选择。 */
@@ -83,41 +80,32 @@ function hasModelDirReady(dir: string): boolean {
   return existsSync(modelPath) && existsSync(infoPath);
 }
 
-/** 扫描本地可用模型权重，返回供前端开房选择的 AI 类别清单及推荐默认档位。 */
+/** 扫描本地 Gen 4.1 单模型是否就绪，返回供前端选择的 4 档难度（默认最高档为雀豪）。 */
 export function listAIProfileOptions(): AIProfileOption[] {
   const mode = (process.env.MAHJONG_AI_MODE ?? 'onnx').trim().toLowerCase();
   const neuralEnabled = mode !== 'rule' && mode !== 'off' && mode !== 'disabled';
-  let defaultAssigned = false;
+  const explicit = (process.env.MAHJONG_AI_MODEL ?? '').trim();
+  const modelReady =
+    neuralEnabled &&
+    (explicit
+      ? hasModelDirReady(explicit)
+      : DEFAULT_MODEL_CANDIDATES.some((dir) => hasModelDirReady(dir)));
 
-  return AI_PROFILE_CATALOG.map((item) => {
-    const available =
-      neuralEnabled && hasModelDirReady(PROFILE_MODEL_DIRS[item.id as Exclude<AIProfileId, 'auto'>]);
-    const isDefault = available && !defaultAssigned;
-    if (isDefault) defaultAssigned = true;
-    return {
-      ...item,
-      available,
-      isDefault,
-    };
-  });
+  return AI_PROFILE_CATALOG.map((item) => ({
+    ...item,
+    available: modelReady,
+    isDefault: modelReady && item.id === DEFAULT_AI_DIFFICULTY,
+  }));
 }
 
-/** 判断已加载的策略是否对应指定 AI 类别（避免重复加载同一份 ONNX 权重）。 */
-export function policyMatchesProfile(policy: GameAIPolicy | null, profile: AIProfileId): boolean {
-  if (!policy) return false;
-  if (profile === 'auto') return true;
-  const lowerPath = (policy.modelPath ?? '').replace(/\\/g, '/').toLowerCase();
-  const lowerName = policy.name.toLowerCase();
-  return lowerPath.includes(`/${profile}/`) || lowerName.includes(profile);
+/** 单模型 4 档共享同一份常驻 Gen 4.1 策略实例，避免重复加载权重。 */
+export function policyMatchesProfile(policy: GameAIPolicy | null, _profile: AIProfileId): boolean {
+  return Boolean(policy);
 }
 
-/** 按房间指定的 AI 类别按需加载对应 ONNX 策略；缺失文件时返回 null。 */
-export async function loadGamePolicyByProfile(profile: AIProfileId): Promise<GameAIPolicy | null> {
-  if (profile === 'auto') return loadDefaultGamePolicy();
-  const dir = PROFILE_MODEL_DIRS[profile];
-  if (!dir || !hasModelDirReady(dir)) return null;
-  const handle = await loadNodePolicy(dir, { threads: 2 });
-  return wrapNodePolicy(handle);
+/** 按难度档位获取底层共享的 Gen 4.1 单模型策略实例。 */
+export async function loadGamePolicyByProfile(_profile: AIProfileId): Promise<GameAIPolicy | null> {
+  return loadDefaultGamePolicy();
 }
 
 /** 将 171 维动作空间中的任意合法动作转为简明中文标签。 */
@@ -269,6 +257,12 @@ export async function buildAIAdvice(
   const mc = await runMonteCarloSearch(policy, view, table, candidates, pred.value, {
     worlds: 8,
     topK: 3,
+    maxBudgetMs: 450,
+    danger: pred.danger,
+    handEstimate: pred.handEstimate,
+    waitEstimate: pred.waitEstimate,
+    actionQ: pred.actionQ,
+    includeRadar: true,
   });
   if (!mc.used) {
     return {
@@ -329,28 +323,27 @@ export async function buildAIAdvice(
   };
 }
 
-/** 房间 AI 决策入口：关闭思考模式或普通清晰巡目直接秒出，仅在关键分歧局面自动触发蒙特卡洛推演。 */
+/** 房间 AI 决策入口：统一按 4 档纯神经网难度策略（含硬规则必胡、action_q/danger 控强）选牌。 */
 export async function predictWithThinking(
   policy: GameAIPolicy,
   view: PlayerView,
   thinkingMode: boolean,
   existingPred?: GameAIPrediction,
+  difficulty: AIProfileId = DEFAULT_AI_DIFFICULTY,
 ): Promise<GameAIPrediction> {
-  const pred = existingPred ?? (await policy.predict([view]))[0];
-  if (!thinkingMode || !pred.logits) return pred;
-  const candidates = searchCandidates(view, pred);
-  if (!shouldTriggerMonteCarlo(view, candidates)) return pred;
+  const diffId: AIDifficultyId = normalizeAIProfile(difficulty);
   const table = policy.table ?? loadOrBuildSuitTable();
-  const mc = await runMonteCarloSearch(policy, view, table, candidates, pred.value, {
-    worlds: 6,
-    topK: 3,
+  const res = await decideWithDifficulty(policy, view, diffId, {
+    enableMC: thinkingMode,
+    existingPred,
+    table,
+    includeRadar: false,
   });
-  if (!mc.used || !view.legal_action_mask[mc.bestId]) return pred;
   return {
-    ...pred,
-    id: mc.bestId,
-    value: mc.expectedValue,
-    action: decodeAction(view, mc.bestId),
+    ...res.pred,
+    id: res.id,
+    value: res.value,
+    action: res.action,
   };
 }
 
