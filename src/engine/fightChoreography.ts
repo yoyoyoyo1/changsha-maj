@@ -1,6 +1,7 @@
 import * as THREE from 'three/webgpu';
 import { setCatRestPose, type CatRig } from './catModel';
 import { teahouseAudio } from './audio';
+import { barkOpen, createDogRig, loadDogTemplate, type DogRig, type DogTemplate } from './dogModel';
 import type { FightEvent, TauntId } from '../shared/types';
 import {
   applyStandoffPose,
@@ -125,6 +126,12 @@ function seatRelYaw(from: number, to: number): number {
 /** 本地座位 1 在右、3 在左，用于声像 */
 const SEAT_PAN = [0, 0.5, 0, -0.5];
 
+/** 狗叫时间轴（秒）：变身烟雾 → 狗狗连叫 → 变回猫；总长与服务器 DOG_BARK_MS 一致 */
+const DOG_POOF_IN = 0.3;
+const DOG_POOF_OUT = 3.85;
+const DOG_END = 4.2;
+const DOG_BARKS = [0.62, 0.95, 1.5, 1.82, 2.4, 2.72, 3.25];
+
 interface StandoffState {
   opponent: number;
   role: StandoffRole;
@@ -230,6 +237,11 @@ export class FightChoreographer {
   private yowlSprites: THREE.Sprite[] = [];
   /** 每个座位本帧是否需要显示“?”（由打架脚本或对峙设置） */
   private questionShown = [0, 0, 0, 0];
+  /** 每个本地座位一只狗狗，第一次变身时才创建；都复制自同一只原件（共用网格与材质） */
+  private dogs: (DogRig | null)[] = [null, null, null, null];
+  private dogTemplate: DogTemplate | null = null;
+  private dogLoading = false;
+  private disposed = false;
 
   // Per-frame scratch objects (zero update() heap allocations)
   private _v1 = new THREE.Vector3();
@@ -247,6 +259,11 @@ export class FightChoreographer {
 
   constructor(scene: THREE.Scene) {
     this.scene = scene;
+    // 空闲时先下载狗狗模型，第一次狗叫时就能直接变
+    const idle = (globalThis as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback;
+    idle?.(() => {
+      if (!this.disposed) this.ensureDogTemplate();
+    }, { timeout: 10000 });
 
     // 42 颗泼茶水花/庆祝彩纸合批为 1 个 InstancedMesh（42 -> 0/1 Draw Call）
     const SPLASH_CAPACITY = 42;
@@ -502,6 +519,116 @@ export class FightChoreographer {
     return true;
   }
 
+  /**
+   * 狗叫：猫“噗”地冒一团白烟变成白狗，张大嘴连叫几声（耳朵乱甩、尾巴狂摇、头上蹦“汪!”），
+   * 再冒一团烟变回猫。返回 true 表示脚本结束。
+   */
+  private updateDogBark(f: ActiveFightState, rig: CatRig, seat: number): boolean {
+    const t = f.elapsed;
+    const head = rig.headGroup.getWorldPosition(this._v3);
+    if (!f.impactFired) {
+      f.impactFired = true;
+      this.spawnPoof(head);
+    }
+    if (t < DOG_POOF_IN) {
+      // 变身前一缩、眯眼
+      const p = t / DOG_POOF_IN;
+      rig.bodyPivot.position.y = -0.04 * p;
+      rig.express(0.8, -0.2, 0.2);
+      return false;
+    }
+    if (t >= DOG_POOF_OUT) {
+      if (!f.brawlStarted) {
+        f.brawlStarted = true;
+        this.spawnPoof(head);
+      }
+      return t >= DOG_END;
+    }
+
+    // 模型还没下载完就先不变（猫留在原地），下载好后的下一次狗叫再变
+    const template = this.ensureDogTemplate();
+    if (!template) return false;
+    let dog = this.dogs[seat];
+    if (!dog) {
+      dog = createDogRig(template);
+      this.scene.add(dog.root);
+      this.dogs[seat] = dog;
+    }
+    rig.root.visible = false;
+    dog.root.visible = true;
+    dog.root.position.set(...SEAT_POSITIONS[seat]);
+    dog.root.rotation.set(0, SEAT_FACING_Y[seat], 0);
+
+    // 弹出带回弹，结束前缩回
+    const u = Math.min(1, (t - DOG_POOF_IN) / 0.22);
+    const pop = 1 + 2.2 * Math.pow(u - 1, 3) + 1.2 * Math.pow(u - 1, 2);
+    const shrink = THREE.MathUtils.smoothstep(t, DOG_POOF_OUT - 0.15, DOG_POOF_OUT);
+    dog.body.scale.setScalar(Math.max(0.01, pop * (1 - shrink)));
+
+    // 到点就叫一声
+    while (f.flurryCount < DOG_BARKS.length && t >= DOG_BARKS[f.flurryCount]) {
+      f.flurryCount++;
+      teahouseAudio.playBark(SEAT_PAN[seat], 0.92 + Math.random() * 0.16);
+    }
+    const since = f.flurryCount > 0 ? t - DOG_BARKS[f.flurryCount - 1] : -1;
+    const open = barkOpen(since);
+    const flop = since >= 0 ? 0.3 * Math.sin(since * 19) * Math.exp(-since * 5) : 0;
+
+    // 每声叫时身子往前一冲
+    dog.body.position.z = 0.05 * open;
+    dog.update(Math.max(0, t - f.lastStepTime), open, flop, t);
+    f.lastStepTime = t;
+
+    // 头顶“汪!”：每声弹出、上飘、淡出
+    const text = dog.barkText;
+    text.visible = since >= 0 && since < 0.45;
+    if (text.visible) {
+      const s = 0.8 + 0.4 * Math.min(1, since / 0.08);
+      text.scale.set(0.42 * s, 0.21 * s, 1);
+      text.position.set((f.flurryCount % 2 ? 1 : -1) * 0.14, 1.38 + since * 0.3, 0.3);
+      text.material.opacity = 1 - since / 0.45;
+    }
+    return false;
+  }
+
+  /** 狗狗模型只下载一次，不放进场景，各座位用复制品；还没下载完返回 null */
+  private ensureDogTemplate(): DogTemplate | null {
+    if (!this.dogTemplate && !this.dogLoading) {
+      this.dogLoading = true;
+      loadDogTemplate()
+        .then((tpl) => {
+          if (this.disposed) tpl.dispose();
+          else this.dogTemplate = tpl;
+        })
+        .catch((err) => console.warn('[dog] 狗狗模型加载失败', err))
+        .finally(() => {
+          this.dogLoading = false;
+        });
+    }
+    return this.dogTemplate;
+  }
+
+  /** 变身用的一团白烟：一圈慢速白色粒子 + 白色爆炸星 */
+  private spawnPoof(pos: THREE.Vector3): void {
+    this.spawnComicStarburst(this._v4.copy(pos), 0xffffff);
+    let spawned = 0;
+    for (const p of this.splashPool) {
+      if (p.life > 0) continue;
+      const a = (spawned / 16) * Math.PI * 2;
+      p.colorHex = 0xf4f1ea;
+      p.x = pos.x;
+      p.y = pos.y - 0.1;
+      p.z = pos.z;
+      p.vx = Math.cos(a) * 1.1;
+      p.vy = 1.4 + Math.random() * 0.6;
+      p.vz = Math.sin(a) * 1.1;
+      p.life = 0.001;
+      p.maxLife = 0.45;
+      if (++spawned >= 16) break;
+    }
+    teahouseAudio.playPaperBonk();
+  }
+
   /** 取一个空闲纸团（飞行中 life = -2，落地后计时 life ≥ 0，空闲 life = -1） */
   private acquirePaperBall(): PaperBall {
     let ball = this.paperBalls.find((b) => b.life === -1);
@@ -569,15 +696,16 @@ export class FightChoreographer {
   ): void {
     // Avoid duplicates
     if (this.activeFights.some((f) => f.event.id === event.id)) return;
+    const isDog = event.move === 'dog_bark';
     this.activeFights.push({
       event: { ...event },
       elapsed: 0,
-      attackerLocalSeat,
+      attackerLocalSeat: isDog ? null : attackerLocalSeat,
       targetLocalSeat,
       blameLocalSeat,
       paperFrom: null,
       paperBall: null,
-      attackerSpecId,
+      attackerSpecId: isDog ? undefined : attackerSpecId,
       targetSpecId,
       impactFired: false,
       flurryCount: 0,
@@ -684,6 +812,8 @@ export class FightChoreographer {
     this.questionShown.fill(0);
     this.updateStandoffTimers(dt);
     this.updatePaperBalls(dt);
+    // 狗狗只在变身脚本里逐帧显示，脚本被中途移除时不会残留
+    for (const d of this.dogs) if (d) d.root.visible = false;
 
     // 重置坐姿基础骨骼，保留空闲态猫咪平滑视线与手臂待机（仅忙碌中的打架/嘲讽座位归零以便脚本精确摆姿）
     for (let i = 0; i < 4; i++) {
@@ -841,6 +971,13 @@ export class FightChoreographer {
     for (let idx = this.activeFights.length - 1; idx >= 0; idx--) {
       const f = this.activeFights[idx];
       f.elapsed += dt;
+
+      if (f.event.move === 'dog_bark') {
+        const seat = f.targetLocalSeat;
+        const rig = seat !== null ? seatRigs[seat] : null;
+        if (seat === null || !rig || this.updateDogBark(f, rig, seat)) this.activeFights.splice(idx, 1);
+        continue;
+      }
 
       const attRig =
         f.attackerLocalSeat !== null
@@ -1457,6 +1594,11 @@ export class FightChoreographer {
 
   /** 释放粒子池、爆炸特效、卡通烟尘球与老鼠道具的全部 GPU 资源。 */
   dispose(): void {
+    this.disposed = true;
+    for (const d of this.dogs) d?.dispose();
+    this.dogs.fill(null);
+    this.dogTemplate?.dispose();
+    this.dogTemplate = null;
     this.scene.remove(this.splashInst);
     this.splashInst.geometry.dispose();
     (this.splashInst.material as THREE.Material).dispose();

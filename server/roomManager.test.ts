@@ -4,7 +4,9 @@ import crypto from 'node:crypto';
 import { RoomManager } from './roomManager.ts';
 import { createDefaultCatConfig } from '../src/shared/catBreeds.ts';
 import { createShuffledDeck, isTing } from '../src/shared/mahjongRules.ts';
-import type { PaipuRecord, UserProfile } from '../src/shared/types.ts';
+import type { FightEvent, PaipuRecord, UserProfile } from '../src/shared/types.ts';
+import type { GameAIPolicy, GameAIPrediction } from './aiPolicy.ts';
+import { computeMood, type SeatEmotion } from '../src/shared/catEmotion.ts';
 
 const ready = [0,0,0,9,10,11,18,19,20,13,14,4,4];
 const catchHand = [1,2,3,6,7,8,9,10,11,22,23,7,7];
@@ -788,3 +790,128 @@ test('中途四喜亮出四张参与牌一回合，暗杠立即清除且 4 手�
   }
 });
 
+
+/** 截获房间广播里的狗叫事件 */
+function captureDogBarks(manager: RoomManager): FightEvent[] {
+  const events: FightEvent[] = [];
+  const m = manager as unknown as { broadcastEvent: (room: unknown, payload: { type: string; fight?: FightEvent }) => void };
+  m.broadcastEvent = (_room, payload) => {
+    if (payload.type === 'fight:start' && payload.fight?.move === 'dog_bark') events.push(payload.fight);
+  };
+  return events;
+}
+
+test('点击狗叫：被点的座位广播狗叫，围观猫不能被选为目标', t => {
+  const { manager, code } = fixture(t);
+  const events = captureDogBarks(manager);
+  manager.triggerFight(code, 'test-0', 'dog_bark', 'spectator', 'someone');
+  assert.equal(events.length, 0);
+  manager.triggerFight(code, 'test-0', 'dog_bark', 'seat', '2');
+  assert.deepEqual(events.map((e) => [e.targetId, e.dogReason]), [['2', undefined]]);
+});
+
+test('打出后听牌型大胡自动狗叫，每局只叫一次；普通手牌不叫', t => {
+  const { room, manager, code } = fixture(t);
+  const events = captureDogBarks(manager);
+  const s = room.seats[0];
+  s.hand = [0,0,0,1,2,3,4,5,6,7,8,8,8];
+  s.drawnTile = 26;
+  manager.handlePlayerDiscard(code, host.id, 26);
+  assert.deepEqual(events.map((e) => [e.targetId, e.dogReason]), [['0', 'big_hand']]);
+  manager['checkDogBigHand'](room, 0);
+  assert.equal(events.length, 1);
+
+  const plain = fixture(t);
+  const plainEvents = captureDogBarks(plain.manager);
+  plain.room.seats[0].drawnTile = 26;
+  plain.manager.handlePlayerDiscard(plain.code, host.id, 26);
+  assert.equal(plain.room.seats[0].discards.length, 1);
+  assert.equal(plainEvents.length, 0);
+});
+
+test('自摸后输分的三家等胡牌动画后一起狗叫', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { room, manager, code } = fixture(t);
+  const events = captureDogBarks(manager);
+  room.seats[0].hand = [...ready];
+  room.seats[0].drawnTile = 15;
+  manager.handlePlayerSelfAction(code, host.id, 'hu');
+  assert.ok(room.settlement);
+  assert.equal(events.length, 0);
+  t.mock.timers.tick(1500);
+  assert.deepEqual(events.map((e) => [e.targetId, e.dogReason]), [['1', 'lose'], ['2', 'lose'], ['3', 'lose']]);
+});
+
+/** 假模型：按座位返回固定的 value，危险度全 0.12（恐惧 40），可手动卡住推理模拟慢返回 */
+function emotionPolicy(values: number[], gate?: Promise<void>): GameAIPolicy {
+  return {
+    name: 'emotion-test',
+    async predict(views) {
+      await gate;
+      return views.map((v): GameAIPrediction => ({
+        id: 0, action: { type: 'pass' } as GameAIPrediction['action'], value: values[v.seatIndex],
+        danger: new Float32Array(27).fill(0.12),
+      }));
+    },
+    async release() {},
+  };
+}
+
+function captureEmotions(manager: RoomManager): (SeatEmotion | null)[][] {
+  const events: (SeatEmotion | null)[][] = [];
+  const m = manager as unknown as { broadcastEvent: (room: unknown, payload: { type: string; emotions?: (SeatEmotion | null)[] }) => void };
+  m.broadcastEvent = (_room, payload) => {
+    if (payload.type === 'seat:emotion' && payload.emotions) events.push(payload.emotions.map((e) => e && { ...e }));
+  };
+  return events;
+}
+
+const settle = () => new Promise((r) => setImmediate(r));
+
+test('出牌阶段只刷新轮到的那家，其余座位保留上次情绪；广播并写进快照；摸牌后心情计入 value 变化', async t => {
+  const values = [2.5 / 0.6, 0, -2.5 / 0.6, 0];
+  const { room, manager, view } = fixture(t);
+  manager.setAIPolicy(emotionPolicy(values));
+  const events = captureEmotions(manager);
+  room.seats.forEach((s) => { s.drawnTile = 26; });
+  manager['beginDiscardPhase'](room);
+  await settle(); await settle();
+  assert.equal(events.length, 1);
+  assert.deepEqual(events[0].map((e) => e?.mood ?? null), [88, null, null, null]);
+  assert.equal(events[0][0]?.fear, 40);
+
+  room.currentTurnSeat = 2;
+  manager['beginDiscardPhase'](room);
+  await settle(); await settle();
+  assert.deepEqual(events[1].map((e) => e?.mood ?? null), [88, null, 12, null]);
+  assert.deepEqual(view(1).players[2].emotion, events[1][2]);
+
+  // 0 号位再摸一张，value 上升 1 → 心情计入 0.4 * 1 * 2
+  values[0] += 1;
+  room.currentTurnSeat = 0;
+  manager['beginDiscardPhase'](room);
+  await settle(); await settle();
+  assert.equal(events[2][0]?.mood, computeMood(values[0], 1));
+  assert.equal(events[2][2]?.mood, 12);
+});
+
+test('情绪推理返回时已进入下一巡就丢弃；没装神经网络策略时不刷新', async t => {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const { room, manager } = fixture(t);
+  manager.setAIPolicy(emotionPolicy([0, 0, 0, 0], gate));
+  const events = captureEmotions(manager);
+  manager['beginDiscardPhase'](room);
+  await settle();
+  room.turnId++;
+  release();
+  await settle(); await settle();
+  assert.equal(events.length, 0);
+  assert.deepEqual(room.seatEmotions, [null, null, null, null]);
+
+  const plain = fixture(t);
+  const plainEvents = captureEmotions(plain.manager);
+  plain.manager['beginDiscardPhase'](plain.room);
+  await settle(); await settle();
+  assert.equal(plainEvents.length, 0);
+});

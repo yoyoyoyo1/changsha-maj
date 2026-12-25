@@ -1,7 +1,8 @@
 import * as THREE from 'three/webgpu';
 import { TileContactShadows } from './contactShadows';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { buildCatRig, disposeCatRig, updateCatIdleAnimation, type CatRig } from './catModel';
+import { buildCatRig, disposeCatRig, updateCatIdleAnimation, type CatEmotionState, type CatRig } from './catModel';
+import type { SeatEmotion } from '../shared/catEmotion';
 import { buildTeahouseScene, type TeahouseRefs } from './teahouseScene';
 import { tileLabel } from '../shared/mahjongRules';
 import { WALL_SIDES, STACK_COUNTS } from '../shared/wall';
@@ -127,6 +128,10 @@ export class MahjongSceneController {
 
   private seatRigs: (CatRig | null)[] = [null, null, null, null];
   private seatRigFingerprints: string[] = ['', '', '', ''];
+  /** 服务器座位号 → 模型换算的情绪目标值（0–100），null 表示还没算过 */
+  private emotionTargets: (SeatEmotion | null)[] = [null, null, null, null];
+  /** 本地座位当前显示的情绪（已平滑）：fear / hesitation 0..1，mood -1..1 */
+  private emotionNow: CatEmotionState[] = [0, 1, 2, 3].map(() => ({ fear: 0, hesitation: 0, mood: 0 }));
   private seatMoods: { mood: 'neutral' | 'happy' | 'sad' | 'alert'; until: number }[] = [
     { mood: 'neutral', until: 0 },
     { mood: 'neutral', until: 0 },
@@ -753,6 +758,7 @@ export class MahjongSceneController {
     this.roomState = state;
     this.myUserId = myUserId;
     this.mode = 'game';
+    this.emotionTargets = [0, 1, 2, 3].map((s) => state.players[s]?.emotion ?? null);
 
     const baseSeat = state.viewerSeat;
     const toLocal = (serverSeat: number) => (serverSeat - baseSeat + 4) % 4;
@@ -971,6 +977,25 @@ export class MahjongSceneController {
       );
     } else {
       this.choreographer.resolveFight(event);
+    }
+  }
+
+  /** 服务器每巡推送的四个座位情绪（下标为服务器座位号） */
+  setSeatEmotions(emotions: (SeatEmotion | null)[]): void {
+    for (let s = 0; s < 4; s++) this.emotionTargets[s] = emotions[s] ?? null;
+  }
+
+  /** 情绪向目标值平滑过渡（约 0.6 秒），只在对局中生效，其余时候回到平静 */
+  private updateSeatEmotions(dt: number): void {
+    const state = this.roomState;
+    const active = this.mode === 'game' && state?.phase === 'playing';
+    const k = 1 - Math.exp(-dt * 5);
+    for (let i = 0; i < 4; i++) {
+      const target = active ? this.emotionTargets[(i + state!.viewerSeat) % 4] : null;
+      const now = this.emotionNow[i];
+      now.fear += ((target ? target.fear / 100 : 0) - now.fear) * k;
+      now.hesitation += ((target ? target.hesitation / 100 : 0) - now.hesitation) * k;
+      now.mood += ((target ? (target.mood - 50) / 50 : 0) - now.mood) * k;
     }
   }
 
@@ -2019,6 +2044,7 @@ export class MahjongSceneController {
     );
 
     // 3. 四只猫咪呼吸、眨眼、左右耳独立轻抖、视线跟随最新弃牌/行动座位与牌局情绪反馈
+    this.updateSeatEmotions(dt);
     for (let i = 0; i < 4; i++) {
       const rig = this.seatRigs[i];
       if (!rig || this.choreographer.isSeatBusy(i)) continue;
@@ -2038,6 +2064,7 @@ export class MahjongSceneController {
         Infinity,
         this.diceRitualTimers[i] > 0 ? 'dice' : this.drawAnimTimers[i] > 0 ? 'draw'
           : this.discardAnimTimers[i] > 0 ? 'discard' : this.meldAnimTimers[i] > 0 ? 'meld' : 'idle',
+        this.emotionNow[i],
       );
     }
 
