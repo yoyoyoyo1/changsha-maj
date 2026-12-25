@@ -320,6 +320,8 @@ export async function buildAIAdvice(
   const mc = await runMonteCarloSearch(policy, view, table, candidates, pred.value, {
     worlds,
     topK: 3,
+    multiCircle: true,
+    maxSteps: 16,
     maxBudgetMs,
     opponentPolicy: opponentPolicy ?? undefined,
     danger: pred.danger,

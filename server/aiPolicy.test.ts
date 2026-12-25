@@ -338,19 +338,27 @@ test('Gen 4 新老师在 3 副露听牌吃全求人、绝张海底与残局防�
   }
 });
 
-test('RoomManager 默认加载 V4 Gen 4 模型可完整驱动 AI 出牌且零回退', async () => {
+test('RoomManager 默认加载最新旗舰模型 (Gen 5.1 / Gen 4.1) 可完整驱动 AI 出牌且零回退', async () => {
   const policy = await loadDefaultGamePolicy();
-  assert.ok(policy, '应加载默认 V4 Gen 4 ONNX 模型');
+  assert.ok(policy, '应加载默认旗舰 ONNX 模型');
   const manager = new RoomManager(noopStore, policy);
   try {
     const status = manager.getAIStatus();
     assert.equal(status.mode, 'onnx');
-    assert.equal(
-      status.name,
-      policy.info?.arch === 'gen41' ? 'v4-gen4.1-ppo' : 'v4-gen4-ppo',
-    );
-    assert.equal(policy.info?.featureVersion, 4);
-    assert.equal(policy.info?.channels, 108);
+    const arch = policy.info?.arch;
+    if (arch === 'gen51') {
+      assert.equal(status.name, 'v5-gen5.1-metacog');
+      assert.equal(policy.info?.featureVersion, 5);
+      assert.equal(policy.info?.channels, 136);
+    } else if (arch === 'gen5') {
+      assert.equal(status.name, 'v5-gen5.0-flagship');
+      assert.equal(policy.info?.featureVersion, 5);
+      assert.equal(policy.info?.channels, 136);
+    } else {
+      assert.equal(status.name, arch === 'gen41' ? 'v4-gen4.1-ppo' : 'v4-gen4-ppo');
+      assert.equal(policy.info?.featureVersion, 4);
+      assert.equal(policy.info?.channels, 108);
+    }
     assert.ok(typeof status.epoch === 'number' && status.epoch >= 1);
 
     const room = manager.createRoom(host, {
@@ -360,7 +368,7 @@ test('RoomManager 默认加载 V4 Gen 4 模型可完整驱动 AI 出牌且零回
     manager.requestStartMatch(room.roomCode, host.id);
 
     // 真实计时器推进若干步（覆盖出牌与可能的响应），确认 ONNX 预测生效
-    const deadline = Date.now() + 8000;
+    const deadline = Date.now() + 15000;
     while (Date.now() < deadline && manager.getAIStatus().predictions < 3 && room.phase === 'playing') {
       await new Promise((r) => setTimeout(r, 80));
     }
@@ -503,7 +511,7 @@ test('单模型 Gen 4.1 驱动四档纯网难度（初心/雀士/雀杰/雀豪�
     assert.equal(defaultRoom.settings.aiThinkingMode, false);
     assert.equal(await manager.resolveRoomAIPolicy(defaultRoom), policy);
 
-    // 验证 Gen 4.1 推理输出已完整解包 9 项辅助头
+    // 验证旗舰模型推理输出已完整解包多头辅助输出（Gen 5.1 含 16 项元认知与隐世界头）
     const engine = new RuleAdapter(885000000, { birdCount: 2, dealerSeat: 0, kamoMode: true }, policy.table);
     const view = engine.getPublicState(engine.getDecisionSeat());
     const [prediction] = await policy.predict([view]);
@@ -514,6 +522,15 @@ test('单模型 Gen 4.1 驱动四档纯网难度（初心/雀士/雀杰/雀豪�
     assert.equal(prediction.meldPlan?.length, 108);
     assert.equal(prediction.handEstimate?.length, 81);
     assert.equal(prediction.waitEstimate?.length, 81);
+    if (policy.info?.arch === 'gen51') {
+      assert.equal(prediction.oppTenpai?.length, 3);
+      assert.equal(prediction.oppThreat?.length, 3);
+      assert.equal(prediction.worldWeights?.length, 4);
+      assert.equal(prediction.worldQ?.length, 684);
+      assert.ok(typeof prediction.searchGain === 'number' && Number.isFinite(prediction.searchGain));
+      assert.ok(typeof prediction.searchFlipProb === 'number' && Number.isFinite(prediction.searchFlipProb));
+      assert.ok(typeof prediction.thinkBudget === 'number' && Number.isFinite(prediction.thinkBudget));
+    }
 
     // 切换四档统一难度均复用同一份 Gen 4.1 模型实例且始终关闭深度思考
     for (const id of ['chuxin', 'queshi', 'quejie', 'quehao', 'saobi'] as const) {

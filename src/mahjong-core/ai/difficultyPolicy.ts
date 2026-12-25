@@ -499,7 +499,9 @@ export async function decideWithDifficulty(
       const mc = await runMonteCarloSearch(policy, view, table, candidates, pred.value, {
         worlds,
         topK: 4,
-        selectionMode: 'expected_value',
+        selectionMode: 'combined',
+        multiCircle: true,
+        maxSteps: 16,
         priorWeight: 4.5,
         defBias: spec.defBias,
         dangerScoreScale: 6.0,

@@ -15,7 +15,13 @@ import type {
 } from '../../shared/types.ts';
 import { ACTION_COUNT, ACTION_ID, RuleAdapter, decodeAction } from '../engine/RuleAdapter.ts';
 import { collectReactions } from '../engine/roundRules.ts';
-import { nextRandom, type OracleState, type Scores, type SeatState } from '../engine/state.ts';
+import {
+  computeDenoisedScoreDeltas,
+  nextRandom,
+  type OracleState,
+  type Scores,
+  type SeatState,
+} from '../engine/state.ts';
 import type { PlayerView } from '../features/encoder.ts';
 import type { SuitTable } from '../lookup/suitTable.ts';
 import { chooseGen0, knownTiles } from './gen0.ts';
@@ -96,10 +102,14 @@ export interface MonteCarloOptions {
   oppThreat?: Float32Array;
   worldWeights?: Float32Array;
   worldQ?: Float32Array;
-  /** 可选轻量级神经网络对手策略（如 models/gen1.5），在推演中按波次批量替代弱规则 gen0。 */
+  /** 可选轻量级神经网络对手策略（如 models/gen2.5），在推演中按波次批量替代弱规则 gen0。 */
   opponentPolicy?: SearchPolicyLike;
-  /** 使用神经网对手时的最大批量推演波次（默认 4，覆盖一整圈响应与三家出牌）。 */
+  /** 使用神经网对手时的最大批量推演波次（1 圈默认 4；multiCircle 默认 min(16, maxSteps)）。 */
   maxNeuralRolloutWaves?: number;
+  /** true 时不按 1 圈早停，真推满 maxSteps（约 4 圈）再回到本座交叶子估值，与离线 Gen 5.1 标定严格对齐。 */
+  multiCircle?: boolean;
+  /** 多圈/单圈推演目标步数上限（默认 16，范围 4~24）。 */
+  maxSteps?: number;
   /** 是否构建读牌雷达（房间 AI 实战可关闭以省 CPU，玩家提示默认开启）。 */
   includeRadar?: boolean;
   /** 可选确定性随机种子（测试与评测用）。 */
@@ -771,13 +781,16 @@ export async function runMonteCarloSearch(
   const cntWins = new Int32Array(activeCands.length);
   const cntDealIns = new Int32Array(activeCands.length);
 
-  const maxSteps = 16;
+  const multiCircle = options.multiCircle === true;
+  const maxSteps = Math.max(4, Math.min(24, Math.round(options.maxSteps ?? 16)));
+  const hardMaxSteps = multiCircle ? maxSteps + 8 : maxSteps;
   const opponentPolicy = options.opponentPolicy;
-  const maxNeuralWaves = Math.max(1, Math.min(8, options.maxNeuralRolloutWaves ?? 4));
+  const defaultWaves = multiCircle ? Math.min(16, maxSteps) : 4;
+  const maxNeuralWaves = Math.max(1, Math.min(20, options.maxNeuralRolloutWaves ?? defaultWaves));
   let completedWorlds = 0;
 
   if (opponentPolicy) {
-    // 波次批量神经网对手推演（用轻量级 gen1.5 替代弱规则 gen0，所有世界×候选同步推进并在预算紧张时优雅降级）
+    // 波次批量神经网推演（优先 models/gen2.5 替代弱规则 gen0，所有世界×候选同步推进并在预算紧张时优雅降级）
     interface ActiveBranch {
       sim: RuleAdapter;
       worldIdx: number;
@@ -802,20 +815,24 @@ export async function runMonteCarloSearch(
     completedWorlds = baseWorlds.length;
 
     let neuralWaves = 0;
+    const neuralBudgetRatio = multiCircle ? 0.65 : 0.55;
     while (activeBranches.length > 0) {
       const useNeuralThisWave =
         neuralWaves < maxNeuralWaves &&
-        !(maxBudgetMs > 0 && performance.now() - t0 > maxBudgetMs * 0.55);
+        !(maxBudgetMs > 0 && performance.now() - t0 > maxBudgetMs * neuralBudgetRatio);
       const pendingJobs: Array<{ branch: ActiveBranch; seat: number; curView: PlayerView }> = [];
 
       for (const b of activeBranches) {
-        while (!b.sim.isTerminal() && b.steps < maxSteps) {
+        let leafCollected = false;
+        while (!b.sim.isTerminal() && b.steps < hardMaxSteps) {
           const seat = b.sim.getDecisionSeat();
-          if (seat === viewer) {
+          const reachedHorizon = !multiCircle || b.steps >= maxSteps;
+          if (seat === viewer && reachedHorizon) {
             const nextView = b.sim.getPublicState(viewer);
             if (nextView.legalActions.length > 0) {
               leafViews.push(nextView);
               leafMeta.push({ candIdx: b.candIdx, weight: b.weight });
+              leafCollected = true;
               break;
             }
           }
@@ -825,7 +842,8 @@ export async function runMonteCarloSearch(
             b.steps++;
             continue;
           }
-          if (!useNeuralThisWave) {
+          // 达到目标步数后剩余未回到本座的半圈直接用 gen0 快进收口，不浪费神经推理波次
+          if (!useNeuralThisWave || b.steps >= maxSteps) {
             const oppId = chooseGen0(curView, table, (b.worldIdx + seat) % 5);
             b.sim.step(decodeAction(curView, oppId));
             b.steps++;
@@ -835,18 +853,20 @@ export async function runMonteCarloSearch(
           break;
         }
 
-        if (b.sim.isTerminal()) {
-          const res = b.sim.getResult()!;
-          const delta = res.scoreDeltas[viewer];
-          sumWeightedVal[b.candIdx] += delta * b.weight;
-          sumWeights[b.candIdx] += b.weight;
-          cntSamples[b.candIdx]++;
-          if (res.wins.some((win) => win.winnerSeat === viewer)) cntWins[b.candIdx]++;
-          if (res.loserSeat === viewer) cntDealIns[b.candIdx]++;
-        } else if (b.steps >= maxSteps) {
-          sumWeightedVal[b.candIdx] += baseExpectedValue * b.weight;
-          sumWeights[b.candIdx] += b.weight;
-          cntSamples[b.candIdx]++;
+        if (!leafCollected) {
+          if (b.sim.isTerminal()) {
+            const res = b.sim.getResult()!;
+            const delta = computeDenoisedScoreDeltas(b.sim.peekOracleState())[viewer];
+            sumWeightedVal[b.candIdx] += delta * b.weight;
+            sumWeights[b.candIdx] += b.weight;
+            cntSamples[b.candIdx]++;
+            if (res.wins.some((win) => win.winnerSeat === viewer)) cntWins[b.candIdx]++;
+            if (res.loserSeat === viewer) cntDealIns[b.candIdx]++;
+          } else if (b.steps >= hardMaxSteps) {
+            sumWeightedVal[b.candIdx] += baseExpectedValue * b.weight;
+            sumWeights[b.candIdx] += b.weight;
+            cntSamples[b.candIdx]++;
+          }
         }
       }
 
@@ -895,36 +915,44 @@ export async function runMonteCarloSearch(
           continue;
         }
 
-        // 向前推进直到终局或回到本家下一次自主决策（最多 16 步，约 1~2 圈）
+        // 向前推进直到终局，或达到目标视野（1 圈或 multiCircle 满步）后回到本家自主决策
         let steps = 0;
-        while (!sim.isTerminal() && steps < maxSteps) {
+        let leafCollected = false;
+        while (!sim.isTerminal() && steps < hardMaxSteps) {
           const seat = sim.getDecisionSeat();
-          if (seat === viewer) {
+          const reachedHorizon = !multiCircle || steps >= maxSteps;
+          if (seat === viewer && reachedHorizon) {
             const nextView = sim.getPublicState(viewer);
             if (nextView.legalActions.length > 0) {
               leafViews.push(nextView);
               leafMeta.push({ candIdx: c, weight: worldW });
+              leafCollected = true;
               break;
             }
           }
           const curView = sim.getPublicState(seat);
-          const oppId = chooseGen0(curView, table, (w + seat) % 5);
+          const oppId =
+            curView.legalActionIds.length === 1
+              ? curView.legalActionIds[0]
+              : chooseGen0(curView, table, (w + seat) % 5);
           sim.step(decodeAction(curView, oppId));
           steps++;
         }
 
-        if (sim.isTerminal()) {
-          const res = sim.getResult()!;
-          const delta = res.scoreDeltas[viewer];
-          sumWeightedVal[c] += delta * worldW;
-          sumWeights[c] += worldW;
-          cntSamples[c]++;
-          if (res.wins.some((win) => win.winnerSeat === viewer)) cntWins[c]++;
-          if (res.loserSeat === viewer) cntDealIns[c]++;
-        } else if (steps >= maxSteps) {
-          sumWeightedVal[c] += baseExpectedValue * worldW;
-          sumWeights[c] += worldW;
-          cntSamples[c]++;
+        if (!leafCollected) {
+          if (sim.isTerminal()) {
+            const res = sim.getResult()!;
+            const delta = computeDenoisedScoreDeltas(sim.peekOracleState())[viewer];
+            sumWeightedVal[c] += delta * worldW;
+            sumWeights[c] += worldW;
+            cntSamples[c]++;
+            if (res.wins.some((win) => win.winnerSeat === viewer)) cntWins[c]++;
+            if (res.loserSeat === viewer) cntDealIns[c]++;
+          } else if (steps >= hardMaxSteps) {
+            sumWeightedVal[c] += baseExpectedValue * worldW;
+            sumWeights[c] += worldW;
+            cntSamples[c]++;
+          }
         }
       }
       completedWorlds++;
@@ -957,11 +985,12 @@ export async function runMonteCarloSearch(
     }
   }
 
-  // 解析 Gen 5 隐世界桶 3（最惨 20% CVaR 极端防守情景）下尾风险，防止均值掩盖大胡点炮陷阱
+  // 解析 Gen 5 隐世界桶 3（最惨 20% CVaR 极端防守情景）下尾风险：仅高危局介入（rawTail >= 0.08），安全巡零偏置不压制进攻
   const hasWorldCvar = Boolean(options.worldQ && options.worldQ.length >= 4 * ACTION_COUNT);
   const w2 = options.worldWeights && options.worldWeights.length >= 4 ? Math.max(0, options.worldWeights[2]) : 0;
   const w3 = options.worldWeights && options.worldWeights.length >= 4 ? Math.max(0, options.worldWeights[3]) : 0.15;
-  const tailAlpha = Math.max(0.1, Math.min(0.35, w3 + 0.35 * w2));
+  const rawTail = w3 + 0.35 * w2;
+  const tailAlpha = rawTail >= 0.08 ? Math.min(0.35, rawTail) : 0;
   const cvarOffset = 3 * ACTION_COUNT;
   const qCvars = hasWorldCvar
     ? activeCands.map((cand) => {
@@ -1013,8 +1042,8 @@ export async function runMonteCarloSearch(
     let combinedScore = Number((cand.logit + deltaBonus).toFixed(4));
     const first = activeCands[0];
     if (first.actionQ !== undefined && cand.actionQ !== undefined && c > 0) {
-      // 4.1/5.0 用分数比较收益。强偏好仅在共享世界足够、推演确有优势时允许翻盘。
-      const priorCost = 1.2 * Math.tanh(Math.max(0, first.logit - cand.logit) / 4);
+      // 4.1/5.0 用分数比较收益。带最低翻盘门槛 (0.18) + 策略先验护栏，防止采样噪声乱翻一选。
+      const priorCost = 0.18 + 1.2 * Math.tanh(Math.max(0, first.logit - cand.logit) / 4);
       const qGain = Math.max(-2, Math.min(2, cand.actionQ - first.actionQ));
       const safer = first.danger !== undefined && cand.danger !== undefined
         ? Math.max(-0.25, Math.min(0.25, first.danger - cand.danger)) : 0;
@@ -1023,7 +1052,7 @@ export async function runMonteCarloSearch(
         : 0;
       const gain = mcRawMeans[c] - refVal;
       const reliable = cntSamples[c] === completedWorlds && cntSamples[0] === completedWorlds &&
-        completedWorlds >= 4 && gain > 0;
+        completedWorlds >= 4 && gain > 0.08;
       const margin = 0.75 * gain + 0.25 * qGain + safer + cvarGain - priorCost;
       combinedScore = Number((first.logit + (reliable ? margin : Math.min(-0.01, margin))).toFixed(4));
     }

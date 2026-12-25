@@ -4,7 +4,12 @@ import { LABEL5_WIDTH, labelGen5 } from '../../src/mahjong-core/ai/gen5Labels.ts
 import { chooseGen0 } from '../../src/mahjong-core/ai/gen0.ts';
 import { determinizeFromView } from '../../src/mahjong-core/ai/monteCarlo.ts';
 import { ACTION_COUNT, RuleAdapter, decodeAction } from '../../src/mahjong-core/engine/RuleAdapter.ts';
-import { auditState, type OracleState } from '../../src/mahjong-core/engine/state.ts';
+import {
+  auditState,
+  computeDenoisedScoreDeltas,
+  expectedBirdMultiplier,
+  type OracleState,
+} from '../../src/mahjong-core/engine/state.ts';
 import {
   CHANNELS, CHANNELS_V2, CHANNELS_V3, CHANNELS_V4, CHANNELS_V5,
   ORACLE_BYTES, ORACLE_BYTES_V4,
@@ -18,7 +23,8 @@ import {
 import { loadOrBuildSuitTable } from '../../src/mahjong-core/inference/nodePolicy.ts';
 import { FastHand } from '../../src/mahjong-core/lookup/fastHand.ts';
 import type { SuitTable } from '../../src/mahjong-core/lookup/suitTable.ts';
-import { scoreQishouDice, tileRank } from '../../src/shared/mahjongRules.ts';
+
+export { computeDenoisedScoreDeltas, expectedBirdMultiplier };
 
 const ORACLE_CHANNELS = 16;
 const ORACLE_CHANNELS_V4 = 19;
@@ -59,6 +65,8 @@ interface BranchStartRequest {
     determinizeSeed?: number;
     /** 可选：'gen0' 表示对手在 Node 内快进模拟，'nn' 表示由 Python 端神经网策略推演。 */
     oppMode?: 'nn' | 'gen0';
+    /** 可选：true 时不按 1 圈提前截断，推满 maxSteps（约 4 圈）再回到本座交叶子估值，对齐线上 monteCarlo.ts。 */
+    multiCircle?: boolean;
   }>;
   /** 可选：按 snapId 映射的公开读牌后验 hand_estimate[81]，供 determinizeFromView 信念引导采样（零透视）。 */
   handEstimates?: Record<string, number[]>;
@@ -72,6 +80,7 @@ interface BranchSlot {
   oppSteps: number;
   maxSteps: number;
   oppMode: 'nn' | 'gen0';
+  multiCircle: boolean;
   active: boolean;
   pendingSeat: number;
   pendingView: PlayerView | null;
@@ -116,79 +125,6 @@ interface FinishedRound {
   loserSeat: number;
   isDraw: number;
   steps: number;
-}
-
-/** 精确计算从 N 张余墙（含 H 张命中牌）中无放回抓 k 张鸟时的期望倍率 E[2^hits]。 */
-export function expectedBirdMultiplier(n: number, h: number, k: number): number {
-  if (k <= 0 || n <= 0) return 1;
-  const draws = Math.min(k, n);
-  let dist = [1];
-  for (let step = 0; step < draws; step++) {
-    const next = new Array<number>(dist.length + 1).fill(0);
-    const remN = n - step;
-    for (let hits = 0; hits < dist.length; hits++) {
-      const p = dist[hits];
-      if (!p) continue;
-      const remH = h - hits;
-      const hitProb = remH > 0 ? remH / remN : 0;
-      next[hits] += p * (1 - hitProb);
-      next[hits + 1] += p * hitProb;
-    }
-    dist = next;
-  }
-  let expected = 0;
-  for (let hits = 0; hits < dist.length; hits++) expected += dist[hits] * (1 << hits);
-  return expected;
-}
-
-/** 起手胡/中途四喜 36 种双骰组合的精确解析期望（按相对庄家的偏移 0..3，严格零和无偏）。 */
-const EXPECTED_QISHOU_BY_OFFSET: readonly [number, number, number, number] = (() => {
-  const sums = [0, 0, 0, 0];
-  for (let d1 = 1; d1 <= 6; d1++) {
-    for (let d2 = 1; d2 <= 6; d2++) {
-      const { deltas } = scoreQishouDice(0, [d1, d2], 1);
-      for (let i = 0; i < 4; i++) sums[i] += deltas[i];
-    }
-  }
-  return [sums[0] / 36, sums[1] / 36, sums[2] / 36, sums[3] / 36];
-})();
-
-/**
- * Rao-Blackwell 期望抓鸟 + 骰子去噪净分（严格无偏且保持零和）：
- * - 起手胡 / 中途四喜即时奖将随机骰子替换为 36 组合精确解析期望；
- * - 海底胡鸟牌已确定，沿用实际分；
- * - 普通胡牌将随机抓鸟倍率替换为余墙超几何期望倍率。
- */
-export function computeDenoisedScoreDeltas(end: OracleState): [number, number, number, number] {
-  const res = end.result!;
-  const out: [number, number, number, number] = [0, 0, 0, 0];
-  for (const rec of end.qishouRecords) {
-    const units = Math.max(1, rec.types.length);
-    for (let s = 0; s < 4; s++) {
-      out[s] += units * EXPECTED_QISHOU_BY_OFFSET[(s - rec.seat + 4) % 4];
-    }
-  }
-  if (res.wins.length === 0 || end.seaTile !== undefined) {
-    for (let s = 0; s < 4; s++) out[s] += res.winScoreDeltas[s];
-    return out;
-  }
-  const wall = end.wall;
-  const birdCount = end.settings.birdCount;
-  for (const w of res.wins) {
-    for (let seat = 0; seat < 4; seat++) {
-      if (seat === w.winnerSeat || (res.loserSeat !== null && res.loserSeat !== seat)) continue;
-      let hitTiles = 0;
-      for (const tile of wall) {
-        const target = (w.winnerSeat + tileRank(tile) - 1) % 4;
-        if (target === w.winnerSeat || target === seat) hitTiles++;
-      }
-      const mult = expectedBirdMultiplier(wall.length, hitTiles, birdCount);
-      const loss = w.basePoints * mult;
-      out[seat] -= loss;
-      out[w.winnerSeat] += loss;
-    }
-  }
-  return out;
 }
 
 const ORACLE_SCRATCH_COUNTS = new Uint8Array(27);
@@ -615,6 +551,7 @@ class BridgeSession {
         oppSteps: 0,
         maxSteps: Math.max(2, Math.min(24, spec.maxSteps ?? 10)),
         oppMode: spec.oppMode === 'gen0' ? 'gen0' : 'nn',
+        multiCircle: Boolean(spec.multiCircle),
         active: true,
         pendingSeat: -1,
         pendingView: null,
@@ -666,8 +603,11 @@ class BridgeSession {
       }
 
       const seat = slot.game.getDecisionSeat();
-      // 仅在回到本家行动（保证 legalActions 非空且与 OracleCritic 训练分布 100% 一致）时交 Critic 截断
-      if (seat === slot.originSeat && (slot.oppSteps > 0 || slot.steps >= slot.maxSteps)) {
+      // 默认 1 圈模式（Gen 5.0 Critic）回到本家即截断；multiCircle=true（Gen 5.1 MC 搜索）真推满 maxSteps 再回到本家截断
+      const reachedHorizon = slot.multiCircle
+        ? slot.steps >= slot.maxSteps
+        : (slot.oppSteps > 0 || slot.steps >= slot.maxSteps);
+      if (seat === slot.originSeat && reachedHorizon) {
         const leafView = slot.game.getPublicState(slot.originSeat);
         if (leafView.legalActions.length > 0) {
           slot.active = false;

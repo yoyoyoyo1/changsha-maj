@@ -1,5 +1,5 @@
 import {
-  createShuffledDeck, evaluateQishouHu, sortTiles, validateTileConservation,
+  createShuffledDeck, evaluateQishouHu, scoreQishouDice, sortTiles, tileRank, validateTileConservation,
 } from '../../shared/mahjongRules.ts';
 import type {
   PendingReaction, QishouHuClaim, RoomStateSnapshot, SettlementWinSource, TileCode, WinDetail,
@@ -163,4 +163,77 @@ export function auditState(state: OracleState): void {
       !validWallSlots(state.wallSlots, state.wall.length) || balance !== 0) {
     throw new Error('牌数、牌墙槽位或分数不守恒');
   }
+}
+
+/** 精确计算从 N 张余墙（含 H 张命中牌）中无放回抓 k 张鸟时的期望倍率 E[2^hits]。 */
+export function expectedBirdMultiplier(n: number, h: number, k: number): number {
+  if (k <= 0 || n <= 0) return 1;
+  const draws = Math.min(k, n);
+  let dist = [1];
+  for (let step = 0; step < draws; step++) {
+    const next = new Array<number>(dist.length + 1).fill(0);
+    const remN = n - step;
+    for (let hits = 0; hits < dist.length; hits++) {
+      const p = dist[hits];
+      if (!p) continue;
+      const remH = h - hits;
+      const hitProb = remH > 0 ? remH / remN : 0;
+      next[hits] += p * (1 - hitProb);
+      next[hits + 1] += p * hitProb;
+    }
+    dist = next;
+  }
+  let expected = 0;
+  for (let hits = 0; hits < dist.length; hits++) expected += dist[hits] * (1 << hits);
+  return expected;
+}
+
+/** 起手胡/中途四喜 36 种双骰组合的精确解析期望（按相对庄家的偏移 0..3，严格零和无偏）。 */
+const EXPECTED_QISHOU_BY_OFFSET: readonly [number, number, number, number] = (() => {
+  const sums = [0, 0, 0, 0];
+  for (let d1 = 1; d1 <= 6; d1++) {
+    for (let d2 = 1; d2 <= 6; d2++) {
+      const { deltas } = scoreQishouDice(0, [d1, d2], 1);
+      for (let i = 0; i < 4; i++) sums[i] += deltas[i];
+    }
+  }
+  return [sums[0] / 36, sums[1] / 36, sums[2] / 36, sums[3] / 36];
+})();
+
+/**
+ * Rao-Blackwell 期望抓鸟 + 骰子去噪净分（严格无偏且保持零和）：
+ * - 起手胡 / 中途四喜即时奖将随机骰子替换为 36 组合精确解析期望；
+ * - 海底胡鸟牌已确定，沿用实际分；
+ * - 普通胡牌将随机抓鸟倍率替换为余墙超几何期望倍率，大幅压低 MC 推演与评测方差。
+ */
+export function computeDenoisedScoreDeltas(end: OracleState): [number, number, number, number] {
+  const res = end.result!;
+  const out: [number, number, number, number] = [0, 0, 0, 0];
+  for (const rec of end.qishouRecords) {
+    const units = Math.max(1, rec.types.length);
+    for (let s = 0; s < 4; s++) {
+      out[s] += units * EXPECTED_QISHOU_BY_OFFSET[(s - rec.seat + 4) % 4];
+    }
+  }
+  if (res.wins.length === 0 || end.seaTile !== undefined) {
+    for (let s = 0; s < 4; s++) out[s] += res.winScoreDeltas[s];
+    return out;
+  }
+  const wall = end.wall;
+  const birdCount = end.settings.birdCount;
+  for (const w of res.wins) {
+    for (let seat = 0; seat < 4; seat++) {
+      if (seat === w.winnerSeat || (res.loserSeat !== null && res.loserSeat !== seat)) continue;
+      let hitTiles = 0;
+      for (const tile of wall) {
+        const target = (w.winnerSeat + tileRank(tile) - 1) % 4;
+        if (target === w.winnerSeat || target === seat) hitTiles++;
+      }
+      const mult = expectedBirdMultiplier(wall.length, hitTiles, birdCount);
+      const loss = w.basePoints * mult;
+      out[seat] -= loss;
+      out[w.winnerSeat] += loss;
+    }
+  }
+  return out;
 }

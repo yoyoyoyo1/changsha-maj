@@ -323,15 +323,62 @@ test('MC 三项升级：波次批量神经对手推演 + worldQ CVaR 尾风险�
   assert.ok(oppTotalViews >= 16, `应批量覆盖 16 个暗牌世界的对手动作 (实际 ${oppTotalViews} 步)`);
   assert.equal(resCvar.bestId, discardIds[1], '均值持平时 CVaR 桶 3 尾风险更低的候选 1 应胜出');
 
-  // 3) 真实加载 models/gen2.4 端到端实跑 16 信念世界推演
+  // 3) multiCircle=true 真多圈推演（推满 16 步约 4 圈不早停、不重复计数，对齐离线 Gen 5.1 标定）
+  let mcMultiWaves = 0;
+  let mcMultiSelfCalls = 0;
+  let maxLeafDiscards = 0;
+  const initMyDiscards = view.players[seat].discards.length;
+  const multiLeafPolicy: SearchPolicyLike = {
+    async predict(views) {
+      for (const v of views) {
+        maxLeafDiscards = Math.max(maxLeafDiscards, v.players[seat].discards.length);
+      }
+      return views.map((v) => ({ id: v.legalActionIds[0] ?? 0, value: 0.5 }));
+    },
+  };
+  const multiOpp: SearchPolicyLike = {
+    async predict(views) {
+      mcMultiWaves++;
+      for (const v of views) {
+        if (v.seatIndex === seat) mcMultiSelfCalls++;
+      }
+      return views.map((v) => ({ id: chooseGen0(v, table, 0), value: 0 }));
+    },
+  };
+  const resMulti = await runMonteCarloSearch(multiLeafPolicy, view, table, cands, 0.5, {
+    worlds: 8,
+    topK: 2,
+    selectionMode: 'combined',
+    multiCircle: true,
+    maxSteps: 16,
+    opponentPolicy: multiOpp,
+    includeRadar: false,
+    seed: 202614,
+  });
+  assert.equal(resMulti.used, true);
+  assert.equal(resMulti.simulations, 16);
+  assert.ok(mcMultiWaves >= 8, `multiCircle=true 应跨多圈推演至少 8 波 (实际 ${mcMultiWaves})`);
+  assert.ok(mcMultiSelfCalls >= 8, `multiCircle=true 中间回到本座应继续续打而非 1 圈早停 (实际本座续打 ${mcMultiSelfCalls} 步)`);
+  assert.ok(
+    maxLeafDiscards >= initMyDiscards + 3,
+    `multiCircle=true 叶子应推进多巡出牌 (初始 ${initMyDiscards} -> 叶子最大 ${maxLeafDiscards})`,
+  );
+  for (const cand of cands) {
+    const st = resMulti.stats.get(cand.id)!;
+    assert.equal(st.samples, 8, `multiCircle=true 每个候选样本数必须严格等于世界数 8，禁止重复计数 (实际 ${st.samples})`);
+  }
+
+  // 4) 真实加载 models/gen2.4 端到端实跑 16 信念世界多圈推演
   const gen24 = await loadNodePolicy('models/gen2.4', { table });
   try {
     const resRealOpp = await runMonteCarloSearch(tieLeafPolicy, view, table, cands, 0.5, {
       worlds: 16,
       topK: 2,
-      selectionMode: 'expected_value',
+      selectionMode: 'combined',
+      multiCircle: true,
+      maxSteps: 16,
       priorWeight: 4.5,
-      maxBudgetMs: 1200,
+      maxBudgetMs: 1800,
       opponentPolicy: gen24,
       handEstimate: new Float32Array(81).fill(0.08),
       worldWeights,
@@ -339,7 +386,7 @@ test('MC 三项升级：波次批量神经对手推演 + worldQ CVaR 尾风险�
       includeRadar: false,
       seed: 202613,
     });
-    assert.equal(resRealOpp.used, true, '挂载真实 models/gen2.4 对手应顺利完成 16 世界推演');
+    assert.equal(resRealOpp.used, true, '挂载真实 models/gen2.4 对手应顺利完成 16 世界多圈推演');
     assert.equal(resRealOpp.simulations, 32);
   } finally {
     await gen24.release();
