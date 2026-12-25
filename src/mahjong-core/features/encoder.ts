@@ -11,14 +11,19 @@ export const FEATURE_VERSION = 1;
 export const FEATURE_VERSION_V2 = 2;
 export const FEATURE_VERSION_V3 = 3;
 export const FEATURE_VERSION_V4 = 4;
+export const FEATURE_VERSION_V5 = 5;
 export const CHANNELS = 64;
 export const CHANNELS_V2 = 80;
 export const CHANNELS_V3 = 92;
 export const CHANNELS_V4 = 108;
+export const CHANNELS_V5 = 136;
+export const SEQ_LEN_V5 = 32;
+export const SEQ_DIM_V5 = 35;
 export const PUBLIC_BYTES = 384;
 export const PUBLIC_BYTES_V2 = 672;
 export const PUBLIC_BYTES_V3 = 996;
 export const PUBLIC_BYTES_V4 = 1428;
+export const PUBLIC_BYTES_V5 = 2184;
 export const ORACLE_BYTES = 116;
 export const ORACLE_BYTES_V4 = 128;
 export const MASK_BYTES = Math.ceil(ACTION_COUNT / 8);
@@ -26,20 +31,30 @@ export const PHASES = ['qishou', 'discard', 'react', 'haidi'];
 const EMPTY = new Array<number>(27).fill(0);
 const V3_SCALES = [255, 255, 14, 108, 255, 255, 255, 255, 255, 255, 255, 255] as const;
 const V4_SCALES = [4, 4, 4, 4, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255] as const;
+const V5_SCALES = [
+  255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255,
+  255, 255, 255,
+  255, 255, 255,
+  255, 255, 255, 255,
+] as const;
 
 export function channelsForVersion(version: number): number {
-  if (version === FEATURE_VERSION) return CHANNELS;
-  if (version === FEATURE_VERSION_V2) return CHANNELS_V2;
-  if (version === FEATURE_VERSION_V3) return CHANNELS_V3;
+  if (version === FEATURE_VERSION_V5) return CHANNELS_V5;
   if (version === FEATURE_VERSION_V4) return CHANNELS_V4;
+  if (version === FEATURE_VERSION_V3) return CHANNELS_V3;
+  if (version === FEATURE_VERSION_V2) return CHANNELS_V2;
+  if (version === FEATURE_VERSION) return CHANNELS;
   throw new Error(`不支持的特征版本: ${version}`);
 }
 
 export function rowBytesForVersion(version: number): number {
-  if (version === FEATURE_VERSION) return PUBLIC_BYTES;
-  if (version === FEATURE_VERSION_V2) return PUBLIC_BYTES_V2;
-  if (version === FEATURE_VERSION_V3) return PUBLIC_BYTES_V3;
+  if (version === FEATURE_VERSION_V5) return PUBLIC_BYTES_V5;
   if (version === FEATURE_VERSION_V4) return PUBLIC_BYTES_V4;
+  if (version === FEATURE_VERSION_V3) return PUBLIC_BYTES_V3;
+  if (version === FEATURE_VERSION_V2) return PUBLIC_BYTES_V2;
+  if (version === FEATURE_VERSION) return PUBLIC_BYTES;
   throw new Error(`不支持的特征版本: ${version}`);
 }
 
@@ -614,7 +629,288 @@ export function unpackPublicV4(row: Uint8Array) {
   return { features, legal_action_mask: base.legal_action_mask };
 }
 
-/** 打包训练期离线 Oracle 字节行（116B=16ch；V4 128B=19ch 追加三家精确听口 uint32 位图）。 */
+/** O(1) 估算 FastHand 听牌/一向听下的最高可达番型倍数（平胡=1，单大胡=6，双大胡复合=12）。 */
+function estimateMaxMultiplier(
+  ev: ReturnType<FastHand['evaluate']>,
+  meldCount: number,
+  counts: number[],
+): number {
+  if (ev.shanten > 1) return 1;
+  let bigCount = 0;
+  if (meldCount === 4 && ev.shanten === 0) bigCount++;
+  if (ev.qingYiSe <= ev.shanten) bigCount++;
+  if (ev.jiangJiang <= ev.shanten) bigCount++;
+  if (ev.qiDui <= ev.shanten) {
+    bigCount++;
+    // 豪华七小对额外加一大胡倍数
+    let hasFour = false;
+    for (let t = 0; t < 27; t++) if (counts[t] === 4) { hasFour = true; break; }
+    if (hasFour) bigCount++;
+  }
+  if (ev.pengPeng <= ev.shanten) bigCount++;
+  if (bigCount === 0) return 1;
+  return Math.min(12, bigCount * 6);
+}
+
+/** 评估吃/碰后打出最优一张的向听、有效张、大胡倍数及对应最优舍牌牌码（纯 FastHand O(1) 位运算）。 */
+function bestPostCallDetail(
+  table: SuitTable,
+  counts: number[],
+  nextMelds: Meld[],
+  known: number[],
+): { shanten: number; eff: number; maxMult: number; bestTile: number } {
+  const fast = new FastHand(table, nextMelds);
+  const isQQR = nextMelds.length === 4;
+  let bestKey = -Infinity;
+  let best = { shanten: 8, eff: 0, maxMult: 1, bestTile: -1 };
+  for (let t = 0; t < 27; t++) {
+    if (!counts[t]) continue;
+    counts[t]--;
+    const ev = fast.evaluate(counts);
+    const maxMult = estimateMaxMultiplier(ev, nextMelds.length, counts);
+    counts[t]++;
+    const eff = countEffective(ev.mask, known).total;
+    const isDaHuTing = ev.shanten === 0 && (isQQR || ev.big === 0);
+    const key = -ev.shanten * 1000 + eff * 20 + (isDaHuTing ? 160 + maxMult * 8 : 0);
+    if (key > bestKey) {
+      bestKey = key;
+      best = { shanten: ev.shanten, eff, maxMult, bestTile: t };
+    }
+  }
+  return best;
+}
+
+/**
+ * V5 旗舰公开编码（2184 字节 / 136 通道）：前 1428 字节与 V4 逐位一致，后 756 字节（28 × 27）追加：
+ * - v5[0..3]   (ch 108..111): react 阶段低吃/中吃/高吃/碰四条独立路线的向听进张综合收益（广播，解开 V3 max 合并）
+ * - v5[4..7]   (ch 112..115): react 阶段四条吃碰路线对应的「副露后最优舍牌位图 × 路线大胡质量」（标在具体待打牌位）
+ * - v5[8..11]  (ch 116..119): 未现牌中抓鸟位 159 / 26 / 37 / 48 密度占比（全局广播，严格花色对称）
+ * - v5[12..14] (ch 120..122): 下/对/上家连续摸切手数 min(1, streak/8)（全局广播）
+ * - v5[15..17] (ch 123..125): 下/对/上家末次副露后经过的弃牌巡数 min(1, cnt/8)（全局广播）
+ * - v5[18..20] (ch 126..128): 下/对/上家副露被鸣入目标牌位图 calledTile（按副露序 recency 编码）
+ * - v5[21]     (ch 129):      本家各合法打张的精确最大可达番型倍数 maxMult/12（纯 FastHand O(1)）
+ * - v5[22]     (ch 130):      本家听牌打张的「可点炮听口余张」min(1, eff/16)（区分卡摸/258/大胡）
+ * - v5[23]     (ch 131):      本家听牌打张的「对手河牌现物易捉炮余张」min(1, eff/12)
+ * - v5[24..26] (ch 132..134): 下/对/上家暗杠组数 min(1, anGang/3)（全局广播）
+ * - v5[27]     (ch 135):      全局牌局弃牌总巡目进度 min(1, totalDiscards/60)（全局广播）
+ */
+export function packPublicV5(view: PlayerView, table: SuitTable, row: Uint8Array): void {
+  if (row.length !== PUBLIC_BYTES_V5) throw new Error('V5 公开样本长度不符');
+  row.fill(0);
+  packPublicV4(view, table, row.subarray(0, PUBLIC_BYTES_V4));
+
+  const v5 = row.subarray(PUBLIC_BYTES_V4);
+  const seat = view.seatIndex;
+  const me = view.players[seat];
+  const known = knownTiles(view);
+  const counts = countTiles(view.hand);
+  if (view.drawnTile !== null) counts[view.drawnTile]++;
+  const hist = view.discardHistory ?? [];
+
+  // ch 116..119: 未现牌中抓鸟位 159 / 26 / 37 / 48 密度占比
+  const birdBins = [0, 0, 0, 0];
+  let totalUnseen = 0;
+  for (let t = 0; t < 27; t++) {
+    const rem = Math.max(0, 4 - known[t]);
+    if (!rem) continue;
+    totalUnseen += rem;
+    // rank 1..9 -> (rank - 1) % 4: 0 => 1/5/9(赢家自中), 1 => 2/6(下), 2 => 3/7(对), 3 => 4/8(上)
+    birdBins[(t % 9) & 3] += rem;
+  }
+  const unseenDenom = Math.max(1, totalUnseen);
+  for (let b = 0; b < 4; b++) {
+    const byteVal = Math.min(255, Math.round((birdBins[b] / unseenDenom) * 255));
+    v5.fill(byteVal, (8 + b) * 27, (9 + b) * 27);
+  }
+
+  // ch 120..128 & ch 132..135: 三家对手连摸切、副露后弃牌、副露被鸣目标牌、暗杠数与总巡目
+  let totalDiscards = 0;
+  for (let k = 0; k < 4; k++) totalDiscards += view.players[k].discards.length;
+  v5.fill(Math.min(255, Math.round((totalDiscards / 60) * 255)), 27 * 27, 28 * 27);
+
+  let oppDiscardMask = 0;
+  for (let rel = 1; rel <= 3; rel++) {
+    const oppSeat = (seat + rel) % 4;
+    const p = view.players[oppSeat];
+    for (const d of p.discards) oppDiscardMask |= 1 << d;
+
+    // 连续摸切手数（从末张弃牌向前数 tedashi === false）
+    let streak = 0;
+    const ted = p.discardTedashi;
+    for (let j = p.discards.length - 1; j >= 0; j--) {
+      if (ted && ted[j] === false) streak++;
+      else break;
+    }
+    const streakByte = Math.min(255, Math.round((Math.min(8, streak) / 8) * 255));
+    v5.fill(streakByte, (11 + rel) * 27, (12 + rel) * 27);
+
+    // 末次副露后经过的弃牌巡数
+    let postMeldDiscards = 0;
+    if (p.melds.length > 0 && hist.length > 0) {
+      let found = false;
+      for (let idx = hist.length - 1; idx >= 0; idx--) {
+        if (hist[idx].seat !== oppSeat) continue;
+        postMeldDiscards++;
+        if (hist[idx].afterMeld) { found = true; break; }
+      }
+      if (!found) postMeldDiscards = Math.min(8, p.discards.length);
+    }
+    const postByte = Math.min(255, Math.round((Math.min(8, postMeldDiscards) / 8) * 255));
+    v5.fill(postByte, (14 + rel) * 27, (15 + rel) * 27);
+
+    // 副露被鸣入目标牌 calledTile 与暗杠数
+    let anGang = 0;
+    const mLen = p.melds.length;
+    for (let mi = 0; mi < mLen; mi++) {
+      const m = p.melds[mi];
+      if (m.type === 'an_gang') {
+        anGang++;
+        continue;
+      }
+      const target = m.calledTile ?? (m.type === 'peng' || m.type === 'ming_gang' || m.type === 'bu_gang' ? m.tiles[0] : -1);
+      if (target >= 0 && target < 27) {
+        const recByte = Math.min(255, Math.round(((mi + 1) / Math.max(1, mLen)) * 255));
+        const pos = (17 + rel) * 27 + target;
+        if (recByte > v5[pos]) v5[pos] = recByte;
+      }
+    }
+    const agByte = Math.min(255, Math.round((Math.min(3, anGang) / 3) * 255));
+    v5.fill(agByte, (23 + rel) * 27, (24 + rel) * 27);
+  }
+
+  // ch 108..115: react 阶段低吃/中吃/高吃/碰独立路线前瞻先验与最优待切牌位
+  if (view.turnPhase === 'react' && view.myReaction) {
+    const offered = view.myReaction.discardedTile;
+    const curFast = new FastHand(table, me.melds);
+    const curEv = curFast.evaluate(counts);
+    const curEff = countEffective(curEv.mask, known).total;
+    for (const action of view.legalActions) {
+      if (action.type !== 'chi' && action.type !== 'peng') continue;
+      let routeIdx = 3; // peng
+      let used: number[];
+      if (action.type === 'chi') {
+        const [a, b] = action.chiPair;
+        routeIdx = offered < a && offered < b ? 0 : offered > a && offered > b ? 2 : 1;
+        used = [a, b];
+      } else {
+        used = [offered, offered];
+      }
+      const nextMelds: Meld[] = [
+        ...me.melds,
+        { type: action.type, tiles: sortTiles([...used, offered]), calledTile: offered },
+      ];
+      for (const u of used) counts[u]--;
+      const detail = bestPostCallDetail(table, counts, nextMelds, known);
+      for (const u of used) counts[u]++;
+
+      const gainByte = Math.max(
+        1,
+        Math.min(
+          255,
+          Math.round(
+            128 +
+              (curEv.shanten - detail.shanten) * 42 +
+              Math.max(-40, Math.min(40, (detail.eff - curEff) * 2)) +
+              (detail.shanten === 0 && detail.maxMult >= 6 ? 24 : 0),
+          ),
+        ),
+      );
+      v5.fill(gainByte, routeIdx * 27, (routeIdx + 1) * 27);
+      if (detail.bestTile >= 0) {
+        const qualByte = Math.max(
+          1,
+          Math.min(
+            255,
+            Math.round((detail.shanten === 0 ? 150 : 60) + (detail.maxMult / 12) * 80 + Math.min(25, detail.eff * 2)),
+          ),
+        );
+        v5[(4 + routeIdx) * 27 + detail.bestTile] = qualByte;
+      }
+    }
+    return;
+  }
+
+  // ch 129..131: discard 阶段每张合法打牌的最大番型倍数、可点炮听口余张、对手现物易捉炮余张
+  if (view.turnPhase === 'discard') {
+    const fast = new FastHand(table, me.melds);
+    const kamo = view.settings.kamoMode;
+    for (const action of view.legalActions) {
+      if (action.type !== 'discard') continue;
+      const t = action.tile;
+      counts[t]--;
+      const ev = fast.evaluate(counts);
+      const maxMult = estimateMaxMultiplier(ev, me.melds.length, counts);
+      counts[t]++;
+
+      v5[21 * 27 + t] = Math.min(255, Math.round((maxMult / 12) * 255));
+      if (ev.shanten === 0) {
+        // 卡摸模式下纯平胡禁抓炮（仅大胡或全求人可捉炮）；非卡摸模式平胡与大胡均可捉炮。
+        const ronMask = !kamo
+          ? ev.mask
+          : (me.melds.length === 4 ? ev.mask : (ev.big === 0 ? ev.bigMask : 0));
+        const ronEff = countEffective(ronMask, known).total;
+        const catchableEff = countEffective(ronMask & oppDiscardMask, known).total;
+        v5[22 * 27 + t] = Math.min(255, Math.round((Math.min(16, ronEff) / 16) * 255));
+        v5[23 * 27 + t] = Math.min(255, Math.round((Math.min(12, catchableEff) / 12) * 255));
+      }
+    }
+  }
+}
+
+/** 解包 V5 136 通道特征（V4 108 通道 + 28 通道 V5 旗舰硬核因子）。 */
+export function unpackPublicV5(row: Uint8Array) {
+  if (row.length !== PUBLIC_BYTES_V5) throw new Error('V5 公开样本长度不符');
+  const base = unpackPublicV4(row.subarray(0, PUBLIC_BYTES_V4));
+  const features = new Float32Array(CHANNELS_V5 * 27);
+  features.set(base.features, 0);
+  const v5 = row.subarray(PUBLIC_BYTES_V4);
+  for (let c = 0; c < V5_SCALES.length; c++) {
+    const scale = V5_SCALES[c];
+    for (let t = 0; t < 27; t++) {
+      features[(108 + c) * 27 + t] = v5[c * 27 + t] / scale;
+    }
+  }
+  return { features, legal_action_mask: base.legal_action_mask };
+}
+
+/**
+ * 编码 V5 32 步公开弃牌事件序列 [SEQ_LEN_V5, SEQ_DIM_V5] (32 × 35 float32)：
+ * - [0..26]:  牌码 one-hot（空位全 0，可直接 MatMul 采集卷积特征，100% 严格花色等变且零 GatherElements）
+ * - [27..30]: 相对座位 one-hot（0=本人, 1=下家, 2=对家, 3=上家）
+ * - [31]:     是否手切 tedashi (0/1)
+ * - [32]:     是否副露直后舍牌 afterMeld (0/1)
+ * - [33]:     有效位 valid (0/1)
+ * - [34]:     时间近度 age_norm（最旧=1/32，最新=1.0）
+ */
+export function encodeEventSequenceV5(
+  view: PlayerView,
+  out: Float32Array,
+  rowOffset = 0,
+): void {
+  const stride = SEQ_LEN_V5 * SEQ_DIM_V5;
+  const base = rowOffset * stride;
+  out.fill(0, base, base + stride);
+  const hist = view.discardHistory;
+  if (!hist || hist.length === 0) return;
+
+  const seat = view.seatIndex;
+  const count = Math.min(SEQ_LEN_V5, hist.length);
+  const start = hist.length - count;
+  const pad = SEQ_LEN_V5 - count;
+  for (let i = 0; i < count; i++) {
+    const e = hist[start + i];
+    if (e.tile < 0 || e.tile >= 27) continue;
+    const p = base + (pad + i) * SEQ_DIM_V5;
+    out[p + e.tile] = 1;
+    out[p + 27 + ((e.seat - seat + 4) % 4)] = 1;
+    out[p + 31] = e.tedashi ? 1 : 0;
+    out[p + 32] = e.afterMeld ? 1 : 0;
+    out[p + 33] = 1;
+    out[p + 34] = (i + 1) / count;
+  }
+}
+
+/** 打包训练期离线 Oracle 字节行（116B=16ch；V4/V5 128B=19ch 追加三家精确听口 uint32 位图）。 */
 export function packOracleRow(
   oracle: ReturnType<RuleAdapter['peekOracleState']>,
   seat: number,
@@ -652,16 +948,25 @@ export function packOracleRow(
   for (const t of oracle.wall) row[89 + t]++;
 }
 
-/** 从玩家视角构建一个批次，按特征版本自动编码 64 通道 (V1)、80 通道 (V2)、92 通道 (V3) 或 104 通道 (V4)。 */
+/** 从玩家视角构建一个批次，按特征版本自动编码 64/80/92/108/136 通道（V5 额外返回 32×35 事件序列张量）。 */
 export function encodeBatch(views: PlayerView[], table: SuitTable, featureVersion = FEATURE_VERSION) {
   if (views.length === 0) throw new Error('空批次');
   const ch = channelsForVersion(featureVersion);
   const bytes = rowBytesForVersion(featureVersion);
   const features = new Float32Array(views.length * ch * 27);
   const legal_action_mask = new Float32Array(views.length * ACTION_COUNT);
+  const events = featureVersion === FEATURE_VERSION_V5
+    ? new Float32Array(views.length * SEQ_LEN_V5 * SEQ_DIM_V5)
+    : undefined;
   const row = new Uint8Array(bytes);
   for (let i = 0; i < views.length; i++) {
-    if (featureVersion === FEATURE_VERSION_V4) {
+    if (featureVersion === FEATURE_VERSION_V5) {
+      packPublicV5(views[i], table, row);
+      const tensor = unpackPublicV5(row);
+      features.set(tensor.features, i * ch * 27);
+      legal_action_mask.set(tensor.legal_action_mask, i * ACTION_COUNT);
+      encodeEventSequenceV5(views[i], events!, i);
+    } else if (featureVersion === FEATURE_VERSION_V4) {
       packPublicV4(views[i], table, row);
       const tensor = unpackPublicV4(row);
       features.set(tensor.features, i * ch * 27);
@@ -683,5 +988,5 @@ export function encodeBatch(views: PlayerView[], table: SuitTable, featureVersio
       legal_action_mask.set(tensor.legal_action_mask, i * ACTION_COUNT);
     }
   }
-  return { features, legal_action_mask, batch: views.length, channels: ch };
+  return { features, legal_action_mask, events, batch: views.length, channels: ch };
 }

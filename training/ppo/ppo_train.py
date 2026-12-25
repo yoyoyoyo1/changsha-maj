@@ -244,6 +244,7 @@ def evaluate_mirror(
     learner_seats_per_table: int = 1,
     bird_counts: list[int] | None = None,
     batch_envs: int = 64,
+    per_deal_out: np.ndarray | None = None,
 ):
     """
     独立种子四座轮换确定性评估（始终使用真实抓鸟结算）：
@@ -327,6 +328,11 @@ def evaluate_mirror(
             record(step.finished)
 
     total_rounds = deals * 4
+    # 可选导出同种子四座平均分，供 4.1 合并两个镜像方向时按种子估计误差。
+    if per_deal_out is not None:
+        if per_deal_out.shape != (deals,) or total_learner_seats != total_rounds * learner_seats_per_table:
+            raise ValueError("镜像评测牌局或输出维度不完整")
+        per_deal_out[:] = deal_net
     mean_net = total_seat_net / max(1, total_learner_seats)
     se = float(np.std(deal_net, ddof=1) / math.sqrt(deals)) if deals > 1 else 0.0
     return (

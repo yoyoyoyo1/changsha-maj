@@ -15,6 +15,8 @@ export interface Meld {
   type: MeldType;
   tiles: TileCode[];
   fromSeat?: number;
+  /** 吃/碰/明杠时被鸣入副露的那张目标牌码，供 V5 特征区分吃法结构。 */
+  calledTile?: TileCode;
   /** 真实杠牌操作方式记录（补张 / 开骰），供结算副露 Sub 分组准确标注 */
   actionTag?: 'bu_zhang' | 'kai_shai';
 }

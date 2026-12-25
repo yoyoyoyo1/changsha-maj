@@ -111,6 +111,8 @@ export function shouldTriggerMonteCarlo(
   if (view.turnPhase === 'react' && !view.lastDiscard) return false;
   if (view.turnPhase === 'haidi') return true;
   const top1 = candidates[0];
+  if (top1.actionQ !== undefined && ((top1.danger ?? 0) >= 0.12 ||
+      candidates.some(c => c.actionQ !== undefined && c.actionQ > top1.actionQ! + 0.7))) return true;
   if (view.turnPhase === 'react') return top1.prob < 0.85;
   return top1.prob < 0.72;
 }
@@ -733,7 +735,20 @@ export async function runMonteCarloSearch(
     const dealInRate = Number((cntDealIns[c] / n).toFixed(4));
     const winRate = Number((cntWins[c] / n).toFixed(4));
     const deltaBonus = Math.max(-1.5, Math.min(1.5, (mcVal - refVal) * valueWeight));
-    const combinedScore = Number((cand.logit + deltaBonus).toFixed(4));
+    let combinedScore = Number((cand.logit + deltaBonus).toFixed(4));
+    const first = activeCands[0];
+    if (first.actionQ !== undefined && cand.actionQ !== undefined && c > 0) {
+      // 4.1 用分数比较收益。强偏好仅在共享世界足够、推演确有优势时允许翻盘。
+      const priorCost = 1.2 * Math.tanh(Math.max(0, first.logit - cand.logit) / 4);
+      const qGain = Math.max(-2, Math.min(2, cand.actionQ - first.actionQ));
+      const safer = first.danger !== undefined && cand.danger !== undefined
+        ? Math.max(-0.25, Math.min(0.25, first.danger - cand.danger)) : 0;
+      const gain = mcRawMeans[c] - refVal;
+      const reliable = cntSamples[c] === completedWorlds && cntSamples[0] === completedWorlds &&
+        completedWorlds >= 4 && gain > 0;
+      const margin = 0.75 * gain + 0.25 * qGain + safer - priorCost;
+      combinedScore = Number((first.logit + (reliable ? margin : Math.min(-0.01, margin))).toFixed(4));
+    }
 
     stats.set(cand.id, {
       id: cand.id,

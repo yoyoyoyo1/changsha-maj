@@ -127,6 +127,25 @@ test('runMonteCarloSearch 可批量评估 Top-3 候选、识别高净分动作�
   assert.ok(s1.mcValue > res.stats.get(discardIds[0])!.mcValue);
   assert.ok(Number.isFinite(s1.mcDealInRate) && Number.isFinite(s1.mcWinRate));
   assert.ok(res.radar && res.radar.opponents.length === 3, 'MC 思考应顺带输出三家读牌雷达');
+
+  // 同一批世界、相同的强偏好，只有带 4.1 收益头的推理可以突破旧的分数上限。
+  const sharp = [
+    { ...cands[0], logit: 10, prob: 1 },
+    { ...cands[1], logit: -2, prob: 0 },
+  ];
+  const guided = [{ ...sharp[0], actionQ: -1 }, { ...sharp[1], actionQ: 2 }];
+  const options = { worlds: 6, seed: 777 };
+  assert.equal(shouldTriggerMonteCarlo(view, sharp), false);
+  assert.equal(shouldTriggerMonteCarlo(view, guided), true);
+  assert.equal((await runMonteCarloSearch(mockPolicy, view, table, sharp, 0, options)).bestId, discardIds[0]);
+  assert.equal((await runMonteCarloSearch(mockPolicy, view, table, guided, 0, options)).bestId, discardIds[1]);
+  const tiePolicy = {
+    /** 收益头单独看好次选时，推演持平应保留首选。 */
+    async predict(batch: typeof view[]) {
+      return batch.map(v => ({ id: v.legalActionIds[0], value: 0 }));
+    },
+  };
+  assert.equal((await runMonteCarloSearch(tiePolicy, view, table, guided, 0, options)).bestId, discardIds[0]);
 });
 
 test('buildTileReadingRadar 零透视且能正常汇总三家风格与手牌危险度', () => {

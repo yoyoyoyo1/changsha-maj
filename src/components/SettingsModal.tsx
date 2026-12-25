@@ -196,7 +196,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               />
               <ToggleRow
                 label="AI 训练模式（出牌教练）"
-                desc="每次出牌时在手牌上方弹出 AI 一选，并实时对比你悬停或点选牌的和牌概率"
+                desc="轮到你行动时，在手牌上方显示 AI 推荐动作、偏好程度和局势预期净分"
                 checked={settings.trainingMode}
                 onToggle={() => onChange({ trainingMode: !settings.trainingMode })}
               />

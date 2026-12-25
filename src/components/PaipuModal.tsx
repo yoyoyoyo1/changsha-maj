@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from '../services/api';
+import { formatPolicyPreference } from '../shared/aiPreference';
 import { tileLabel } from '../shared/mahjongRules';
 import { CatAvatar } from './CatAvatar';
 import { MahjongBirdTile, MahjongHandSummary, MahjongTile } from './MahjongTile';
@@ -985,6 +986,11 @@ export const PaipuModal: React.FC<PaipuModalProps> = ({ backStyle = 'jade', onCl
 
                             {/* 逐巡对比列表 */}
                             <div className="space-y-1.5">
+                              {filteredDecisions.length > 0 && (
+                                <div className="text-[11px] text-[#c8b294]">
+                                  动作旁的百分比表示 AI 对该动作的偏好程度。
+                                </div>
+                              )}
                               {filteredDecisions.length === 0 ? (
                                 <div className="rounded-lg border border-[#3d2b1d] bg-[#18100a] py-6 text-center text-xs text-[#9c8468]">
                                   本局零恶手、零疑问手，发挥非常稳健！
@@ -1058,7 +1064,7 @@ export const PaipuModal: React.FC<PaipuModalProps> = ({ backStyle = 'jade', onCl
                                               {d.playerActionLabel}
                                             </strong>{' '}
                                             <span className="font-num text-[10px] text-[#9c8468]">
-                                              ({Math.round(d.playerProb * 100)}%)
+                                              ({formatPolicyPreference(d.playerProb)})
                                             </span>
                                           </span>
                                           {d.rating !== 'match' && (
@@ -1068,7 +1074,7 @@ export const PaipuModal: React.FC<PaipuModalProps> = ({ backStyle = 'jade', onCl
                                                 {d.top1.label}
                                               </strong>{' '}
                                               <span className="font-num text-[10px]">
-                                                ({Math.round(d.top1.prob * 100)}%)
+                                                ({formatPolicyPreference(d.top1.prob)})
                                               </span>
                                             </span>
                                           )}
@@ -1084,7 +1090,7 @@ export const PaipuModal: React.FC<PaipuModalProps> = ({ backStyle = 'jade', onCl
                                                   : 'bg-[#231810] text-[#b49d7e]'
                                               }`}
                                             >
-                                              {c.label} {Math.round(c.prob * 100)}%
+                                              {c.label} {formatPolicyPreference(c.prob)}
                                             </span>
                                           ))}
                                         </div>
