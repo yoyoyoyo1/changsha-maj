@@ -307,14 +307,19 @@ function createBarkText(): THREE.Sprite {
   return sprite;
 }
 
-/** 骨骼在模型空间里绕某轴转动：预先把模型轴换算到骨骼自身坐标系 */
+/**
+ * 骨骼在模型空间里绕某轴转动：预先把模型轴换算到骨骼自身坐标系。
+ * rest 为没有动画轨道的骨骼记下的静止姿态：混合器不会每帧复位这类骨骼，
+ * 不先复位的话 rotateOnAxis 会一帧帧累加（耳根、尾根、下巴都属于这类）。
+ */
 interface BoneTwist {
   bone: THREE.Object3D;
   pitch: THREE.Vector3;
   yaw: THREE.Vector3;
+  rest: THREE.Quaternion | null;
 }
 
-function boneTwist(model: THREE.Object3D, name: string): BoneTwist | null {
+function boneTwist(model: THREE.Object3D, name: string, animated: Set<string>): BoneTwist | null {
   const bone = model.getObjectByName(name);
   if (!bone) return null;
   const inv = bone.getWorldQuaternion(new THREE.Quaternion()).invert();
@@ -322,7 +327,15 @@ function boneTwist(model: THREE.Object3D, name: string): BoneTwist | null {
     bone,
     pitch: new THREE.Vector3(1, 0, 0).applyQuaternion(inv).normalize(),
     yaw: new THREE.Vector3(0, 1, 0).applyQuaternion(inv).normalize(),
+    rest: animated.has(name) ? null : bone.quaternion.clone(),
   };
+}
+
+/** 动画片段里带旋转轨道的骨骼名（轨道名形如 "Ear2L.quaternion"） */
+function animatedBones(clip: THREE.AnimationClip | null): Set<string> {
+  const names = new Set<string>();
+  for (const track of clip?.tracks ?? []) if (track.name.endsWith('.quaternion')) names.add(track.name.split('.')[0]);
+  return names;
 }
 
 /** 每个座位一只：骨骼模型复制自原件（几何与材质共用），动画与“汪!”各自独立 */
@@ -339,16 +352,15 @@ export function createDogRig(template: DogTemplate): DogRig {
   if (template.idle) mixer.clipAction(template.idle).play();
 
   // 加载器会去掉名字里的点：Ear1.L → Ear1L
-  const neck = boneTwist(model, 'Neck2');
-  const head = boneTwist(model, 'Head');
-  const earL = boneTwist(model, 'Ear1L');
-  const earR = boneTwist(model, 'Ear1R');
-  const tails = ['Tail1', 'Tail2', 'Tail3'].map((n) => boneTwist(model, n));
-  // Jaw 没有动画轨道，混合器不会每帧复位它：记下静止姿态，每帧从它出发转
-  const jaw = model.getObjectByName('Jaw');
-  const jawRest = jaw?.quaternion.clone();
-  const jawTurn = new THREE.Quaternion();
-  const X_AXIS = new THREE.Vector3(1, 0, 0);
+  const animated = animatedBones(template.idle);
+  const twist = (name: string) => boneTwist(model, name, animated);
+  const neck = twist('Neck2');
+  const head = twist('Head');
+  const jaw = twist('Jaw');
+  const earL = twist('Ear1L');
+  const earR = twist('Ear1R');
+  const tails = ['Tail1', 'Tail2', 'Tail3'].map(twist);
+  const resets = [neck, head, jaw, earL, earR, ...tails].filter((tw): tw is BoneTwist => !!tw?.rest);
 
   const barkText = createBarkText();
   root.add(barkText);
@@ -360,11 +372,12 @@ export function createDogRig(template: DogTemplate): DogRig {
     barkText,
     update(dt, open, flop, t) {
       mixer.update(dt);
+      for (const tw of resets) tw.bone.quaternion.copy(tw.rest!);
       // 叫：伸脖仰头（绕模型 X 轴负向为抬头）
       if (neck) neck.bone.rotateOnAxis(neck.pitch, -0.3 * open);
       if (head) head.bone.rotateOnAxis(head.pitch, -0.42 * open);
       // 张嘴：下巴绕嘴角往下转
-      if (jaw && jawRest) jaw.quaternion.copy(jawRest).multiply(jawTurn.setFromAxisAngle(X_AXIS, JAW_OPEN * open));
+      if (jaw) jaw.bone.rotateOnAxis(jaw.pitch, JAW_OPEN * open);
       // 耳朵往后压，叫完还抖两下
       for (const ear of [earL, earR]) if (ear) ear.bone.rotateOnAxis(ear.pitch, -0.7 * open - flop);
       // 尾巴狂摇，越往尾尖幅度越大
