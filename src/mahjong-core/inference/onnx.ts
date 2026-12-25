@@ -1,4 +1,4 @@
-import { ACTION_COUNT, ACTION_ID, ACTION_SPACE_VERSION, decodeAction } from '../engine/RuleAdapter.ts';
+import { ACTION_COUNT, ACTION_ID, ACTION_SPACE_VERSION, decodeAction, type Action } from '../engine/RuleAdapter.ts';
 import {
   CHANNELS, CHANNELS_V2, CHANNELS_V3, CHANNELS_V4,
   FEATURE_VERSION, FEATURE_VERSION_V2, FEATURE_VERSION_V3, FEATURE_VERSION_V4,
@@ -22,17 +22,44 @@ export interface ModelInfo {
   actionCount: number;
   embeddingSize: number;
   smoke: boolean;
+  outputs?: string[];
+}
+
+export interface PolicyPrediction {
+  id: number;
+  action: Action;
+  value: number;
+  embedding: Float32Array;
+  logits: Float32Array;
+  /** Gen 4.1 171 维动作期望收益估值（真实分数尺度）。 */
+  actionQ?: Float32Array;
+  /** Gen 4.1 27 种牌打出后放铳概率（0~1）。 */
+  danger?: Float32Array;
+  /** Gen 4.1 三家对手下一步出牌分布（3×27=81）。 */
+  opponentDiscard?: Float32Array;
+  /** Gen 4.1 副露计划分布（4×27=108）。 */
+  meldPlan?: Float32Array;
+  /** Gen 4.1 三家对手暗手张数/持有概率估计（3×27=81，按相对座位 1/2/3 排列）。 */
+  handEstimate?: Float32Array;
+  /** Gen 4.1 三家对手听口概率估计（3×27=81，按相对座位 1/2/3 排列）。 */
+  waitEstimate?: Float32Array;
 }
 
 /** 拒绝截断张量、错误批次和非有限预测，防止异常值被解释为有效决策。 */
-function checked(tensor: Tensor, batch: number, width: number) {
+function checked(tensor: Tensor, batch: number, width: number): Float32Array {
   if (!tensor || tensor.dims.length !== 2 || tensor.dims[0] !== batch || tensor.dims[1] !== width ||
       !(tensor.data instanceof Float32Array) || tensor.data.length !== batch * width ||
       !tensor.data.every(Number.isFinite)) throw new Error('模型输出维度或数值异常');
   return tensor.data;
 }
 
-/** 由宿主注入 ONNX Runtime，先校验文件摘要及接口版本（兼容 V1 64ch 与 V2 80ch）。冒烟权重不允许加载到对局。 */
+/** 对 Gen 4.1 辅助输出做存在即强校验，旧版 3 输出模型自动返回 null。 */
+function checkedOptional(tensor: Tensor | undefined, batch: number, width: number): Float32Array | null {
+  if (!tensor) return null;
+  return checked(tensor, batch, width);
+}
+
+/** 由宿主注入 ONNX Runtime，先校验文件摘要及接口版本（兼容 V1~V4 及 Gen 4.1 九输出）。冒烟权重不允许加载到对局。 */
 export async function loadPolicy<T extends Tensor>(
   runtime: Runtime<T>, bytes: Uint8Array, info: ModelInfo, table: SuitTable,
 ) {
@@ -56,7 +83,7 @@ export async function loadPolicy<T extends Tensor>(
 
   return {
     /** 输入一次可包括多桌玩家。输出仅作建议，提交时由 RuleAdapter 再按当前座位校验。 */
-    async predict(views: PlayerView[]) {
+    async predict(views: PlayerView[]): Promise<PolicyPrediction[]> {
       const { features, legal_action_mask, batch } = encodeBatch(views, table, featureVersion);
       const outputs = await session.run({
         features: new runtime.Tensor('float32', features, [batch, channels, 27]),
@@ -65,7 +92,14 @@ export async function loadPolicy<T extends Tensor>(
       const logits = checked(outputs.logits, batch, ACTION_COUNT);
       const values = checked(outputs.value, batch, 1);
       const vectors = checked(outputs.embedding, batch, 128);
-      const results = [];
+      const actionQ = checkedOptional(outputs.action_q, batch, ACTION_COUNT);
+      const danger = checkedOptional(outputs.danger, batch, 27);
+      const opponentDiscard = checkedOptional(outputs.opponent_discard, batch, 81);
+      const meldPlan = checkedOptional(outputs.meld_plan, batch, 108);
+      const handEstimate = checkedOptional(outputs.hand_estimate, batch, 81);
+      const waitEstimate = checkedOptional(outputs.wait_estimate, batch, 81);
+
+      const results: PolicyPrediction[] = [];
       for (let i = 0; i < batch; i++) {
         const view = views[i];
         const offset = i * ACTION_COUNT;
@@ -75,11 +109,20 @@ export async function loadPolicy<T extends Tensor>(
           if (legal_action_mask[offset + j] && view.legal_action_mask[j] &&
               (id < 0 || logits[offset + j] > logits[offset + id])) id = j;
         }
-        results.push({
-          id, action: decodeAction(view, id), value: values[i],
+        const entry: PolicyPrediction = {
+          id,
+          action: decodeAction(view, id),
+          value: values[i],
           embedding: vectors.slice(i * 128, (i + 1) * 128),
           logits: logits.slice(offset, offset + ACTION_COUNT),
-        });
+        };
+        if (actionQ) entry.actionQ = actionQ.slice(offset, offset + ACTION_COUNT);
+        if (danger) entry.danger = danger.slice(i * 27, (i + 1) * 27);
+        if (opponentDiscard) entry.opponentDiscard = opponentDiscard.slice(i * 81, (i + 1) * 81);
+        if (meldPlan) entry.meldPlan = meldPlan.slice(i * 108, (i + 1) * 108);
+        if (handEstimate) entry.handEstimate = handEstimate.slice(i * 81, (i + 1) * 81);
+        if (waitEstimate) entry.waitEstimate = waitEstimate.slice(i * 81, (i + 1) * 81);
+        results.push(entry);
       }
       return results;
     },

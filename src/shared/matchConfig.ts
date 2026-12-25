@@ -1,63 +1,110 @@
-import type { AIProfileId, AIProfileOption, MatchRoundLimit } from './types.ts';
+import {
+  AI_DIFFICULTY_LIST,
+  AI_DIFFICULTY_ORDER,
+  DEFAULT_AI_DIFFICULTY,
+  getDifficultyConfig,
+  isDifficultyMCEnabledByDefault,
+  normalizeAIDifficulty,
+} from './difficultyConfig.ts';
+import type {
+  AIDifficultyId,
+  AIProfileId,
+  AIProfileOption,
+  MatchRoundLimit,
+  RoomSettings,
+  SeatAIDifficulties,
+} from './types.ts';
+
+export {
+  AI_DIFFICULTY_LIST,
+  AI_DIFFICULTY_ORDER,
+  DEFAULT_AI_DIFFICULTY,
+  getDifficultyConfig,
+  isDifficultyMCEnabledByDefault,
+  normalizeAIDifficulty,
+};
 
 export const VALID_TOTAL_ROUNDS: readonly MatchRoundLimit[] = [1, 4, 8, 16] as const;
 export const DEFAULT_TOTAL_ROUNDS: MatchRoundLimit = 4;
 
-export const VALID_AI_PROFILES: readonly AIProfileId[] = [
-  'auto',
-  'gen4',
-  'gen3.5',
-  'gen2.4',
-  'gen1.5',
-] as const;
-export const DEFAULT_AI_PROFILE: AIProfileId = 'auto';
+export const VALID_AI_PROFILES: readonly AIDifficultyId[] = AI_DIFFICULTY_ORDER;
+export const DEFAULT_AI_PROFILE: AIDifficultyId = DEFAULT_AI_DIFFICULTY;
 
-export const AI_PROFILE_CATALOG: readonly Omit<AIProfileOption, 'available' | 'isDefault'>[] = [
-  {
-    id: 'gen4',
-    label: 'V4 Gen 4.1 · 雀圣',
-    shortLabel: 'Gen4.1',
-    description: '108通道多任务读牌+危险度感知 · 终极进化版 PPO',
-    badge: 'V4.1',
-  },
-  {
-    id: 'gen3.5',
-    label: 'V3 Gen 3.5 · 雀豪',
-    shortLabel: 'Gen3.5',
-    description: '92通道全求人/将将胡/动态七对/筋壁 · 117万局 PPO',
-    badge: 'V3',
-  },
-  {
-    id: 'gen2.4',
-    label: 'V4 Gen 2.4 · 雀杰',
-    shortLabel: 'Gen2.4',
-    description: 'Gen 4 蒸馏 · 72 万参数 · 双鸟训练',
-    badge: '轻量',
-  },
-  {
-    id: 'gen1.5',
-    label: 'V4 Gen 1.5 · 雀士',
-    shortLabel: 'Gen1.5',
-    description: 'Gen 4 蒸馏 · 28 万参数 · 双鸟训练',
-    badge: '入门',
-  },
-] as const;
+export const AI_PROFILE_CATALOG: readonly Omit<AIProfileOption, 'available' | 'isDefault'>[] =
+  AI_DIFFICULTY_LIST.map((spec) => ({
+    id: spec.id,
+    label: spec.label,
+    shortLabel: spec.shortLabel,
+    description: spec.description,
+    badge: spec.badge,
+  }));
 
-/** 兼容旧房间存档编号，统一映射到当前保留的模型档位。 */
-export function normalizeAIProfile(raw: unknown): AIProfileId {
-  return VALID_AI_PROFILES.find((id) => id === raw) ?? DEFAULT_AI_PROFILE;
+/** 兼容旧房间存档编号（auto/quesheng/gen4/gen3.5/gen2.4/gen1.5），统一映射到 4 档难度。 */
+export function normalizeAIProfile(raw: unknown): AIDifficultyId {
+  return normalizeAIDifficulty(raw);
 }
 
-/** 获取牌桌使用的简短名称，兼容旧房间存档。 */
+/** 规范化 4 座位独立 AI 难度数组（东/南/西/北），缺失项回退到房间默认难度。 */
+export function normalizeSeatAIProfiles(
+  raw: unknown,
+  fallbackProfile?: AIProfileId,
+): SeatAIDifficulties {
+  const fb = normalizeAIDifficulty(fallbackProfile);
+  if (!Array.isArray(raw)) {
+    return [fb, fb, fb, fb];
+  }
+  return [
+    raw[0] !== undefined ? normalizeAIDifficulty(raw[0]) : fb,
+    raw[1] !== undefined ? normalizeAIDifficulty(raw[1]) : fb,
+    raw[2] !== undefined ? normalizeAIDifficulty(raw[2]) : fb,
+    raw[3] !== undefined ? normalizeAIDifficulty(raw[3]) : fb,
+  ];
+}
+
+/** 读取指定座位的 AI 难度（优先独立座位配置，回退房间统一难度）。 */
+export function getSeatAIDifficulty(
+  settings: Pick<RoomSettings, 'aiProfile' | 'seatAIProfiles'>,
+  seatIndex: number,
+): AIDifficultyId {
+  const idx = Math.floor(seatIndex);
+  if (Array.isArray(settings.seatAIProfiles) && idx >= 0 && idx < 4) {
+    return normalizeAIDifficulty(settings.seatAIProfiles[idx]);
+  }
+  return normalizeAIDifficulty(settings.aiProfile);
+}
+
+/** 判断指定座位列表是否全部使用相同 AI 难度。 */
+export function isUniformSeatAIProfiles(
+  profiles: readonly AIDifficultyId[],
+  seats: readonly number[] = [0, 1, 2, 3],
+): boolean {
+  if (seats.length <= 1) return true;
+  const first = profiles[seats[0]];
+  return seats.every((s) => profiles[s] === first);
+}
+
+/** 生成牌桌顶栏紧凑 AI 难度展示文案（同档显示段位名，混搭显示各档去重列表）。 */
+export function formatRoomAISummary(
+  settings: Pick<RoomSettings, 'aiProfile' | 'seatAIProfiles'>,
+  aiSeats: readonly number[],
+): string {
+  if (aiSeats.length === 0) return getAIProfileShortLabel(settings.aiProfile);
+  const tiers = aiSeats.map((s) => getSeatAIDifficulty(settings, s));
+  const unique = Array.from(new Set(tiers));
+  if (unique.length === 1) {
+    return getAIProfileShortLabel(unique[0]);
+  }
+  return unique.map((t) => getAIProfileShortLabel(t)).join('/');
+}
+
+/** 获取牌桌使用的简短段位名称，兼容旧房间存档。 */
 export function getAIProfileShortLabel(profile?: AIProfileId): string {
-  const id = normalizeAIProfile(profile);
-  return AI_PROFILE_CATALOG.find((item) => item.id === id)?.shortLabel ?? '最强AI';
+  return getDifficultyConfig(profile).shortLabel;
 }
 
-/** 获取房间显示的完整模型名。 */
+/** 获取房间显示的完整段位名称。 */
 export function getAIProfileLabel(profile?: AIProfileId): string {
-  const id = normalizeAIProfile(profile);
-  return AI_PROFILE_CATALOG.find((item) => item.id === id)?.label ?? '最强神经网（自动）';
+  return getDifficultyConfig(profile).title;
 }
 
 export function normalizeTotalRounds(raw: unknown): MatchRoundLimit {

@@ -239,26 +239,30 @@ test('多客户端真实 WebSocket 联机、独立访客身份、令牌校验与
   const specJoin = await c3Spec.waitFor((m) => m.type === 'room:state' && m.state?.viewerRole === 'spectator');
   assert.equal(specJoin.silent, true);
 
-  // 4. 校验 Lobby 下同 requestId 幂等拦截：首次修改扎鸟为 6 生效，同 requestId 改成 0 被拒
+  // 4. 校验扎鸟固定为 2 且 Lobby 下同 requestId 幂等拦截：首次修改局数为 8 与混搭 AI 生效，同 requestId 改成 1 被拒
+  assert.equal(rm.getRoom(roomCode)?.settings.birdCount, 2);
   const beforeSettingsIdx = c1.messages.length;
   c1.send({
     type: 'room:settings',
     requestId: 'dup-settings-1',
-    settings: { birdCount: 6 },
+    settings: { totalRounds: 8, birdCount: 6, seatAIProfiles: ['chuxin', 'queshi', 'quejie', 'quehao'] },
   });
   const s1 = await c1.waitFor(
-    (m) => m.type === 'room:state' && m.state?.settings.birdCount === 6,
+    (m) => m.type === 'room:state' && m.state?.settings.totalRounds === 8,
     beforeSettingsIdx,
   );
-  assert.equal(s1.state?.settings.birdCount, 6);
+  assert.equal(s1.state?.settings.totalRounds, 8);
+  assert.equal(s1.state?.settings.birdCount, 2);
+  assert.deepEqual(s1.state?.settings.seatAIProfiles, ['chuxin', 'queshi', 'quejie', 'quehao']);
 
   c1.send({
     type: 'room:settings',
     requestId: 'dup-settings-1',
-    settings: { birdCount: 0 },
+    settings: { totalRounds: 1 },
   });
   await new Promise((r) => setTimeout(r, 60));
-  assert.equal(rm.getRoom(roomCode)?.settings.birdCount, 6);
+  assert.equal(rm.getRoom(roomCode)?.settings.totalRounds, 8);
+  assert.equal(rm.getRoom(roomCode)?.settings.birdCount, 2);
 
   // 5. 开局并验证观战保密（禁止看手牌、隐藏对手暗杠牌码）
   const beforeStartIdx = c3Spec.messages.length;

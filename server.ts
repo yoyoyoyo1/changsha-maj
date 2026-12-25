@@ -430,10 +430,15 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
   app.post('/api/rooms', requireAuth, (req: express.Request & { user?: UserProfile }, res) => {
     const { isSinglePlayer, isWatchAIOnly, settings } = req.body ?? {};
+    const rawSettings = (settings && typeof settings === 'object' ? settings : {}) as Partial<RoomSettings>;
     const room = rm.createRoom(req.user!, {
       isSinglePlayer: Boolean(isSinglePlayer),
       isWatchAIOnly: Boolean(isWatchAIOnly),
-      settings: settings as Partial<RoomSettings>,
+      settings: {
+        ...rawSettings,
+        birdCount: 2,
+        aiThinkingMode: false,
+      },
     });
     res.json({
       roomCode: room.roomCode,
@@ -457,8 +462,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       return;
     }
     try {
-      const deep = req.query.mode === 'mc' || req.query.deep === '1';
-      const advice = await rm.getAIAdviceForUser(code, req.user!.id, deep);
+      const advice = await rm.getAIAdviceForUser(code, req.user!.id, false);
       if (!advice) {
         res.status(404).json({ error: '当前不可请求 AI 一选（非本人行动回合或未加载模型）' });
         return;
@@ -630,7 +634,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
         case 'room:settings': {
           if (!ensureActiveRoomClient()) return;
           if (!rm.consumeRequestId(activeRoomCode!, authedUser.id, msg.requestId)) return;
-          rm.updateSettings(activeRoomCode!, authedUser.id, (msg.settings ?? {}) as Partial<RoomSettings>);
+          const rawPatch = (msg.settings && typeof msg.settings === 'object' ? msg.settings : {}) as Partial<RoomSettings>;
+          rm.updateSettings(activeRoomCode!, authedUser.id, {
+            ...rawPatch,
+            birdCount: 2,
+            aiThinkingMode: false,
+          });
           break;
         }
         case 'room:start': {

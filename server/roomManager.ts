@@ -2,8 +2,10 @@ import crypto from 'node:crypto';
 import type { WebSocket } from 'ws';
 import { createRandomAICat } from '../src/shared/catBreeds.ts';
 import {
+  getSeatAIDifficulty,
   getSpectatorSeatPose,
   normalizeAIProfile,
+  normalizeSeatAIProfiles,
   normalizeTotalRounds,
   normalizeWatchedSeat,
   shouldRevealSeatHand,
@@ -339,27 +341,24 @@ export class RoomManager {
     this.profilePolicies.clear();
   }
 
-  /** 快速判断该房间当前 AI 类别是否应走神经网络推理。 */
-  private shouldUseNeuralPolicyForRoom(room: InternalRoom): boolean {
-    const profile = normalizeAIProfile(room.settings.aiProfile);
-    if (profile === 'auto') return Boolean(this.aiPolicy);
-    return true;
+  /** 快速判断该房间当前 AI 难度是否应走神经网络推理。 */
+  private shouldUseNeuralPolicyForRoom(_room: InternalRoom): boolean {
+    return Boolean(this.aiPolicy) || this.profilePolicies.size > 0;
   }
 
-  /** 按房间配置的 aiProfile 解析对应实战 AI 策略（按需加载并复用缓存）。 */
+  /** 单模型 4 档共享同一份常驻 Gen 4.1 策略实例（按需加载并复用缓存）。 */
   async resolveRoomAIPolicy(room: InternalRoom): Promise<GameAIPolicy | null> {
     const profile = normalizeAIProfile(room.settings.aiProfile);
-    if (profile === 'auto') return this.aiPolicy;
-    if (policyMatchesProfile(this.aiPolicy, profile)) return this.aiPolicy;
+    if (this.aiPolicy && policyMatchesProfile(this.aiPolicy, profile)) return this.aiPolicy;
 
-    let pending = this.profilePolicies.get(profile);
+    let pending = this.profilePolicies.get('quehao');
     if (!pending) {
       pending = loadGamePolicyByProfile(profile).catch((err) => {
-        this.profilePolicies.delete(profile);
+        this.profilePolicies.delete('quehao');
         console.error(`[RoomManager] Failed to load AI profile ${profile}:`, err);
         return null;
       });
-      this.profilePolicies.set(profile, pending);
+      this.profilePolicies.set('quehao', pending);
     }
     const loaded = await pending;
     return loaded ?? this.aiPolicy;
@@ -479,15 +478,18 @@ export class RoomManager {
     const isSinglePlayer = Boolean(options.isSinglePlayer);
     const isWatchAIOnly = Boolean(options.isWatchAIOnly);
 
+    const resolvedProfile = normalizeAIProfile(options.settings?.aiProfile);
+    const resolvedSeats = normalizeSeatAIProfiles(options.settings?.seatAIProfiles, resolvedProfile);
     const settings: RoomSettings = {
       birdCount: ([0, 2, 4, 6].includes(Number(options.settings?.birdCount))
         ? Number(options.settings?.birdCount)
-        : 4) as 0 | 2 | 4 | 6,
+        : 2) as 0 | 2 | 4 | 6,
       kamoMode: Boolean(options.settings?.kamoMode),
       spectatorCanPeek: isWatchAIOnly || options.settings?.spectatorCanPeek === true,
       totalRounds: normalizeTotalRounds(options.settings?.totalRounds),
-      aiProfile: normalizeAIProfile(options.settings?.aiProfile),
-      aiThinkingMode: Boolean(options.settings?.aiThinkingMode),
+      aiProfile: resolvedProfile,
+      seatAIProfiles: resolvedSeats,
+      aiThinkingMode: false,
     };
 
     const usedBreeds: CatBreedId[] = isWatchAIOnly ? [] : [host.catConfig.breed];
@@ -845,11 +847,20 @@ export class RoomManager {
       room.settings.totalRounds = normalizeTotalRounds(patch.totalRounds);
     }
     if (patch.aiProfile !== undefined) {
-      room.settings.aiProfile = normalizeAIProfile(patch.aiProfile);
+      const nextProfile = normalizeAIProfile(patch.aiProfile);
+      room.settings.aiProfile = nextProfile;
+      if (patch.seatAIProfiles === undefined) {
+        room.settings.seatAIProfiles = [nextProfile, nextProfile, nextProfile, nextProfile];
+      }
     }
-    if (typeof patch.aiThinkingMode === 'boolean') {
-      room.settings.aiThinkingMode = patch.aiThinkingMode;
+    if (patch.seatAIProfiles !== undefined) {
+      const nextSeats = normalizeSeatAIProfiles(patch.seatAIProfiles, room.settings.aiProfile);
+      room.settings.seatAIProfiles = nextSeats;
+      if (nextSeats.every((t) => t === nextSeats[0])) {
+        room.settings.aiProfile = nextSeats[0];
+      }
     }
+    room.settings.aiThinkingMode = false;
     this.broadcastState(room);
   }
 
@@ -1422,7 +1433,9 @@ export class RoomManager {
       const pred = await predictWithThinking(
         policy,
         view,
-        Boolean(room.settings.aiThinkingMode),
+        false,
+        undefined,
+        getSeatAIDifficulty(room.settings, seatIdx),
       );
       if (
         room.turnId !== turnId ||
@@ -1915,13 +1928,12 @@ export class RoomManager {
         const views = seats.map((s) => this.buildPlayerView(room, s));
         const preds = await policy.predict(views);
         if (room.turnId !== turnId || room.phase !== 'playing' || room.turnPhase !== 'react') return;
-        if (room.settings.aiThinkingMode) {
-          for (let i = 0; i < seats.length; i++) {
-            if (room.submittedReactions.has(seats[i])) continue;
-            preds[i] = await predictWithThinking(policy, views[i], true, preds[i]);
-          }
-          if (room.turnId !== turnId || room.phase !== 'playing' || room.turnPhase !== 'react') return;
+        for (let i = 0; i < seats.length; i++) {
+          if (room.submittedReactions.has(seats[i])) continue;
+          const seatDiff = getSeatAIDifficulty(room.settings, seats[i]);
+          preds[i] = await predictWithThinking(policy, views[i], false, preds[i], seatDiff);
         }
+        if (room.turnId !== turnId || room.phase !== 'playing' || room.turnPhase !== 'react') return;
         for (let i = 0; i < seats.length; i++) {
           const seatIdx = seats[i];
           if (room.submittedReactions.has(seatIdx)) continue;
@@ -2330,7 +2342,9 @@ export class RoomManager {
             const pred = await predictWithThinking(
               policy,
               view,
-              Boolean(room.settings.aiThinkingMode),
+              false,
+              undefined,
+              getSeatAIDifficulty(room.settings, seatIdx),
             );
             if (room.turnId !== turnId || room.phase !== 'playing' || room.turnPhase !== 'haidi') return;
             const fresh = this.getSeatActionSpace(room, seatIdx);
@@ -3253,7 +3267,12 @@ export class RoomManager {
       isSinglePlayer: room.isSinglePlayer,
       isWatchAIOnly: room.isWatchAIOnly,
       phase: room.phase,
-      settings: { ...room.settings },
+      settings: {
+        ...room.settings,
+        ...(room.settings.seatAIProfiles
+          ? { seatAIProfiles: [...room.settings.seatAIProfiles] as RoomSettings['seatAIProfiles'] }
+          : {}),
+      },
       roundNumber: room.roundNumber,
       dealerSeat: room.dealerSeat,
       dice: room.dice,
