@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from '../services/api';
+import { formatPolicyPreference } from '../shared/aiPreference';
 import {
   calculateDiscardTingOptions,
   calculateTingInfo,
@@ -1575,7 +1576,7 @@ export const GameHud: React.FC<GameHudProps> = ({
             </div>
           )}
 
-          {/* 神经网络 AI 一选 / MC 深度思考浮层（展示 Top-3 推荐概率、预期净分与模拟放铳率） */}
+          {/* 神经网络 AI 一选 / MC 深度思考浮层（展示 Top-3 动作偏好、预期净分与模拟放铳率） */}
           {(activeNNAdvice || nnAdviceError) && (
             <div
               className={`pointer-events-auto mb-1 w-[min(calc(100vw-24px),392px)] rounded-xl border px-3 py-2 shadow-[0_8px_24px_rgba(0,0,0,0.55)] backdrop-blur-sm ${
@@ -1618,6 +1619,11 @@ export const GameHud: React.FC<GameHudProps> = ({
                       >
                         {activeNNAdvice.modelName}
                       </span>
+                      {activeNNAdvice.candidates.length > 1 && (
+                        <span className="text-[10px] text-[#c8b296]">
+                          {activeNNAdvice.mode === 'mc' ? '候选内偏好' : 'AI 偏好'} %
+                        </span>
+                      )}
                       {activeNNAdvice.mode === 'mc' && activeNNAdvice.simulations ? (
                         <span className="font-num text-[10px] text-[#c7a976]">
                           {activeNNAdvice.simulations} 局 · {activeNNAdvice.searchMs ?? 0}ms
@@ -1652,7 +1658,6 @@ export const GameHud: React.FC<GameHudProps> = ({
                   </div>
                   <div className="space-y-1">
                     {activeNNAdvice.candidates.map((cand, idx) => {
-                      const pct = Math.round(cand.prob * 100);
                       const isDiscard = cand.actionType === 'discard' && cand.tile !== undefined;
                       const isMC = activeNNAdvice.mode === 'mc' && cand.mcValue !== undefined;
                       const dealInPct = Math.round((cand.mcDealInRate ?? 0) * 100);
@@ -1702,11 +1707,13 @@ export const GameHud: React.FC<GameHudProps> = ({
                                       ? 'bg-[#946b2f]'
                                       : 'bg-[#4f8f75]'
                                 }`}
-                                style={{ width: `${Math.max(4, pct)}%` }}
+                                style={{ width: `${cand.prob * 100}%` }}
                               />
                             </div>
-                            <span className="font-num w-9 text-right text-[11px] font-bold">
-                              {pct}%
+                            <span className="font-num w-14 shrink-0 whitespace-nowrap text-right text-[11px] font-bold tabular-nums">
+                              {activeNNAdvice.candidates.length === 1
+                                ? '仅一项'
+                                : formatPolicyPreference(cand.prob)}
                             </span>
                           </div>
                           {isMC && (

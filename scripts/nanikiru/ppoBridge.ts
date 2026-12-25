@@ -1,13 +1,17 @@
 import { strict as assert } from 'node:assert';
+import { LABEL_WIDTH, labelGen41 } from '../../src/mahjong-core/ai/gen41Labels.ts';
+import { LABEL5_WIDTH, labelGen5 } from '../../src/mahjong-core/ai/gen5Labels.ts';
 import { chooseGen0 } from '../../src/mahjong-core/ai/gen0.ts';
 import { ACTION_COUNT, RuleAdapter, decodeAction } from '../../src/mahjong-core/engine/RuleAdapter.ts';
 import { auditState, type OracleState } from '../../src/mahjong-core/engine/state.ts';
 import {
-  CHANNELS, CHANNELS_V2, CHANNELS_V3, CHANNELS_V4,
+  CHANNELS, CHANNELS_V2, CHANNELS_V3, CHANNELS_V4, CHANNELS_V5,
   ORACLE_BYTES, ORACLE_BYTES_V4,
-  PUBLIC_BYTES, PUBLIC_BYTES_V2, PUBLIC_BYTES_V3, PUBLIC_BYTES_V4,
-  packOracleRow, packPublic, packPublicV2, packPublicV3, packPublicV4,
-  unpackPublic, unpackPublicV2, unpackPublicV3, unpackPublicV4,
+  PUBLIC_BYTES, PUBLIC_BYTES_V2, PUBLIC_BYTES_V3, PUBLIC_BYTES_V4, PUBLIC_BYTES_V5,
+  SEQ_DIM_V5, SEQ_LEN_V5,
+  encodeEventSequenceV5,
+  packOracleRow, packPublic, packPublicV2, packPublicV3, packPublicV4, packPublicV5,
+  unpackPublic, unpackPublicV2, unpackPublicV3, unpackPublicV4, unpackPublicV5,
   type PlayerView,
 } from '../../src/mahjong-core/features/encoder.ts';
 import { loadOrBuildSuitTable } from '../../src/mahjong-core/inference/nodePolicy.ts';
@@ -20,6 +24,8 @@ const ORACLE_CHANNELS_V4 = 19;
 const OP_RESET = 1;
 const OP_STEP = 2;
 const OP_SHUTDOWN = 3;
+const OP_BRANCH_START = 4;
+const OP_BRANCH_STEP = 5;
 
 type AgentRole = 0 | 1 | 2; // 0=learner, 1=opponent_nn, 2=gen0(native)
 type BirdOption = 0 | 2 | 4 | 6;
@@ -27,7 +33,7 @@ type BirdOption = 0 | 2 | 4 | 6;
 interface ResetConfig {
   numEnvs: number;
   seed: number;
-  featureVersion?: 1 | 2 | 3 | 4;
+  featureVersion?: 1 | 2 | 3 | 4 | 5;
   birdCount?: BirdOption;
   birdCounts?: BirdOption[];
   autoReset?: boolean;
@@ -36,6 +42,37 @@ interface ResetConfig {
   seeds?: number[];
   dealers?: number[];
   kamoModes?: boolean[];
+}
+
+interface SnapshotEntry {
+  game: RuleAdapter;
+  seat: number;
+}
+
+interface BranchStartRequest {
+  branches: Array<{ snapId: number; actionId: number; maxSteps?: number }>;
+}
+
+interface BranchSlot {
+  branchIdx: number;
+  game: RuleAdapter;
+  originSeat: number;
+  steps: number;
+  oppSteps: number;
+  maxSteps: number;
+  active: boolean;
+  pendingSeat: number;
+  pendingView: PlayerView | null;
+}
+
+interface BranchLeaf {
+  branchIdx: number;
+  doneType: 1 | 2; // 1=terminal exact denoised score, 2=non-terminal leaf for OracleCritic
+  stepsTaken: number;
+  termScoreX1000: number;
+  leafGame?: RuleAdapter;
+  leafView?: PlayerView;
+  originSeat: number;
 }
 
 interface EnvSlot {
@@ -211,9 +248,12 @@ class BridgeSession {
   private readonly table: SuitTable;
   private envs: EnvSlot[] = [];
   private pending: PendingQuery[] = [];
+  private snapshots: SnapshotEntry[] = [];
+  private branches: BranchSlot[] = [];
+  private activeBranches: BranchSlot[] = [];
   private autoReset = true;
   private includeRaw = false;
-  private featureVersion: 1 | 2 | 3 | 4 = 1;
+  private featureVersion: 1 | 2 | 3 | 4 | 5 = 1;
   private birdCounts: BirdOption[] = [4];
   private nextSeed = 20261223;
   private nextDealIndex = 0;
@@ -221,6 +261,7 @@ class BridgeSession {
   private readonly rowScratchV2 = new Uint8Array(PUBLIC_BYTES_V2);
   private readonly rowScratchV3 = new Uint8Array(PUBLIC_BYTES_V3);
   private readonly rowScratchV4 = new Uint8Array(PUBLIC_BYTES_V4);
+  private readonly rowScratchV5 = new Uint8Array(PUBLIC_BYTES_V5);
 
   constructor(table: SuitTable) {
     this.table = table;
@@ -235,6 +276,7 @@ class BridgeSession {
     this.autoReset = cfg.autoReset ?? true;
     this.includeRaw = cfg.includeRaw ?? false;
     this.featureVersion =
+      cfg.featureVersion === 5 ? 5 :
       cfg.featureVersion === 4 ? 4 :
       cfg.featureVersion === 3 ? 3 :
       cfg.featureVersion === 2 ? 2 : 1;
@@ -243,6 +285,9 @@ class BridgeSession {
     this.nextDealIndex = 0;
     this.envs = [];
     this.pending = [];
+    this.snapshots = [];
+    this.branches = [];
+    this.activeBranches = [];
 
     for (let i = 0; i < cfg.numEnvs; i++) {
       const seed = cfg.seeds ? (cfg.seeds[i] >>> 0) : this.nextSeed++;
@@ -362,22 +407,30 @@ class BridgeSession {
   private packResponse(queries: PendingQuery[], finished: FinishedRound[], stepTotal: number): Buffer {
     const M = queries.length;
     const F = finished.length;
+    const isV5 = this.featureVersion === 5;
     const isV4 = this.featureVersion === 4;
+    const hasV4Oracle = isV4 || isV5;
     const ch =
+      isV5 ? CHANNELS_V5 :
       isV4 ? CHANNELS_V4 :
       this.featureVersion === 3 ? CHANNELS_V3 :
       this.featureVersion === 2 ? CHANNELS_V2 : CHANNELS;
-    const oracleCh = isV4 ? ORACLE_CHANNELS_V4 : ORACLE_CHANNELS;
+    const oracleCh = hasV4Oracle ? ORACLE_CHANNELS_V4 : ORACLE_CHANNELS;
     const headerBytes = 16;
     const finishedBytes = F * 64; // 16 int32 per finished round
     const metaBytes = M * 16;
     const featBytes = M * ch * 27 * 4;
+    const eventsBytes = isV5 ? M * SEQ_LEN_V5 * SEQ_DIM_V5 * 4 : 0;
     const maskBytes = M * ACTION_COUNT * 4;
     const oracleBytes = M * oracleCh * 27 * 4;
-    const rawRowWidth = isV4 ? PUBLIC_BYTES_V4 : this.featureVersion === 3 ? PUBLIC_BYTES_V3 : this.featureVersion === 2 ? PUBLIC_BYTES_V2 : PUBLIC_BYTES;
-    const rawOracleWidth = isV4 ? ORACLE_BYTES_V4 : ORACLE_BYTES;
+    const rawRowWidth = isV5 ? PUBLIC_BYTES_V5 : isV4 ? PUBLIC_BYTES_V4 : this.featureVersion === 3 ? PUBLIC_BYTES_V3 : this.featureVersion === 2 ? PUBLIC_BYTES_V2 : PUBLIC_BYTES;
+    const rawOracleWidth = hasV4Oracle ? ORACLE_BYTES_V4 : ORACLE_BYTES;
     const rawBytes = this.includeRaw ? M * (rawRowWidth + rawOracleWidth) : 0;
-    const total = headerBytes + finishedBytes + metaBytes + featBytes + maskBytes + oracleBytes + rawBytes;
+    // 仅供训练子进程启用，旧协议和评测进程不追加任何数据。
+    const labels41 = isV4 && process.env.MAJ_GEN41_LABELS === '1';
+    const labels5 = isV5 && process.env.MAJ_GEN5_LABELS === '1';
+    const extra = labels5 ? M * LABEL5_WIDTH * 4 : labels41 ? M * LABEL_WIDTH * 4 : 0;
+    const total = headerBytes + finishedBytes + metaBytes + featBytes + eventsBytes + maskBytes + oracleBytes + rawBytes + extra;
     const buf = Buffer.allocUnsafe(total);
 
     buf.writeUInt32LE(M, 0);
@@ -416,17 +469,27 @@ class BridgeSession {
 
     const features = new Float32Array(buf.buffer, buf.byteOffset + off, M * ch * 27);
     off += featBytes;
+    const events = isV5 ? new Float32Array(buf.buffer, buf.byteOffset + off, M * SEQ_LEN_V5 * SEQ_DIM_V5) : null;
+    off += eventsBytes;
     const masks = new Float32Array(buf.buffer, buf.byteOffset + off, M * ACTION_COUNT);
     off += maskBytes;
     const oracle = new Float32Array(buf.buffer, buf.byteOffset + off, M * oracleCh * 27);
     off += oracleBytes;
     const rawRows = this.includeRaw ? buf.subarray(off, off + M * rawRowWidth) : null;
     const rawOracles = this.includeRaw ? buf.subarray(off + M * rawRowWidth, off + rawBytes) : null;
+    const maxSnaps = Number(process.env.MAJ_GEN5_MAX_SNAPS ?? 4096);
 
     for (let i = 0; i < M; i++) {
       const q = queries[i];
       let rowRef: Uint8Array;
-      if (isV4) {
+      if (isV5) {
+        packPublicV5(q.view, this.table, this.rowScratchV5);
+        const unpacked = unpackPublicV5(this.rowScratchV5);
+        features.set(unpacked.features, i * ch * 27);
+        masks.set(unpacked.legal_action_mask, i * ACTION_COUNT);
+        encodeEventSequenceV5(q.view, events!, i);
+        rowRef = this.rowScratchV5;
+      } else if (isV4) {
         packPublicV4(q.view, this.table, this.rowScratchV4);
         const unpacked = unpackPublicV4(this.rowScratchV4);
         features.set(unpacked.features, i * ch * 27);
@@ -451,7 +514,27 @@ class BridgeSession {
         masks.set(unpacked.legal_action_mask, i * ACTION_COUNT);
         rowRef = this.rowScratchV1;
       }
-      encodeOracleFeatures(q.slot.game, q.seat, oracle, i, this.table, isV4);
+      encodeOracleFeatures(q.slot.game, q.seat, oracle, i, this.table, hasV4Oracle);
+      if (labels5) {
+        let snapId = -1;
+        if (
+          q.role === 0 &&
+          q.forced === 0 &&
+          !q.view.legal_action_mask[167] &&
+          (q.view.turnPhase === 'discard' || q.view.turnPhase === 'react') &&
+          this.snapshots.length < maxSnaps
+        ) {
+          snapId = this.snapshots.length;
+          this.snapshots.push({ game: q.slot.game.clone(), seat: q.seat });
+        }
+        const row = new Float32Array(buf.buffer, buf.byteOffset + total - extra + i * LABEL5_WIDTH * 4, LABEL5_WIDTH);
+        labelGen5(row, q.slot.game, q.view, this.table, expectedBirdMultiplier, snapId);
+      } else if (labels41) {
+        const row = new Float32Array(buf.buffer, buf.byteOffset + total - extra + i * LABEL_WIDTH * 4, LABEL_WIDTH);
+        labelGen41(row, q.slot.game, q.view, this.table, q.slot.seed, q.slot.steps,
+          Number(process.env.MAJ_GEN41_STRIDE ?? 192), Number(process.env.MAJ_GEN41_WORLDS ?? 6),
+          computeDenoisedScoreDeltas);
+      }
       if (rawRows && rawOracles) {
         const dstRow = rawRows.subarray(i * rawRowWidth, (i + 1) * rawRowWidth);
         dstRow.set(rowRef);
@@ -463,8 +546,189 @@ class BridgeSession {
         dstRow[5] = q.seat & 0xff;
         const dstOr = rawOracles.subarray(i * rawOracleWidth, (i + 1) * rawOracleWidth);
         dstOr.set(dstRow.subarray(0, 6), 0);
-        packOracleRow(q.slot.game.peekOracleState(), q.seat, dstOr, this.table, isV4);
+        packOracleRow(q.slot.game.peekOracleState(), q.seat, dstOr, this.table, hasV4Oracle);
       }
+    }
+
+    return buf;
+  }
+
+  /** 启动一批 1 圈真实世界分支推演（直接克隆快照池中的精确 RuleAdapter，零重放偏差）。 */
+  branchStart(req: BranchStartRequest): Buffer {
+    this.branches = [];
+    this.activeBranches = [];
+    const leaves: BranchLeaf[] = [];
+
+    for (let i = 0; i < req.branches.length; i++) {
+      const spec = req.branches[i];
+      const snap = this.snapshots[spec.snapId];
+      assert.ok(snap, `无效快照 ID: ${spec.snapId}`);
+      const sim = snap.game.clone();
+      const originView = sim.getPublicState(snap.seat);
+      assert.ok(
+        spec.actionId >= 0 && spec.actionId < ACTION_COUNT && originView.legal_action_mask[spec.actionId],
+        `分支首动作非法: snap=${spec.snapId} action=${spec.actionId}`,
+      );
+      sim.step(decodeAction(originView, spec.actionId));
+      const slot: BranchSlot = {
+        branchIdx: i,
+        game: sim,
+        originSeat: snap.seat,
+        steps: 1,
+        oppSteps: 0,
+        maxSteps: Math.max(2, Math.min(24, spec.maxSteps ?? 10)),
+        active: true,
+        pendingSeat: -1,
+        pendingView: null,
+      };
+      this.branches.push(slot);
+      this.advanceBranchSlot(slot, leaves);
+    }
+
+    return this.packBranchResponse(leaves);
+  }
+
+  /** 推进一步当前仍在活跃中的 1 圈分支，遇到终局、回到本座或达到步数上限时结算叶子。 */
+  branchStep(actions: Int32Array): Buffer {
+    if (actions.length !== this.activeBranches.length) {
+      throw new Error(`分支动作数不匹配: expected=${this.activeBranches.length} got=${actions.length}`);
+    }
+    const leaves: BranchLeaf[] = [];
+    const prev = this.activeBranches;
+    this.activeBranches = [];
+    for (let i = 0; i < prev.length; i++) {
+      const slot = prev[i];
+      const actId = actions[i];
+      const view = slot.pendingView!;
+      if (actId < 0 || actId >= ACTION_COUNT || !view.legal_action_mask[actId]) {
+        throw new Error(`分支收到非法动作: branch=${slot.branchIdx} seat=${slot.pendingSeat} act=${actId}`);
+      }
+      slot.game.step(decodeAction(view, actId));
+      slot.steps++;
+      if (slot.pendingSeat !== slot.originSeat) slot.oppSteps++;
+      slot.pendingView = null;
+      this.advanceBranchSlot(slot, leaves);
+    }
+    return this.packBranchResponse(leaves);
+  }
+
+  private advanceBranchSlot(slot: BranchSlot, leaves: BranchLeaf[]): void {
+    while (slot.active) {
+      if (slot.game.isTerminal()) {
+        const denoised = computeDenoisedScoreDeltas(slot.game.peekOracleState());
+        slot.active = false;
+        leaves.push({
+          branchIdx: slot.branchIdx,
+          doneType: 1,
+          stepsTaken: slot.steps,
+          termScoreX1000: Math.round(denoised[slot.originSeat] * 1000),
+          originSeat: slot.originSeat,
+        });
+        return;
+      }
+
+      const seat = slot.game.getDecisionSeat();
+      // 回到本家下一次自主决策（且对手已经响应/行动过，避免吃碰后首打未出就截断），或达到步数上限 -> 交 Critic 截断
+      if ((seat === slot.originSeat && slot.oppSteps > 0) || slot.steps >= slot.maxSteps) {
+        const leafView = slot.game.getPublicState(slot.originSeat);
+        slot.active = false;
+        leaves.push({
+          branchIdx: slot.branchIdx,
+          doneType: 2,
+          stepsTaken: slot.steps,
+          termScoreX1000: 0,
+          leafGame: slot.game,
+          leafView,
+          originSeat: slot.originSeat,
+        });
+        return;
+      }
+
+      const view = slot.game.getPublicState(seat);
+      // 唯一合法动作（如锁听摸切、唯一过/胡）直接在引擎内快进，省一次 GPU 往返
+      if (view.legalActions.length === 1) {
+        slot.game.step(view.legalActions[0]);
+        slot.steps++;
+        if (seat !== slot.originSeat) slot.oppSteps++;
+        continue;
+      }
+
+      slot.pendingSeat = seat;
+      slot.pendingView = view;
+      this.activeBranches.push(slot);
+      return;
+    }
+  }
+
+  private packBranchResponse(leaves: BranchLeaf[]): Buffer {
+    const M = this.activeBranches.length;
+    const L = leaves.length;
+    const criticLeaves = leaves.filter((lf) => lf.doneType === 2);
+    const C = criticLeaves.length;
+    const ch = CHANNELS_V5;
+    const headerBytes = 16;
+    const activeMetaBytes = M * 8;
+    const activeFeatBytes = M * ch * 27 * 4;
+    const activeEvBytes = M * SEQ_LEN_V5 * SEQ_DIM_V5 * 4;
+    const activeMaskBytes = M * ACTION_COUNT * 4;
+    const leafMetaBytes = L * 16;
+    const leafFeatBytes = C * ch * 27 * 4;
+    const leafEvBytes = C * SEQ_LEN_V5 * SEQ_DIM_V5 * 4;
+    const leafOracleBytes = C * ORACLE_CHANNELS_V4 * 27 * 4;
+    const total =
+      headerBytes + activeMetaBytes + activeFeatBytes + activeEvBytes + activeMaskBytes +
+      leafMetaBytes + leafFeatBytes + leafEvBytes + leafOracleBytes;
+    const buf = Buffer.allocUnsafe(total);
+
+    buf.writeUInt32LE(M, 0);
+    buf.writeUInt32LE(L, 4);
+    buf.writeUInt32LE(C, 8);
+    buf.writeUInt32LE(ch, 12);
+
+    let off = headerBytes;
+    for (const s of this.activeBranches) {
+      buf.writeInt32LE(s.branchIdx, off);
+      buf.writeInt32LE(s.pendingSeat, off + 4);
+      off += 8;
+    }
+
+    const activeFeats = new Float32Array(buf.buffer, buf.byteOffset + off, M * ch * 27);
+    off += activeFeatBytes;
+    const activeEvs = new Float32Array(buf.buffer, buf.byteOffset + off, M * SEQ_LEN_V5 * SEQ_DIM_V5);
+    off += activeEvBytes;
+    const activeMasks = new Float32Array(buf.buffer, buf.byteOffset + off, M * ACTION_COUNT);
+    off += activeMaskBytes;
+
+    for (let i = 0; i < M; i++) {
+      const view = this.activeBranches[i].pendingView!;
+      packPublicV5(view, this.table, this.rowScratchV5);
+      const unpacked = unpackPublicV5(this.rowScratchV5);
+      activeFeats.set(unpacked.features, i * ch * 27);
+      activeMasks.set(unpacked.legal_action_mask, i * ACTION_COUNT);
+      encodeEventSequenceV5(view, activeEvs, i);
+    }
+
+    for (const lf of leaves) {
+      buf.writeInt32LE(lf.branchIdx, off);
+      buf.writeInt32LE(lf.doneType, off + 4);
+      buf.writeInt32LE(lf.stepsTaken, off + 8);
+      buf.writeInt32LE(lf.termScoreX1000, off + 12);
+      off += 16;
+    }
+
+    const leafFeats = new Float32Array(buf.buffer, buf.byteOffset + off, C * ch * 27);
+    off += leafFeatBytes;
+    const leafEvs = new Float32Array(buf.buffer, buf.byteOffset + off, C * SEQ_LEN_V5 * SEQ_DIM_V5);
+    off += leafEvBytes;
+    const leafOracles = new Float32Array(buf.buffer, buf.byteOffset + off, C * ORACLE_CHANNELS_V4 * 27);
+
+    for (let i = 0; i < C; i++) {
+      const lf = criticLeaves[i];
+      packPublicV5(lf.leafView!, this.table, this.rowScratchV5);
+      const unpacked = unpackPublicV5(this.rowScratchV5);
+      leafFeats.set(unpacked.features, i * ch * 27);
+      encodeEventSequenceV5(lf.leafView!, leafEvs, i);
+      encodeOracleFeatures(lf.leafGame!, lf.originSeat, leafOracles, i, this.table, true);
     }
 
     return buf;
@@ -505,6 +769,13 @@ async function runStdioLoop() {
         const actions = new Int32Array(body.byteLength / 4);
         for (let i = 0; i < actions.length; i++) actions[i] = body.readInt32LE(i * 4);
         writeFrame(session.step(actions));
+      } else if (opcode === OP_BRANCH_START) {
+        const req = JSON.parse(body.toString('utf8')) as BranchStartRequest;
+        writeFrame(session.branchStart(req));
+      } else if (opcode === OP_BRANCH_STEP) {
+        const actions = new Int32Array(body.byteLength / 4);
+        for (let i = 0; i < actions.length; i++) actions[i] = body.readInt32LE(i * 4);
+        writeFrame(session.branchStep(actions));
       } else {
         throw new Error(`未知 opcode: ${opcode}`);
       }

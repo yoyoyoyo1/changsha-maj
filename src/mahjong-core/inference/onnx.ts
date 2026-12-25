@@ -13,6 +13,7 @@ export type Runtime<T extends Tensor> = {
   InferenceSession: { create(bytes: Uint8Array): Promise<Session<T>> };
 };
 export interface ModelInfo {
+  arch?: string;
   sha256: string;
   featureVersion: number;
   actionVersion: number;
@@ -46,7 +47,7 @@ export interface PolicyPrediction {
 }
 
 /** 拒绝截断张量、错误批次和非有限预测，防止异常值被解释为有效决策。 */
-function checked(tensor: Tensor, batch: number, width: number): Float32Array {
+function checked(tensor: Tensor | undefined, batch: number, width: number): Float32Array {
   if (!tensor || tensor.dims.length !== 2 || tensor.dims[0] !== batch || tensor.dims[1] !== width ||
       !(tensor.data instanceof Float32Array) || tensor.data.length !== batch * width ||
       !tensor.data.every(Number.isFinite)) throw new Error('模型输出维度或数值异常');
@@ -92,12 +93,14 @@ export async function loadPolicy<T extends Tensor>(
       const logits = checked(outputs.logits, batch, ACTION_COUNT);
       const values = checked(outputs.value, batch, 1);
       const vectors = checked(outputs.embedding, batch, 128);
-      const actionQ = checkedOptional(outputs.action_q, batch, ACTION_COUNT);
-      const danger = checkedOptional(outputs.danger, batch, 27);
-      const opponentDiscard = checkedOptional(outputs.opponent_discard, batch, 81);
-      const meldPlan = checkedOptional(outputs.meld_plan, batch, 108);
-      const handEstimate = checkedOptional(outputs.hand_estimate, batch, 81);
-      const waitEstimate = checkedOptional(outputs.wait_estimate, batch, 81);
+      // Gen 4.1 要求完整 6 个辅助头（缺失或含非有限数值拒绝本次输出）；旧版模型按存在即强校验。
+      const checkAux = info.arch === 'gen41' ? checked : checkedOptional;
+      const actionQ = checkAux(outputs.action_q, batch, ACTION_COUNT);
+      const danger = checkAux(outputs.danger, batch, 27);
+      const opponentDiscard = checkAux(outputs.opponent_discard, batch, 81);
+      const meldPlan = checkAux(outputs.meld_plan, batch, 108);
+      const handEstimate = checkAux(outputs.hand_estimate, batch, 81);
+      const waitEstimate = checkAux(outputs.wait_estimate, batch, 81);
 
       const results: PolicyPrediction[] = [];
       for (let i = 0; i < batch; i++) {

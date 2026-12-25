@@ -13,15 +13,21 @@ import numpy as np
 OP_RESET = 1
 OP_STEP = 2
 OP_SHUTDOWN = 3
+OP_BRANCH_START = 4
+OP_BRANCH_STEP = 5
 
 CHANNELS_V1 = 64
 CHANNELS_V2 = 80
 CHANNELS_V3 = 92
 CHANNELS_V4 = 108
+CHANNELS_V5 = 136
+SEQ_LEN_V5 = 32
+SEQ_DIM_V5 = 35
+LABEL5_WIDTH = 60
 ORACLE_CHANNELS = 16
 ORACLE_CHANNELS_V4 = 19
-ROW_BYTES_MAP = {64: 384, 80: 672, 92: 996, 108: 1428}
-ORACLE_BYTES_MAP = {64: 116, 80: 116, 92: 116, 108: 128}
+ROW_BYTES_MAP = {64: 384, 80: 672, 92: 996, 108: 1428, 136: 2184}
+ORACLE_BYTES_MAP = {64: 116, 80: 116, 92: 116, 108: 128, 136: 128}
 TILES = 27
 ACTION_COUNT = 171
 
@@ -30,14 +36,31 @@ ACTION_COUNT = 171
 class BridgeStep:
     """一次批量推理请求与本步新完成的终局结算汇总。"""
     meta: np.ndarray        # int32 [M, 4]: (env_id, seat, role, forced)
-    features: np.ndarray    # float32 [M, C, 27] (C=64/80/92/108)
+    features: np.ndarray    # float32 [M, C, 27] (C=64/80/92/108/136)
     masks: np.ndarray       # float32 [M, 171]
     oracle: np.ndarray      # float32 [M, 16/19, 27]
     finished: np.ndarray    # int32 [F, 16]: (env_id, seed, s0..s3, winMask, dahuMask, loserSeat, isDraw, steps, train0..3_x1000, 0)
     step_total: int
     channels: int
+    events: Optional[np.ndarray] = None      # float32 [M, 32, 35] (V5)
     raw_rows: Optional[np.ndarray] = None
     raw_oracles: Optional[np.ndarray] = None
+    labels41: Optional[np.ndarray] = None
+    labels5: Optional[np.ndarray] = None     # float32 [M, 59] (Gen 5)
+    worker_ids: Optional[np.ndarray] = None  # int32 [M]
+
+
+@dataclass
+class BranchStep:
+    """1 圈真实分支推演单步返回：活跃待推理分支 + 新结算的终局/Critic 截断叶子。"""
+    active_meta: np.ndarray      # int32 [M, 2]: (global_branch_idx, seat)
+    active_features: np.ndarray  # float32 [M, 136, 27]
+    active_events: np.ndarray    # float32 [M, 32, 35]
+    active_masks: np.ndarray     # float32 [M, 171]
+    leaf_meta: np.ndarray        # int32 [L, 4]: (global_branch_idx, doneType[1=term,2=critic], stepsTaken, termScoreX1000)
+    leaf_features: np.ndarray    # float32 [C, 136, 27]
+    leaf_events: np.ndarray      # float32 [C, 32, 35]
+    leaf_oracle: np.ndarray      # float32 [C, 19, 27]
 
 
 def _read_exact(stream, n: int) -> bytes:
@@ -72,6 +95,8 @@ class MahjongVecEnv:
             env=os.environ.copy(),
         )
         self._include_raw = False
+        self._labels41 = os.environ.get("MAJ_GEN41_LABELS") == "1"
+        self._labels5 = os.environ.get("MAJ_GEN5_LABELS") == "1"
 
     def _send(self, opcode: int, body: bytes) -> None:
         assert self.proc.stdin is not None
@@ -98,29 +123,51 @@ class MahjongVecEnv:
         features = np.frombuffer(raw, dtype="<f4", count=feat_count, offset=off).reshape(m, channels, TILES).copy()
         off += feat_count * 4
 
+        events = None
+        if channels == CHANNELS_V5:
+            ev_count = m * SEQ_LEN_V5 * SEQ_DIM_V5
+            events = np.frombuffer(raw, dtype="<f4", count=ev_count, offset=off).reshape(m, SEQ_LEN_V5, SEQ_DIM_V5).copy()
+            off += ev_count * 4
+
         mask_count = m * ACTION_COUNT
         masks = np.frombuffer(raw, dtype="<f4", count=mask_count, offset=off).reshape(m, ACTION_COUNT).copy()
         off += mask_count * 4
 
-        oracle_ch = ORACLE_CHANNELS_V4 if channels == CHANNELS_V4 else ORACLE_CHANNELS
+        oracle_ch = ORACLE_CHANNELS_V4 if channels in (CHANNELS_V4, CHANNELS_V5) else ORACLE_CHANNELS
         oracle_count = m * oracle_ch * TILES
         oracle = np.frombuffer(raw, dtype="<f4", count=oracle_count, offset=off).reshape(m, oracle_ch, TILES).copy()
         off += oracle_count * 4
 
         raw_rows = None
         raw_oracles = None
-        if self._include_raw or off < len(raw):
+        if self._include_raw:
             rw = ROW_BYTES_MAP[channels]
             ow = ORACLE_BYTES_MAP[channels]
             if off < len(raw):
                 raw_rows = np.frombuffer(raw, dtype=np.uint8, count=m * rw, offset=off).reshape(m, rw).copy()
                 off += m * rw
                 raw_oracles = np.frombuffer(raw, dtype=np.uint8, count=m * ow, offset=off).reshape(m, ow).copy()
+                off += m * ow
             else:
                 raw_rows = np.zeros((0, rw), dtype=np.uint8)
                 raw_oracles = np.zeros((0, ow), dtype=np.uint8)
 
+        # 训练专用标签只在训练进程中传输，严禁拼入公开策略输入。
+        labels41 = None
+        labels5 = None
+        if self._labels5 and channels == CHANNELS_V5:
+            labels5 = np.frombuffer(raw, dtype="<f4", count=m * LABEL5_WIDTH, offset=off).reshape(m, LABEL5_WIDTH).copy()
+            off += m * LABEL5_WIDTH * 4
+        elif self._labels41 and channels == CHANNELS_V4:
+            width = 1 + TILES + ACTION_COUNT + 1
+            labels41 = np.frombuffer(raw, dtype="<f4", count=m * width, offset=off).reshape(m, width).copy()
+            off += m * width * 4
+        if off != len(raw):
+            raise ValueError(f"训练桥数据长度不匹配: parsed={off} total={len(raw)}")
         return BridgeStep(
+            labels41=labels41,
+            labels5=labels5,
+            events=events,
             meta=meta,
             features=features,
             masks=masks,
@@ -131,6 +178,52 @@ class MahjongVecEnv:
             raw_rows=raw_rows,
             raw_oracles=raw_oracles,
         )
+
+    def _recv_branch(self) -> BranchStep:
+        assert self.proc.stdout is not None
+        header_len = struct.unpack("<I", _read_exact(self.proc.stdout, 4))[0]
+        raw = _read_exact(self.proc.stdout, header_len)
+        m, l_cnt, c_cnt, ch = struct.unpack_from("<IIII", raw, 0)
+        off = 16
+
+        active_meta = np.frombuffer(raw, dtype="<i4", count=m * 2, offset=off).reshape(m, 2).copy()
+        off += m * 8
+        active_features = np.frombuffer(raw, dtype="<f4", count=m * ch * TILES, offset=off).reshape(m, ch, TILES).copy()
+        off += m * ch * TILES * 4
+        active_events = np.frombuffer(raw, dtype="<f4", count=m * SEQ_LEN_V5 * SEQ_DIM_V5, offset=off).reshape(m, SEQ_LEN_V5, SEQ_DIM_V5).copy()
+        off += m * SEQ_LEN_V5 * SEQ_DIM_V5 * 4
+        active_masks = np.frombuffer(raw, dtype="<f4", count=m * ACTION_COUNT, offset=off).reshape(m, ACTION_COUNT).copy()
+        off += m * ACTION_COUNT * 4
+
+        leaf_meta = np.frombuffer(raw, dtype="<i4", count=l_cnt * 4, offset=off).reshape(l_cnt, 4).copy()
+        off += l_cnt * 16
+        leaf_features = np.frombuffer(raw, dtype="<f4", count=c_cnt * ch * TILES, offset=off).reshape(c_cnt, ch, TILES).copy()
+        off += c_cnt * ch * TILES * 4
+        leaf_events = np.frombuffer(raw, dtype="<f4", count=c_cnt * SEQ_LEN_V5 * SEQ_DIM_V5, offset=off).reshape(c_cnt, SEQ_LEN_V5, SEQ_DIM_V5).copy()
+        off += c_cnt * SEQ_LEN_V5 * SEQ_DIM_V5 * 4
+        leaf_oracle = np.frombuffer(raw, dtype="<f4", count=c_cnt * ORACLE_CHANNELS_V4 * TILES, offset=off).reshape(c_cnt, ORACLE_CHANNELS_V4, TILES).copy()
+        off += c_cnt * ORACLE_CHANNELS_V4 * TILES * 4
+        if off != len(raw):
+            raise ValueError(f"分支桥数据长度不匹配: parsed={off} total={len(raw)}")
+        return BranchStep(
+            active_meta=active_meta,
+            active_features=active_features,
+            active_events=active_events,
+            active_masks=active_masks,
+            leaf_meta=leaf_meta,
+            leaf_features=leaf_features,
+            leaf_events=leaf_events,
+            leaf_oracle=leaf_oracle,
+        )
+
+    def branch_start(self, branches: list[dict]) -> BranchStep:
+        self._send(OP_BRANCH_START, json.dumps({"branches": branches}).encode("utf-8"))
+        return self._recv_branch()
+
+    def branch_step(self, actions: np.ndarray) -> BranchStep:
+        arr = np.ascontiguousarray(actions, dtype="<i4")
+        self._send(OP_BRANCH_STEP, arr.tobytes())
+        return self._recv_branch()
 
     def reset(
         self,
@@ -204,12 +297,13 @@ class MultiProcessVecEnv:
 
     def _merge(self, parts: list[BridgeStep], offsets: list[int]) -> BridgeStep:
         channels = parts[0].channels
-        metas, feats, masks, oracles, fins = [], [], [], [], []
+        metas, feats, evs, masks, oracles, fins, wids = [], [], [], [], [], [], []
         r_rows, r_oracles = [], []
         has_raw = any(p.raw_rows is not None for p in parts)
+        has_events = channels == CHANNELS_V5
         step_total = 0
         self._last_lens = []
-        for part, off in zip(parts, offsets):
+        for wi, (part, off) in enumerate(zip(parts, offsets)):
             step_total += part.step_total
             m = len(part.meta)
             self._last_lens.append(m)
@@ -218,8 +312,11 @@ class MultiProcessVecEnv:
                 meta[:, 0] += off
                 metas.append(meta)
                 feats.append(part.features)
+                if has_events and part.events is not None:
+                    evs.append(part.events)
                 masks.append(part.masks)
                 oracles.append(part.oracle)
+                wids.append(np.full(m, wi, dtype=np.int32))
                 if has_raw and part.raw_rows is not None and part.raw_oracles is not None:
                     r_rows.append(part.raw_rows)
                     r_oracles.append(part.raw_oracles)
@@ -227,7 +324,7 @@ class MultiProcessVecEnv:
                 fin = part.finished.copy()
                 fin[:, 0] += off
                 fins.append(fin)
-        oracle_ch = ORACLE_CHANNELS_V4 if channels == CHANNELS_V4 else ORACLE_CHANNELS
+        oracle_ch = ORACLE_CHANNELS_V4 if channels in (CHANNELS_V4, CHANNELS_V5) else ORACLE_CHANNELS
         raw_r = None
         raw_o = None
         if has_raw:
@@ -236,6 +333,10 @@ class MultiProcessVecEnv:
             raw_r = np.concatenate(r_rows, axis=0) if r_rows else np.zeros((0, rw), dtype=np.uint8)
             raw_o = np.concatenate(r_oracles, axis=0) if r_oracles else np.zeros((0, ow), dtype=np.uint8)
         return BridgeStep(
+            labels41=np.concatenate([p.labels41 for p in parts]) if parts[0].labels41 is not None else None,
+            labels5=np.concatenate([p.labels5 for p in parts]) if parts[0].labels5 is not None else None,
+            events=(np.concatenate(evs, axis=0) if evs else np.zeros((0, SEQ_LEN_V5, SEQ_DIM_V5), dtype=np.float32)) if has_events else None,
+            worker_ids=np.concatenate(wids, axis=0) if wids else np.zeros((0,), dtype=np.int32),
             meta=np.concatenate(metas, axis=0) if metas else np.zeros((0, 4), dtype=np.int32),
             features=np.concatenate(feats, axis=0) if feats else np.zeros((0, channels, TILES), dtype=np.float32),
             masks=np.concatenate(masks, axis=0) if masks else np.zeros((0, ACTION_COUNT), dtype=np.float32),
@@ -246,6 +347,88 @@ class MultiProcessVecEnv:
             raw_rows=raw_r,
             raw_oracles=raw_o,
         )
+
+    def _merge_branch(self, parts: list[BranchStep], id_maps: list[list[int]]) -> BranchStep:
+        a_metas, a_feats, a_evs, a_masks = [], [], [], []
+        l_metas, l_feats, l_evs, l_oracles = [], [], [], []
+        self._branch_lens: list[int] = []
+        for part, id_map in zip(parts, id_maps):
+            m = len(part.active_meta)
+            self._branch_lens.append(m)
+            if m > 0:
+                am = part.active_meta.copy()
+                am[:, 0] = [id_map[int(i)] for i in am[:, 0]]
+                a_metas.append(am)
+                a_feats.append(part.active_features)
+                a_evs.append(part.active_events)
+                a_masks.append(part.active_masks)
+            if len(part.leaf_meta) > 0:
+                lm = part.leaf_meta.copy()
+                lm[:, 0] = [id_map[int(i)] for i in lm[:, 0]]
+                l_metas.append(lm)
+            if len(part.leaf_features) > 0:
+                l_feats.append(part.leaf_features)
+                l_evs.append(part.leaf_events)
+                l_oracles.append(part.leaf_oracle)
+        return BranchStep(
+            active_meta=np.concatenate(a_metas, axis=0) if a_metas else np.zeros((0, 2), dtype=np.int32),
+            active_features=np.concatenate(a_feats, axis=0) if a_feats else np.zeros((0, CHANNELS_V5, TILES), dtype=np.float32),
+            active_events=np.concatenate(a_evs, axis=0) if a_evs else np.zeros((0, SEQ_LEN_V5, SEQ_DIM_V5), dtype=np.float32),
+            active_masks=np.concatenate(a_masks, axis=0) if a_masks else np.zeros((0, ACTION_COUNT), dtype=np.float32),
+            leaf_meta=np.concatenate(l_metas, axis=0) if l_metas else np.zeros((0, 4), dtype=np.int32),
+            leaf_features=np.concatenate(l_feats, axis=0) if l_feats else np.zeros((0, CHANNELS_V5, TILES), dtype=np.float32),
+            leaf_events=np.concatenate(l_evs, axis=0) if l_evs else np.zeros((0, SEQ_LEN_V5, SEQ_DIM_V5), dtype=np.float32),
+            leaf_oracle=np.concatenate(l_oracles, axis=0) if l_oracles else np.zeros((0, ORACLE_CHANNELS_V4, TILES), dtype=np.float32),
+        )
+
+    def branch_start(self, specs: list[tuple[int, int, int]], max_steps: int = 10) -> BranchStep:
+        """
+        specs: [(worker_id, snap_id, action_id), ...]，按 worker 并行克隆快照启动 1 圈推演。
+        """
+        active_w = len(self._counts) if self._counts else self.workers_count
+        per_w: list[list[dict]] = [[] for _ in range(active_w)]
+        id_maps: list[list[int]] = [[] for _ in range(active_w)]
+        for gidx, (wid, snap_id, action_id) in enumerate(specs):
+            per_w[wid].append({"snapId": int(snap_id), "actionId": int(action_id), "maxSteps": int(max_steps)})
+            id_maps[wid].append(gidx)
+        self._branch_id_maps = id_maps
+
+        def _call(i: int) -> BranchStep:
+            return self.envs[i].branch_start(per_w[i])
+
+        if self.pool is None or active_w == 1:
+            parts = [_call(i) for i in range(active_w)]
+        else:
+            parts = list(self.pool.map(_call, range(active_w)))
+        return self._merge_branch(parts, id_maps)
+
+    def branch_step(self, actions: np.ndarray) -> BranchStep:
+        active_w = len(self._branch_lens)
+        slices = []
+        cur = 0
+        for n in self._branch_lens:
+            slices.append(actions[cur:cur + n])
+            cur += n
+
+        def _call(i: int) -> BranchStep:
+            if len(slices[i]) == 0:
+                return BranchStep(
+                    active_meta=np.zeros((0, 2), dtype=np.int32),
+                    active_features=np.zeros((0, CHANNELS_V5, TILES), dtype=np.float32),
+                    active_events=np.zeros((0, SEQ_LEN_V5, SEQ_DIM_V5), dtype=np.float32),
+                    active_masks=np.zeros((0, ACTION_COUNT), dtype=np.float32),
+                    leaf_meta=np.zeros((0, 4), dtype=np.int32),
+                    leaf_features=np.zeros((0, CHANNELS_V5, TILES), dtype=np.float32),
+                    leaf_events=np.zeros((0, SEQ_LEN_V5, SEQ_DIM_V5), dtype=np.float32),
+                    leaf_oracle=np.zeros((0, ORACLE_CHANNELS_V4, TILES), dtype=np.float32),
+                )
+            return self.envs[i].branch_step(slices[i])
+
+        if self.pool is None or active_w == 1:
+            parts = [_call(i) for i in range(active_w)]
+        else:
+            parts = list(self.pool.map(_call, range(active_w)))
+        return self._merge_branch(parts, self._branch_id_maps)
 
     def reset(
         self,

@@ -2100,6 +2100,7 @@ export class RoomManager {
           type: 'ming_gang',
           tiles: [tile, tile, tile, tile],
           fromSeat,
+          calledTile: tile,
           actionTag: kaiShai ? 'kai_shai' : 'bu_zhang',
         });
         actor.hadFirstTurn = true;
@@ -2119,7 +2120,7 @@ export class RoomManager {
         fromDiscards.pop();
         fromTedashi.pop();
         room.lastDiscard = null;
-        actor.melds.push({ type: 'peng', tiles: [tile, tile, tile], fromSeat });
+        actor.melds.push({ type: 'peng', tiles: [tile, tile, tile], fromSeat, calledTile: tile });
         actor.hadFirstTurn = true;
         this.pushPaipuAction(room, {
           seat: actor.seatIndex,
@@ -2148,7 +2149,7 @@ export class RoomManager {
         fromTedashi.pop();
         room.lastDiscard = null;
         const meldTiles = sortTiles([c0, c1, tile]);
-        actor.melds.push({ type: 'chi', tiles: meldTiles, fromSeat });
+        actor.melds.push({ type: 'chi', tiles: meldTiles, fromSeat, calledTile: tile });
         actor.hadFirstTurn = true;
         this.pushPaipuAction(room, {
           seat: actor.seatIndex,

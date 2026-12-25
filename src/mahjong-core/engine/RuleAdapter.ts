@@ -311,7 +311,7 @@ export class RuleAdapter {
     for (const t of tiles) takeTile(actor, t);
     const meld: Meld = {
       type: gang ? 'ming_gang' : choice.type === 'peng' ? 'peng' : 'chi',
-      tiles: sortTiles([...tiles, tile]), fromSeat: from,
+      tiles: sortTiles([...tiles, tile]), fromSeat: from, calledTile: tile,
     };
     actor.melds.push(meld);
     actor.hadFirstTurn = true;
