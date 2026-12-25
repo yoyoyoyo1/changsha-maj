@@ -1,4 +1,3 @@
-import { isCatAvatar } from './src/shared/avatar.ts';
 import express from 'express';
 import http from 'node:http';
 import path from 'node:path';
@@ -318,11 +317,6 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
   app.put('/api/auth/cat', requireAuth, async (req: express.Request & { user?: UserProfile }, res) => {
     try {
-      const avatar = req.body?.catConfig?.avatar;
-      if (avatar !== undefined && !isCatAvatar(avatar)) {
-        res.status(400).json({ error: '头像格式无效，请重新上传' });
-        return;
-      }
       const updated = await store.updateCatConfigAsync(req.user!.id, req.body?.catConfig);
       if (!updated) {
         res.status(404).json({ error: '用户不存在' });

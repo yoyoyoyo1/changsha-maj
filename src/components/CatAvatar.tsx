@@ -1,10 +1,12 @@
 import React from 'react';
 import { getBreedSpec, isTabbyWhite, resolveCatAppearance } from '../shared/catBreeds';
+import { PAPER_STRIPS } from '../shared/paperStrips';
 import type { CatConfig } from '../shared/types';
 
 interface CatAvatarProps {
   cat: CatConfig;
   size?: number;
+  paperStripCount?: number;
   highlight?: boolean;
   className?: string;
 }
@@ -16,6 +18,7 @@ interface CatAvatarProps {
 export const CatAvatar: React.FC<CatAvatarProps> = ({
   cat,
   size = 36,
+  paperStripCount = 0,
   highlight = false,
   className = '',
 }) => {
@@ -29,14 +32,12 @@ export const CatAvatar: React.FC<CatAvatarProps> = ({
       } bg-[#22150e] ${className}`}
       aria-hidden="true"
     >
-      {cat.avatar ? (
-        <img src={cat.avatar} alt="" className="h-full w-full object-cover" />
-      ) : <CatPortrait cat={cat} />}
+      <CatPortrait cat={cat} count={paperStripCount} />
     </div>
   );
 };
 
-function CatPortrait({ cat }: { cat: CatConfig }) {
+function CatPortrait({ cat, count }: { cat: CatConfig; count: number }) {
   cat = resolveCatAppearance(cat);
   const spec = getBreedSpec(cat.breed);
   const body = cat.colors.body;
@@ -162,6 +163,13 @@ function CatPortrait({ cat }: { cat: CatConfig }) {
           strokeWidth="1.2"
           strokeLinecap="round"
         />
+        {PAPER_STRIPS.slice(0, count).map(([x, y, length, drift], i) => (
+          <g key={i} transform={`translate(${32 + x * 19} ${34 - y * 16}) rotate(${-drift * 65})`}>
+            <rect x="-3" width="6" height={length * 20} fill="#fff6d8" stroke="#81502a" strokeWidth="0.7" />
+            <path d="M-3 1H3" stroke="#dfa64a" strokeWidth="2" />
+            <path d={`M-3 ${length * 20 - 3}h6`} stroke="#bd3622" strokeWidth="2" />
+          </g>
+        ))}
       </svg>
   );
 }

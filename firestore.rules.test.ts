@@ -38,9 +38,7 @@ function isValidUserProfile(data: Record<string, unknown>, userId: string): bool
   if (!cfg || typeof cfg !== 'object') return false;
   const cfgKeys = Object.keys(cfg);
   const expCfg = ['breed', 'name', 'pattern', 'blush', 'isWhiteMold', 'colors', 'paintStrokes'];
-  if (!expCfg.every((k) => cfgKeys.includes(k)) || cfgKeys.some(k => k !== 'avatar' && !expCfg.includes(k))) return false;
-  if ('avatar' in cfg && (typeof cfg.avatar !== 'string' || cfg.avatar.length > 8192 ||
-    !/^data:image\/jpeg;base64,\/9j\/[A-Za-z0-9+/]+={0,2}$/.test(cfg.avatar))) return false;
+  if (cfgKeys.length !== expCfg.length || !expCfg.every((k) => cfgKeys.includes(k))) return false;
   if (typeof cfg.breed !== 'string' || !VALID_BREEDS.has(cfg.breed)) return false;
   if (typeof cfg.name !== 'string' || cfg.name.length < 1 || cfg.name.length > 20) return false;
   if (typeof cfg.pattern !== 'string' || !VALID_PATTERNS.has(cfg.pattern)) return false;
@@ -151,12 +149,11 @@ test('Dirty Dozen security payload assertions return PERMISSION_DENIED', () => {
   assert.equal(isAdmin({ uid: 'owner', email: '1399772300@qq.com', emailVerified: true }), true);
 });
 
-test('头像可选，拒绝外链和超限数据', () => {
+test('猫咪配置不再接受上传头像或局内纸条数', () => {
   const profile = makeValidProfile('uidA');
-  const valid = (avatar: string) => isValidUserProfile({
-    ...profile, catConfig: { ...profile.catConfig as Record<string, unknown>, avatar },
-  }, 'uidA');
-  assert.ok(valid('data:image/jpeg;base64,/9j/2Q=='));
-  assert.ok(!valid('https://example.invalid/avatar.jpg'));
-  assert.ok(!valid('data:image/jpeg;base64,/9j/' + 'A'.repeat(8192)));
+  for (const extra of [{ avatar: 'data:image/jpeg;base64,/9j/2Q==' }, { paperStripCount: 3 }]) {
+    assert.ok(!isValidUserProfile({
+      ...profile, catConfig: { ...profile.catConfig as Record<string, unknown>, ...extra },
+    }, 'uidA'));
+  }
 });

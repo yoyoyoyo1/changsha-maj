@@ -125,6 +125,7 @@ export const RoomLobbyModal: React.FC<RoomLobbyModalProps> = ({
                 )}
               </button>
               <span className="text-[#8e775c]">· 不足 4 人开局自动由茶馆 AI 猫咪补位</span>
+              <span className="text-[#e5bf74]">· 每局净输分的猫贴一张纸条，本场累计</span>
             </div>
           </div>
           <div className="flex items-center gap-2">

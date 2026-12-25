@@ -389,10 +389,6 @@ export default function App() {
     sceneRef.current?.setBackgroundCovered(backgroundCovered);
   }, [backgroundCovered]);
 
-  useEffect(() => {
-    sceneRef.current?.setTitleCat(user?.catConfig);
-  }, [user?.catConfig]);
-
   const wsPingRef = useRef<number | null>(null);
   const wsReconnectRef = useRef<number | null>(null);
   const activeSessionRef = useRef<{ roomCode: string; asSpectator: boolean } | null>(null);
@@ -1063,9 +1059,7 @@ export default function App() {
               {/* 已登录茶客名片（紧凑展示头像、战绩与猫咪工坊入口） */}
               {user && (
                 <div className="th-panel flex w-fit max-w-full flex-wrap items-center gap-2 rounded-xl p-2 text-xs sm:gap-3 sm:px-3.5 sm:py-2.5">
-                  <button type="button" title="更换头像" aria-label="更换头像" className="cursor-pointer rounded-full" onClick={() => setShowWorkshop(true)}>
-                    <CatAvatar cat={user.catConfig} size={38} highlight />
-                  </button>
+                  <CatAvatar cat={user.catConfig} size={38} highlight />
                   <div>
                     <div className="flex items-center gap-1.5 font-display text-sm font-bold text-[#fff3dd]">
                       <span>{user.catConfig.name}</span>

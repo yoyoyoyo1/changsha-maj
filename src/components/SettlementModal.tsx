@@ -475,6 +475,7 @@ export const SettlementModal: React.FC<SettlementModalProps> = ({
               <div className="space-y-2">
                 {matchSummary.players.map((p) => {
                   const isChampion = matchSummary.championSeats.includes(p.seatIndex);
+                  const strips = room.players[p.seatIndex].paperStripCount;
                   const isMe = room.viewerRole === 'player' && room.viewerSeat === p.seatIndex;
                   const rankBadgeCls =
                     p.rank === 1
@@ -508,7 +509,7 @@ export const SettlementModal: React.FC<SettlementModalProps> = ({
                         >
                           {p.rank}
                         </div>
-                        <CatAvatar cat={p.catConfig} size={36} highlight={isChampion} />
+                        <CatAvatar cat={p.catConfig} paperStripCount={strips} size={strips ? 46 : 36} highlight={isChampion} />
                         <div>
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span className="rounded bg-[#2e1e14] px-1.5 py-0.5 font-display text-[10px] font-bold text-[#d8b468]">
@@ -517,6 +518,7 @@ export const SettlementModal: React.FC<SettlementModalProps> = ({
                             <span className="font-display text-sm font-bold text-[#fff4de]">
                               {p.catConfig.name}
                             </span>
+                            {!!strips && <span className="rounded-sm bg-[#fff0c9] px-1.5 py-0.5 text-[11px] font-bold text-[#912e1c]">纸条 × {strips}</span>}
                             {isMe && (
                               <span className="rounded bg-[#29634b] px-1.5 py-0.5 text-[10px] font-bold leading-none text-[#dcfff0]">
                                 我
@@ -700,6 +702,7 @@ export const SettlementModal: React.FC<SettlementModalProps> = ({
           {/* 四家完整真实牌型 + 独立 Sub 副露分组 */}
           <div className="space-y-1.5">
             {orderedSnapshots.map((p) => {
+              const strips = room.players[p.seatIndex].paperStripCount;
               const isWinner = p.winningTile !== null;
               const isLoser = p.roleTag === 'loser';
               const winBadgeLabel =
@@ -723,13 +726,14 @@ export const SettlementModal: React.FC<SettlementModalProps> = ({
                   {/* 紧凑头部行 */}
                   <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
-                      <CatAvatar cat={p.catConfig} size={isWinner ? 32 : 28} highlight={isWinner} />
+                      <CatAvatar cat={p.catConfig} paperStripCount={strips} size={strips ? 42 : isWinner ? 32 : 28} highlight={isWinner} />
                       <span className="rounded bg-[#2e1e14] px-1.5 py-0.5 font-display text-[10px] font-bold text-[#d8b468]">
                         {WIND_NAMES[p.seatIndex]}
                       </span>
                       <span className="font-display text-sm font-bold text-[#fff4de]">
                         {p.catConfig.name}
                       </span>
+                      {!!strips && <span className="rounded-sm bg-[#fff0c9] px-1.5 py-0.5 text-[11px] font-bold text-[#912e1c]">纸条 × {strips}</span>}
                       {p.isDealer && (
                         <span className="rounded border border-[#e0b85e]/70 bg-[#8d2720] px-1 py-0.5 text-[10px] font-bold leading-none text-[#fff2d2]">
                           庄

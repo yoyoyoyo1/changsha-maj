@@ -54,7 +54,6 @@ export interface CatColorPalette {
 }
 
 export interface CatConfig {
-  avatar?: string;
   name: string;
   breed: CatBreedId;
   pattern: CatPattern;
@@ -547,6 +546,8 @@ export interface PaipuRecord {
 }
 
 export interface ClientPlayerView {
+  /** 好友包厢本场净失分的局数，仅在房间内显示。 */
+  paperStripCount?: number;
   seatIndex: number;
   userId: string | null;
   username: string;
