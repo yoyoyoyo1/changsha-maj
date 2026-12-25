@@ -911,6 +911,31 @@ export const PaipuModal: React.FC<PaipuModalProps> = ({ backStyle = 'jade', onCl
                               </div>
                             </div>
 
+                            {/* AI 复盘教练整局总评 */}
+                            {review.coachSummary && (
+                              <div className="rounded-xl border border-[#7c5c2d]/80 bg-[#23170c] px-3.5 py-2.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="text-[11px] font-black tracking-wide text-[#f6d584]">
+                                    AI 复盘教练总评
+                                  </span>
+                                  {review.keyTurningStep !== undefined && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setFocusedReviewStep(review.keyTurningStep ?? null)
+                                      }
+                                      className="rounded-md border border-[#8f6731] bg-[#332110] px-2 py-0.5 text-[10px] font-bold text-[#fbd98b] hover:bg-[#442c15]"
+                                    >
+                                      定位最大转折 · 第{review.keyTurningStep}手
+                                    </button>
+                                  )}
+                                </div>
+                                <p className="mt-1.5 text-xs leading-relaxed text-[#f1e1c4]">
+                                  {review.coachSummary}
+                                </p>
+                              </div>
+                            )}
+
                             {/* 每巡局势期望分走势图 */}
                             <div className="rounded-xl border border-[#4a3322] bg-[#150d08] p-3">
                               <div className="mb-1.5 flex items-center justify-between text-[11px]">
@@ -1028,6 +1053,25 @@ export const PaipuModal: React.FC<PaipuModalProps> = ({ backStyle = 'jade', onCl
                                           >
                                             {rm.label}
                                           </span>
+                                          {d.coachTags?.map((tag) => (
+                                            <span
+                                              key={tag}
+                                              className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                                tag === '精准防守' || tag === '果断听牌' || tag === '副露精准'
+                                                  ? 'bg-[#163a2a] text-[#8ef5c6]'
+                                                  : tag === '关键胜负手'
+                                                    ? 'bg-[#3b2912] text-[#f8d780]'
+                                                    : 'bg-[#3d1b18] text-[#ffaaa0]'
+                                              }`}
+                                            >
+                                              {tag}
+                                            </span>
+                                          ))}
+                                          {d.qLoss !== undefined && d.qLoss >= 0.4 && d.rating !== 'match' && (
+                                            <span className="font-num rounded bg-[#331715] px-1.5 py-0.5 text-[10px] text-[#ff9f96]">
+                                              约亏 -{d.qLoss.toFixed(1)}分
+                                            </span>
+                                          )}
                                         </div>
 
                                         <div className="flex items-center gap-2 font-num text-[11px]">
@@ -1095,6 +1139,13 @@ export const PaipuModal: React.FC<PaipuModalProps> = ({ backStyle = 'jade', onCl
                                           ))}
                                         </div>
                                       </div>
+
+                                      {d.coachComment && (
+                                        <div className="mt-1.5 rounded-md border border-[#4a3520]/60 bg-[#1f150d]/90 px-2.5 py-1.5 text-[11px] leading-relaxed text-[#ead9ba]">
+                                          <span className="mr-1 font-bold text-[#f2cb73]">教练：</span>
+                                          {d.coachComment}
+                                        </div>
+                                      )}
                                     </div>
                                   );
                                 })

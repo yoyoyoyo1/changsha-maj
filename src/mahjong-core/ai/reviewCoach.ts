@@ -1,0 +1,374 @@
+import { ACTION_COUNT, ACTION_ID } from '../engine/RuleAdapter.ts';
+import type { PlayerView } from '../features/encoder.ts';
+import { tileLabel } from '../../shared/mahjongRules.ts';
+import type {
+  AIActionCandidate,
+  AIDecisionRating,
+  PaipuAIDecisionReview,
+} from '../../shared/types.ts';
+
+export interface ReviewCoachPrediction {
+  value: number;
+  actionQ?: Float32Array;
+  danger?: Float32Array;
+  meldPlan?: Float32Array;
+  oppTenpai?: Float32Array;
+  oppThreat?: Float32Array;
+  worldWeights?: Float32Array;
+  worldQ?: Float32Array;
+  searchGain?: number;
+  searchFlipProb?: number;
+  thinkBudget?: number;
+}
+
+export interface DecisionCoachResult {
+  qLoss?: number;
+  playerDanger?: number;
+  top1Danger?: number;
+  coachTags: string[];
+  coachComment: string;
+}
+
+export interface RoundCoachSummaryResult {
+  coachSummary: string;
+  keyTurningStep?: number;
+}
+
+const REL_NAMES = ['下家', '对家', '上家'] as const;
+
+function isDiscardId(id: number): boolean {
+  return id >= 0 && id < 54;
+}
+
+function isTingDiscardId(id: number): boolean {
+  return id >= ACTION_ID.ting && id < ACTION_ID.an_gang;
+}
+
+function isCallId(id: number): boolean {
+  return id >= ACTION_ID.chi_low && id <= ACTION_ID.peng;
+}
+
+function pct(prob: number): string {
+  return `${Math.round(Math.max(0, Math.min(1, prob)) * 100)}%`;
+}
+
+/** 找出最有威胁的一家对手（优先用 Gen 5.0 听牌/大胡威胁头，缺省回退公开副露/锁听启发）。 */
+function detectTopThreatOpponent(
+  view: PlayerView,
+  pred: ReviewCoachPrediction,
+): { name: string; tenpaiProb: number; isDahu: boolean } | null {
+  let best: { name: string; score: number; tenpaiProb: number; isDahu: boolean } | null = null;
+  for (let rel = 0; rel < 3; rel++) {
+    const opp = view.players[(view.seatIndex + rel + 1) % 4];
+    if (!opp) continue;
+    const tp = pred.oppTenpai?.[rel] ?? (opp.isKaiShaiLocked ? 0.98 : opp.melds.length >= 3 ? 0.65 : opp.melds.length === 2 ? 0.35 : 0);
+    const th = pred.oppThreat?.[rel] ?? 0;
+    const singleSuitMelds =
+      opp.melds.length >= 2 &&
+      new Set(opp.melds.flatMap((m) => m.tiles).map((t) => Math.floor(t / 9))).size === 1;
+    const isDahu = th >= 0.42 || singleSuitMelds;
+    const score = tp + (isDahu ? 0.25 : 0) + (opp.isKaiShaiLocked ? 0.3 : 0);
+    if (score >= 0.45 && (!best || score > best.score)) {
+      best = { name: REL_NAMES[rel], score, tenpaiProb: tp, isDahu };
+    }
+  }
+  return best ? { name: best.name, tenpaiProb: best.tenpaiProb, isDahu: best.isDahu } : null;
+}
+
+/** 读取 2-ply 副露计划头：预判执行某吃碰动作后下一步最可能切出的牌及其点炮风险。 */
+function inspectCallFollowup(
+  callActionId: number,
+  pred: ReviewCoachPrediction,
+): { tileName: string; danger: number } | null {
+  if (!isCallId(callActionId) || !pred.meldPlan || pred.meldPlan.length < 108) return null;
+  const slot = callActionId - ACTION_ID.chi_low;
+  const base = slot * 27;
+  let bestTile = -1;
+  let bestP = 0;
+  for (let t = 0; t < 27; t++) {
+    const p = pred.meldPlan[base + t];
+    if (p > bestP) {
+      bestP = p;
+      bestTile = t;
+    }
+  }
+  if (bestTile < 0 || bestP < 0.12) return null;
+  const danger = pred.danger && pred.danger.length >= 27 ? pred.danger[bestTile] : 0;
+  return { tileName: tileLabel(bestTile), danger };
+}
+
+/** 生成单手决策的「人话复盘教练」标签与点评，兼容 Gen 4.1 / Gen 5.0 / Gen 5.1 全部可用输出头。 */
+export function buildDecisionCoach(input: {
+  view: PlayerView;
+  pred: ReviewCoachPrediction;
+  playerActionId: number;
+  playerActionLabel: string;
+  top1: AIActionCandidate;
+  rating: AIDecisionRating;
+  logitGap: number;
+}): DecisionCoachResult {
+  const { view, pred, playerActionId, playerActionLabel, top1, rating, logitGap } = input;
+  const tags: string[] = [];
+  const reasons: string[] = [];
+
+  const q = pred.actionQ && pred.actionQ.length >= ACTION_COUNT ? pred.actionQ : undefined;
+  const rawQLoss = q ? q[top1.id] - q[playerActionId] : undefined;
+  const qLoss =
+    rawQLoss !== undefined && Number.isFinite(rawQLoss)
+      ? Number(Math.max(0, rawQLoss).toFixed(2))
+      : undefined;
+
+  const danger = pred.danger && pred.danger.length >= 27 ? pred.danger : undefined;
+  const playerDanger =
+    danger && isDiscardId(playerActionId) ? Number(danger[playerActionId % 27].toFixed(4)) : undefined;
+  const top1Danger =
+    danger && isDiscardId(top1.id) ? Number(danger[top1.id % 27].toFixed(4)) : undefined;
+
+  const threatOpp = detectTopThreatOpponent(view, pred);
+  const cvarOffset = 3 * ACTION_COUNT;
+  const hasWorldCvar = Boolean(pred.worldQ && pred.worldQ.length >= 4 * ACTION_COUNT);
+  const cvarGap = hasWorldCvar
+    ? pred.worldQ![cvarOffset + top1.id] - pred.worldQ![cvarOffset + playerActionId]
+    : 0;
+  const highRiskWorld = Boolean(
+    pred.worldWeights && pred.worldWeights.length >= 4 && pred.worldWeights[2] >= 0.32,
+  );
+  const isCriticalSplit = Boolean(
+    (pred.searchGain !== undefined && pred.searchGain >= 0.18) ||
+      (pred.thinkBudget !== undefined && pred.thinkBudget >= 0.45),
+  );
+
+  // 1) 硬失误：漏胡
+  if (view.legal_action_mask[ACTION_ID.hu] > 0.5 && playerActionId !== ACTION_ID.hu) {
+    tags.push('漏胡失误');
+    return {
+      qLoss,
+      playerDanger,
+      top1Danger,
+      coachTags: tags,
+      coachComment: '本手已经可以直接胡牌，放弃胡牌白白损失确定收益，建议有胡必胡。',
+    };
+  }
+
+  // 2) 与 AI 一选完全一致：给出简短正向肯定（点出精彩防守 / 听牌 / 果断副露）
+  if (rating === 'match') {
+    if (isCriticalSplit) tags.push('关键胜负手');
+    if (isDiscardId(playerActionId) && danger) {
+      let maxOtherDanger = 0;
+      for (const id of view.legalActionIds) {
+        if (isDiscardId(id) && id !== playerActionId) {
+          const d = danger[id % 27];
+          if (d > maxOtherDanger) maxOtherDanger = d;
+        }
+      }
+      if (maxOtherDanger >= 0.22 && (playerDanger ?? 0) <= maxOtherDanger - 0.12) {
+        tags.push('精准防守');
+        const oppHint = threatOpp ? `面对${threatOpp.name}${threatOpp.isDahu ? '大胡' : ''}听牌压力，` : '';
+        return {
+          qLoss: 0,
+          playerDanger,
+          top1Danger,
+          coachTags: tags.slice(0, 2),
+          coachComment: `${oppHint}果断切出更安全的「${playerActionLabel}」，成功避开高危炮牌（危险牌放铳率高达 ${pct(maxOtherDanger)}）。`,
+        };
+      }
+    }
+    if (isTingDiscardId(playerActionId)) {
+      tags.push('果断听牌');
+      return {
+        qLoss: 0,
+        playerDanger,
+        top1Danger,
+        coachTags: tags.slice(0, 2),
+        coachComment: `「${playerActionLabel}」与 AI 思路一致，先手听牌节奏漂亮。`,
+      };
+    }
+    if (isCallId(playerActionId)) {
+      const follow = inspectCallFollowup(playerActionId, pred);
+      tags.push('副露精准');
+      const followHint = follow ? `副露后顺手切 ${follow.tileName} 衔接顺畅。` : '提速与收益平衡得很好。';
+      return {
+        qLoss: 0,
+        playerDanger,
+        top1Danger,
+        coachTags: tags.slice(0, 2),
+        coachComment: `「${playerActionLabel}」抓机会很准，${followHint}`,
+      };
+    }
+    return {
+      qLoss: 0,
+      playerDanger,
+      top1Danger,
+      coachTags: tags.slice(0, 2),
+      coachComment: isCriticalSplit
+        ? `高难度关键分歧局，你的「${playerActionLabel}」与 AI 深度评估完全一致。`
+        : `思路与 AI 一致，稳步推进。`,
+    };
+  }
+
+  // 3) 分歧局面：按「放铳风险 -> 吃碰 2-ply -> 听牌/速度 -> 4 隐世界 CVaR -> 期望分差」组织人话点评
+  if (isCriticalSplit) tags.push('关键胜负手');
+
+  // 3a) 出牌点炮风险对比
+  if (
+    playerDanger !== undefined &&
+    top1Danger !== undefined &&
+    playerDanger >= 0.16 &&
+    playerDanger - top1Danger >= 0.08
+  ) {
+    tags.push('防炮提醒');
+    const oppPrefix = threatOpp
+      ? `${threatOpp.name}${threatOpp.isDahu ? '有大胡听牌威胁' : '大概率已听牌'}，`
+      : highRiskWorld
+        ? '场上已进入大胡高危局，'
+        : '';
+    reasons.push(
+      `${oppPrefix}你切「${playerActionLabel}」点炮风险偏高（约 ${pct(playerDanger)}），AI 更推荐切更安全的「${top1.label}」（约 ${pct(top1Danger)}）`,
+    );
+  } else if (
+    playerDanger !== undefined &&
+    top1Danger !== undefined &&
+    top1Danger - playerDanger >= 0.08 &&
+    rating !== 'good'
+  ) {
+    tags.push('偏于保守');
+    reasons.push(
+      `这手不必过度避险，AI 认为「${top1.label}」虽略带风险（约 ${pct(top1Danger)}）但牌效与和牌收益明显更高`,
+    );
+  }
+
+  // 3b) 吃碰 vs 过（带 2-ply 下一打风险透视）
+  if (isCallId(playerActionId) && top1.id === ACTION_ID.pass) {
+    tags.push('吃碰后患');
+    const follow = inspectCallFollowup(playerActionId, pred);
+    if (follow && follow.danger >= 0.15) {
+      reasons.push(
+        `强行「${playerActionLabel}」后下一步大概率被迫切 ${follow.tileName}（点炮率约 ${pct(follow.danger)}），容易进退两难，AI 建议先「过」`,
+      );
+    } else {
+      reasons.push(
+        `此时「${playerActionLabel}」会破坏手牌弹性或门清大胡潜力，AI 倾向先「过」保留更好路线`,
+      );
+    }
+  } else if (playerActionId === ACTION_ID.pass && isCallId(top1.id)) {
+    tags.push('错失副露');
+    const follow = inspectCallFollowup(top1.id, pred);
+    const followTip =
+      follow && follow.danger < 0.12 ? `，副露后顺手切 ${follow.tileName} 也较安全` : '';
+    reasons.push(`AI 更推荐果断「${top1.label}」抢听提速${followTip}`);
+  }
+
+  // 3c) 错失先手听牌
+  if (isTingDiscardId(top1.id) && !isTingDiscardId(playerActionId)) {
+    tags.push('错失听牌');
+    reasons.push(`「${top1.label}」可直接先手听牌，拖慢节奏会丧失先机`);
+  }
+
+  // 3d) Gen 5.0/5.1 隐世界 CVaR 极端下尾风控
+  if (cvarGap >= 1.2 && !tags.includes('防炮提醒')) {
+    tags.push('下尾风险');
+    reasons.push('在最坏防守情景（防大胡点炮）下，你的走法抗风险能力明显弱于 AI 推荐');
+  }
+
+  // 3e) 量化收益差兜底说明
+  if (qLoss !== undefined && qLoss >= 0.45) {
+    reasons.push(`综合预期净分少赚约 ${qLoss.toFixed(1)} 分`);
+  } else if (reasons.length === 0) {
+    if (rating === 'good') {
+      reasons.push(
+        `「${playerActionLabel}」也是合理路线，与 AI 首选「${top1.label}」差距很小，属于风格取舍`,
+      );
+    } else if (logitGap >= 2.5) {
+      reasons.push(
+        `相比「${playerActionLabel}」，AI 强烈偏向「${top1.label}」，牌效与进张衔接明显更优`,
+      );
+    } else {
+      reasons.push(`AI 更看好「${top1.label}」的后续牌效与听牌质量`);
+    }
+  }
+
+  return {
+    qLoss,
+    playerDanger,
+    top1Danger,
+    coachTags: tags.slice(0, 3),
+    coachComment: `${reasons.join('；')}。`,
+  };
+}
+
+/** 汇总整局复盘教练总评，直接点出整体水准、最大转折手与最该优先改进的习惯。 */
+export function buildRoundCoachSummary(decisions: readonly PaipuAIDecisionReview[]): RoundCoachSummaryResult {
+  if (decisions.length === 0) {
+    return { coachSummary: '本局无自由决策可复盘。' };
+  }
+
+  const total = decisions.length;
+  const matches = decisions.filter((d) => d.rating === 'match').length;
+  const blunders = decisions.filter((d) => d.rating === 'blunder');
+  const inaccuracies = decisions.filter((d) => d.rating === 'inaccuracy');
+  const agreePct = Math.round((matches / total) * 100);
+
+  // 找最值得复盘的最大转折手（优先看恶手/疑问手里 qLoss 或 logitGap 最大的那手）
+  const mistakePool = [...blunders, ...inaccuracies];
+  let worst: PaipuAIDecisionReview | undefined;
+  let worstScore = -1;
+  for (const d of mistakePool) {
+    const sc = (d.qLoss ?? 0) * 1.4 + d.logitGap + (d.rating === 'blunder' ? 3.0 : 0);
+    if (sc > worstScore) {
+      worstScore = sc;
+      worst = d;
+    }
+  }
+
+  const parts: string[] = [];
+  if (blunders.length === 0 && inaccuracies.length === 0) {
+    parts.push(`本局发挥堪称教科书，${total} 手自由决策零恶手、零疑问手（AI 一选一致率 ${agreePct}%）。`);
+  } else if (blunders.length === 0) {
+    parts.push(
+      `本局整体稳健（一致率 ${agreePct}%），零恶手，仅 ${inaccuracies.length} 处细节疑问手可进一步打磨。`,
+    );
+  } else {
+    parts.push(
+      `本局一致率 ${agreePct}%，出现 ${blunders.length} 手明显恶手与 ${inaccuracies.length} 手疑问手。`,
+    );
+  }
+
+  if (worst) {
+    const lossText =
+      worst.qLoss !== undefined && worst.qLoss >= 0.4
+        ? `（预期少赚约 ${worst.qLoss.toFixed(1)} 分）`
+        : '';
+    parts.push(
+      `最大转折在第 ${worst.step} 手：你选「${worst.playerActionLabel}」，AI 更推荐「${worst.top1.label}」${lossText}。`,
+    );
+  }
+
+  // 统计最常出现的失误主题给出一条聚焦建议
+  const tagCounts = new Map<string, number>();
+  for (const d of mistakePool) {
+    for (const tag of d.coachTags ?? []) {
+      if (tag === '关键胜负手') continue;
+      tagCounts.set(tag, (tagCounts.get(tag) ?? 0) + 1);
+    }
+  }
+  let topTag = '';
+  let topCnt = 0;
+  for (const [t, c] of tagCounts.entries()) {
+    if (c > topCnt) {
+      topTag = t;
+      topCnt = c;
+    }
+  }
+  if (topTag === '防炮提醒' || topTag === '下尾风险') {
+    parts.push('复盘重点：中后盘对手显露听牌/大胡迹象时，多留意生张点炮率，果断切安全张兜底。');
+  } else if (topTag === '吃碰后患') {
+    parts.push('复盘重点：吃碰前先想好下一手切哪张，避免副露后被迫拆安全牌送炮。');
+  } else if (topTag === '错失副露' || topTag === '错失听牌') {
+    parts.push('复盘重点：好型机会该吃碰/听牌时可以更果断，抢占先手速度。');
+  }
+
+  return {
+    coachSummary: parts.join(' '),
+    keyTurningStep: worst?.step,
+  };
+}

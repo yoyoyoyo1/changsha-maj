@@ -496,6 +496,16 @@ export interface PaipuAIDecisionReview {
   valueDelta: number;
   logitGap: number;
   rating: AIDecisionRating;
+  /** 相比 AI 一选的动作期望分差（正数表示少赚/多亏的真实分数，需模型提供 action_q）。 */
+  qLoss?: number;
+  /** 玩家所打牌的点炮风险估计（0~1，仅出牌阶段有值）。 */
+  playerDanger?: number;
+  /** AI 一选所打牌的点炮风险估计（0~1，仅出牌阶段有值）。 */
+  top1Danger?: number;
+  /** 人话复盘教练标签（如「防炮提醒」「吃碰后患」「错失听牌」「精准防守」「关键胜负手」）。 */
+  coachTags?: string[];
+  /** 人话复盘教练单步点评。 */
+  coachComment?: string;
 }
 
 export interface PaipuAIReview {
@@ -508,6 +518,10 @@ export interface PaipuAIReview {
   blunderCount: number;
   inaccuracyCount: number;
   goodCount: number;
+  /** 整局人话复盘教练总评。 */
+  coachSummary?: string;
+  /** 本局最值得复盘的最大转折手编号（对应 decisions[i].step）。 */
+  keyTurningStep?: number;
   decisions: PaipuAIDecisionReview[];
 }
 

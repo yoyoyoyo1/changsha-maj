@@ -14,6 +14,10 @@ import {
   runMonteCarloSearch,
 } from '../src/mahjong-core/ai/monteCarlo.ts';
 import {
+  buildDecisionCoach,
+  buildRoundCoachSummary,
+} from '../src/mahjong-core/ai/reviewCoach.ts';
+import {
   loadNodePolicy,
   loadOrBuildSuitTable,
   resolveModelFiles,
@@ -80,14 +84,14 @@ export interface GameAIStatus {
 
 /** 单模型架构：优先加载 Gen 5.1 元认知旗舰、Gen 5.0 旗舰，未落盘时无缝回退 Gen 4.1 与 gen3.5。 */
 const DEFAULT_MODEL_CANDIDATES = ['models/gen51', 'models/gen5', 'models/gen4', 'models/gen3.5'] as const;
-/** 蒙特卡洛推演用的轻量级神经网对手（优先 gen2.4，71 万参数近 Gen 4 牌力，替代弱规则 gen0）。 */
-const FAST_ROLLOUT_OPPONENT_CANDIDATES = ['models/gen2.4', 'models/gen1.5', 'models/gen1'] as const;
+/** 蒙特卡洛推演用的轻量级神经网对手（优先 Gen 5.1 蒸馏的 gen2.5，未落盘时无缝回退 gen2.4 / gen1.5 / gen1）。 */
+const FAST_ROLLOUT_OPPONENT_CANDIDATES = ['models/gen2.5', 'models/gen2.4', 'models/gen1.5', 'models/gen1'] as const;
 const ADVICE_TEMPERATURE = 1.6;
 
 let fastOpponentPromise: Promise<GameAIPolicy | null> | null = null;
 let fastOpponentPolicy: GameAIPolicy | null = null;
 
-/** 懒加载并复用轻量级神经网对手（优先 models/gen2.4）供在线 MC 推演，未就绪或显式关闭时回退 gen0。 */
+/** 懒加载并复用轻量级神经网对手（优先 models/gen2.5，回退 models/gen2.4）供在线 MC 推演，未就绪或显式关闭时回退 gen0。 */
 export async function loadFastSearchOpponentPolicy(table?: SuitTable): Promise<GameAIPolicy | null> {
   const oppMode = (process.env.MAHJONG_MC_OPP_MODE ?? 'nn').trim().toLowerCase();
   if (oppMode === 'gen0' || oppMode === 'rule' || oppMode === 'off' || oppMode === 'disabled') {
@@ -474,12 +478,23 @@ export async function analyzeRoundDecisions(
         ? view.turnPhase
         : 'discard';
 
+    const playerActionLabel = formatActionLabel(playerActionId, playerAction, offered);
+    const coach = buildDecisionCoach({
+      view,
+      pred,
+      playerActionId,
+      playerActionLabel,
+      top1,
+      rating,
+      logitGap,
+    });
+
     decisions.push({
       step: decisions.length + 1,
       turnPhase: phase,
       wallRemaining: view.wallRemaining,
       playerActionId,
-      playerActionLabel: formatActionLabel(playerActionId, playerAction, offered),
+      playerActionLabel,
       playerTile: 'tile' in playerAction ? playerAction.tile : offered,
       playerProb,
       top1,
@@ -488,10 +503,16 @@ export async function analyzeRoundDecisions(
       valueDelta,
       logitGap,
       rating,
+      qLoss: coach.qLoss,
+      playerDanger: coach.playerDanger,
+      top1Danger: coach.top1Danger,
+      coachTags: coach.coachTags.length > 0 ? coach.coachTags : undefined,
+      coachComment: coach.coachComment,
     });
   }
 
   if (decisions.length === 0) return null;
+  const { coachSummary, keyTurningStep } = buildRoundCoachSummary(decisions);
   return {
     modelName: policy.name,
     totalDecisions: decisions.length,
@@ -502,6 +523,8 @@ export async function analyzeRoundDecisions(
     blunderCount,
     inaccuracyCount,
     goodCount,
+    coachSummary,
+    keyTurningStep,
     decisions,
   };
 }
@@ -531,6 +554,7 @@ export function wrapNodePolicy(handle: NodePolicyHandle, name?: string): GameAIP
     else if (lower.includes('gen5')) inferredName = 'v5-gen5.0-flagship';
     else if (lower.includes('gen4')) inferredName = isV4 ? 'v4-gen4-ppo' : 'v3-gen4-ppo';
     else if (lower.includes('gen3.5')) inferredName = 'v3-gen3.5-ppo';
+    else if (lower.includes('gen2.5')) inferredName = 'v4-gen2.5-distill';
     else if (lower.includes('gen2.4')) inferredName = 'v4-gen2.4-distill';
     else if (lower.includes('gen1.5')) inferredName = 'v4-gen1.5-distill';
     else if (lower.includes('gen3.4') || lower.includes('gen3.8')) inferredName = 'v3-gen3.4-ppo';
