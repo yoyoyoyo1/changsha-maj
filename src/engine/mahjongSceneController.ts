@@ -183,7 +183,6 @@ export class MahjongSceneController {
   private flyingTiles: FlyingTileAnim[] = [];
 
   private titleOverview = false;
-  private titleCat?: CatConfig;
   private backgroundCovered = false;
   private mode: 'title' | 'game' = 'title';
   private cameraPreset: CameraPreset = 'classic';
@@ -517,11 +516,11 @@ export class MahjongSceneController {
     const demoBreeds: CatConfig[] = [
       createDefaultCatConfig('maine_coon', '缅因大掌柜'),
       createDefaultCatConfig('ragdoll', '花花掌柜'),
-      this.titleCat ?? createDefaultCatConfig('siamese', '暹罗墨墨'),
+      createDefaultCatConfig('siamese', '暹罗墨墨'),
       createDefaultCatConfig('american_shorthair', '黑猫警长'),
     ];
     for (let i = 0; i < 4; i++) {
-      this.ensureSeatRig(i, demoBreeds[i]);
+      this.ensureSeatRig(i, demoBreeds[i]).setPaperStrips(0);
     }
   }
 
@@ -534,7 +533,6 @@ export class MahjongSceneController {
   private ensureSeatRig(localSeat: number, config: CatConfig): CatRig {
     const fp = this.configFingerprint(config);
     if (this.seatRigs[localSeat] && this.seatRigFingerprints[localSeat] === fp) {
-      this.seatRigs[localSeat]!.setAvatar(config.avatar);
       this.seatRigs[localSeat]!.config = config;
       return this.seatRigs[localSeat]!;
     }
@@ -632,12 +630,6 @@ export class MahjongSceneController {
         this.choreographer.startTaunt(`seat:${localSeat}`, 'cheer_confetti', rig.root.position);
       }
     }
-  }
-
-  setTitleCat(config?: CatConfig): void {
-    // 保留无贴纸时的原大厅阵容，上传后在远端正面座位展示自己的猫。
-    this.titleCat = config?.avatar ? config : undefined;
-    if (this.mode === 'title') this.setupTitleDisplayCats();
   }
 
   setBackgroundCovered(covered: boolean): void {
@@ -780,6 +772,7 @@ export class MahjongSceneController {
       const p = state.players[s];
       const localSeat = toLocal(s);
       const rig = this.ensureSeatRig(localSeat, p.catConfig);
+      rig.setPaperStrips(p.paperStripCount ?? 0);
       rig.hitProxy.userData.serverSeat = s;
       rig.hitProxy.userData.localSeat = localSeat;
     }
@@ -942,7 +935,6 @@ export class MahjongSceneController {
         existing.rig = rig;
         existing.fingerprint = fp;
       } else {
-        existing.rig.setAvatar(sp.catConfig.avatar);
         existing.rig.config = sp.catConfig;
       }
       if (sp.jumping && existing.jumpY <= 0.01 && sp.id !== this.myUserId) {

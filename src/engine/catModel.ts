@@ -1,5 +1,5 @@
 import * as THREE from 'three/webgpu';
-import { createAvatarSticker } from './avatarSticker';
+import { createPaperStrips } from './paperStrips';
 import { paintTabbyWhite } from './tabbyWhite';
 import { getBreedSpec, isTabbyWhite, resolveCatAppearance } from '../shared/catBreeds';
 import { compactStaticChildren } from './geometryBatch';
@@ -14,10 +14,10 @@ export interface CatPaintSurface {
 }
 
 export interface CatRig {
+  setPaperStrips: (count: number) => void;
   root: THREE.Group;
   bodyPivot: THREE.Group;
   headGroup: THREE.Group;
-  setAvatar: (avatar?: string | HTMLCanvasElement) => void;
   torsoGroup: THREE.Group;
   /** 胸椎：弓背/伏低/前探（静止为 0），衣身随之蒙皮弯曲 */
   chest: THREE.Bone;
@@ -707,19 +707,16 @@ export function buildCatRig(config: CatConfig): CatRig {
   headGroup.add(headMesh);
   paintTargets.push({ mesh: headMesh, part: 'head' });
 
-  // 将五官、胡须与眼镜独立合批，切换整脸头像时一并隐藏。
-  const features = new THREE.Group();
-  headGroup.add(features);
   const { geometry: eyeGeometry, blink, upperLid } = createEyes(head);
   const eyes = new THREE.Mesh(trackGeo(eyeGeometry), eyesMat);
-  features.add(eyes);
+  headGroup.add(eyes);
 
   const pointOnFace = (x: number, y: number, offset = 0.003) =>
     new THREE.Vector3(x, y, surfaceZ(x, y) + offset);
   const line = (points: THREE.Vector3[], radius: number, material: THREE.Material = darkLineMat) => {
     const curve = new THREE.CatmullRomCurve3(points);
     const geo = trackGeo(new THREE.TubeGeometry(curve, 12, radius, 6));
-    features.add(new THREE.Mesh(geo, material));
+    headGroup.add(new THREE.Mesh(geo, material));
     return geo;
   };
 
@@ -735,17 +732,17 @@ export function buildCatRig(config: CatConfig): CatRig {
   noseGeo.computeVertexNormals();
   const nose = new THREE.Mesh(noseGeo, noseMat);
   nose.position.copy(pointOnFace(0, noseY, 0.008));
-  features.add(nose);
+  headGroup.add(nose);
   const mouthY = -headRy * 0.325;
   line([pointOnFace(0, noseY), pointOnFace(0, noseY - 0.024), pointOnFace(0, mouthY)], 0.0028);
 
   const mouth = createMouth(head, tabbyWhite);
   const lips = new THREE.Mesh(trackGeo(mouth.geometry), trackMat(new THREE.MeshBasicMaterial({ vertexColors: true })));
-  features.add(lips);
+  headGroup.add(lips);
   // 生气的脸：眉心上方两道往下压的怒眉、张嘴时露出的两颗獠牙。平时隐藏。
   const angerFace = new THREE.Group();
   angerFace.visible = false;
-  features.add(angerFace);
+  headGroup.add(angerFace);
   const faceTube = (points: THREE.Vector3[], radius: number, material: THREE.Material) => {
     const geo = trackGeo(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(points), 16, radius, 6));
     const mesh = new THREE.Mesh(geo, material);
@@ -775,7 +772,6 @@ export function buildCatRig(config: CatConfig): CatRig {
     fangs.push(fang);
   }
   const express = (closed: number, smile = 0, openMouth = 0, anger = 0) => {
-    if (!features.visible) return;
     // 撇嘴会让外眼角耷下显得委屈，生气时眼睛不跟着撇
     const eyeCurve = smile < 0 ? smile * (1 - anger) : smile;
     blink(THREE.MathUtils.clamp(closed, -0.12, 1), eyeCurve, anger);
@@ -802,7 +798,7 @@ export function buildCatRig(config: CatConfig): CatRig {
     nostril.position.copy(nose.position).add(new THREE.Vector3(side * 0.016, 0.0005, 0.013));
     nostril.scale.set(2.3, 1.15, 0.75);
     nostril.rotation.z = side * 0.32;
-    features.add(nostril);
+    headGroup.add(nostril);
     if (m.hairless) continue;
     for (let w = -1; w <= 1; w++) {
       const wx = side * (0.098 + 0.006 * w);
@@ -810,7 +806,7 @@ export function buildCatRig(config: CatConfig): CatRig {
       for (let i = 0; i < 2; i++) {
         const dot = new THREE.Mesh(follicleGeo, tabbyWhite ? darkLineMat : whiskerMat);
         dot.position.copy(pointOnFace(wx - side * i * 0.014, wy + i * 0.005, 0.001));
-        features.add(dot);
+        headGroup.add(dot);
       }
       const start = pointOnFace(wx, wy);
       const whisker = line([
@@ -833,6 +829,7 @@ export function buildCatRig(config: CatConfig): CatRig {
   }
 
   // 镜桥和镜腿跟随每个品种的眼距、鼻梁高度。
+  let glassesDepth: ((x: number) => number) | undefined;
   if (!config.isWhiteMold && (spec.hasGlasses || spec.id === 'siamese')) {
     const glassesMat = trackMat(
       new THREE.MeshStandardMaterial({ color: 0xe2bb62, roughness: 0.26, metalness: 0.84 }),
@@ -843,6 +840,16 @@ export function buildCatRig(config: CatConfig): CatRig {
     const tilt = 0.42;
     const bridgeX = eyeOffsetX - lensRadius * Math.cos(tilt);
     const bridgeZ = glassZ + lensRadius * Math.sin(tilt);
+    const rimX = eyeOffsetX + lensRadius * Math.cos(tilt);
+    const rimZ = glassZ - lensRadius * Math.sin(tilt);
+    const templeX = headRx * 0.83;
+    const templeZ = 0.208;
+    glassesDepth = (x) => {
+      const ax = Math.abs(x);
+      if (ax <= bridgeX) return bridgeZ + 0.012;
+      if (ax <= rimX) return glassZ - (ax - eyeOffsetX) * Math.tan(tilt);
+      return THREE.MathUtils.lerp(rimZ, templeZ, (ax - rimX) / (templeX - rimX));
+    };
     line([
       new THREE.Vector3(-bridgeX, eyeOffsetY, bridgeZ),
       new THREE.Vector3(0, eyeOffsetY + 0.016, bridgeZ + 0.012),
@@ -852,10 +859,10 @@ export function buildCatRig(config: CatConfig): CatRig {
       const rim = new THREE.Mesh(frame, glassesMat);
       rim.position.set(side * eyeOffsetX, eyeOffsetY, glassZ);
       rim.rotation.y = side * tilt;
-      features.add(rim);
+      headGroup.add(rim);
       line([
-        new THREE.Vector3(side * (eyeOffsetX + lensRadius * Math.cos(tilt)), eyeOffsetY, glassZ - lensRadius * Math.sin(tilt)),
-        new THREE.Vector3(side * headRx * 0.83, eyeOffsetY + 0.008, 0.208),
+        new THREE.Vector3(side * rimX, eyeOffsetY, rimZ),
+        new THREE.Vector3(side * templeX, eyeOffsetY + 0.008, templeZ),
         new THREE.Vector3(side * headRx * 0.99, eyeOffsetY + 0.018, 0.08),
         new THREE.Vector3(side * headRx * 0.94, eyeOffsetY + 0.032, -0.01),
       ], 0.0045, glassesMat);
@@ -997,13 +1004,14 @@ export function buildCatRig(config: CatConfig): CatRig {
   root.add(hitProxy);
 
   // 在保持各骨骼节点与涂装目标网格完整独立的前提下，合并同节点内部静止小部件以大幅降低 Draw Calls
-  compactStaticChildren(features, trackGeo, new Set<THREE.Object3D>([eyes, lips, angerFace]));
   compactStaticChildren(
     headGroup,
     trackGeo,
     new Set<THREE.Object3D>([
       headMesh,
-      features,
+      eyes,
+      lips,
+      angerFace,
       leftEar,
       rightEar,
       cheekPawPrint,
@@ -1028,11 +1036,9 @@ export function buildCatRig(config: CatConfig): CatRig {
   compactStaticChildren(angerMark, trackGeo);
   compactStaticChildren(heartMark, trackGeo);
 
-  const setAvatar = createAvatarSticker(headMesh, features);
-  setAvatar(config.avatar);
   return {
+    setPaperStrips: createPaperStrips(headGroup, head, { geometries, materials, textures }, glassesDepth),
     root,
-    setAvatar,
     bodyPivot,
     headGroup,
     torsoGroup,
@@ -1072,7 +1078,6 @@ export function buildCatRig(config: CatConfig): CatRig {
 }
 
 export function disposeCatRig(rig: CatRig): void {
-  rig.setAvatar(undefined);
   rig.disposables.geometries.forEach((g) => g.dispose());
   rig.disposables.materials.forEach((m) => m.dispose());
   rig.disposables.textures.forEach((t) => t.dispose());

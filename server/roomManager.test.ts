@@ -517,11 +517,15 @@ test('打完开局设定的局数后自动生成终局总账（排名/输赢/战
   room.settings.totalRounds = 4;
   room.roundNumber = 0;
 
+  const strips = (id: string) => manager.buildSnapshotForUser(room, id).players.map(p => p.paperStripCount);
+  const expected = [[0, 0, 0, 0], [0, 1, 1, 1], [1, 1, 2, 2], [2, 1, 2, 2], [2, 1, 2, 2]];
+
   // 连续打完 4 局：前 3 局不触发终局总账，第 4 局自动生成 matchSummary
   for (let r = 1; r <= 4; r++) {
     room.phase = 'round_end';
     manager.requestStartMatch(code, host.id);
     assert.equal(room.roundNumber, r);
+    assert.deepEqual(strips(host.id), expected[r - 1]);
     // 消除随机发牌自带的起手胡与天胡干扰，保证四局剧本确定可验证
     if (room.turnPhase === 'qishou') {
       room.qishouQueue = [];
@@ -593,6 +597,9 @@ test('打完开局设定的局数后自动生成终局总账（排名/输赢/战
       assert.equal(p0.dianPaoCount, 1);
       assert.equal(summary.players.reduce((sum, p) => sum + p.netDelta, 0), 0);
     }
+    assert.deepEqual(strips(host.id), expected[r]);
+    assert.deepEqual(strips('test-2'), expected[r]);
+    assert.deepEqual(strips('viewer'), expected[r]);
   }
 
   // 点击「再来一场」后局数、局初基准分和总榜历史重置
@@ -601,6 +608,21 @@ test('打完开局设定的局数后自动生成终局总账（排名/输赢/战
   assert.deepEqual(room.roundStartScores, [100, 100, 100, 100]);
   assert.deepEqual(room.matchStartScores, [100, 100, 100, 100]);
   assert.equal(room.matchRoundHistory.length, 0);
+  assert.deepEqual(strips(host.id), expected[0]);
+});
+
+test('单人和纯 AI 局不贴纸条', t => {
+  const { manager, code, room, view } = fixture(t);
+  room.currentTurnSeat = 0;
+  room.seats[0].hand = [...ready];
+  room.seats[0].drawnTile = 15;
+  manager.handlePlayerSelfAction(code, host.id, 'hu');
+  assert.equal(view(0).players[1].paperStripCount, 1);
+  room.isSinglePlayer = true;
+  assert.ok(view(0).players.every(p => p.paperStripCount === undefined));
+  room.isSinglePlayer = false;
+  room.isWatchAIOnly = true;
+  assert.ok(view(0).players.every(p => p.paperStripCount === undefined));
 });
 
 test('每局结束自动为真人玩家保存完整牌谱（含起手牌、终局快照与行牌流水）', t => {

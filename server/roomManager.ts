@@ -3376,6 +3376,9 @@ export class RoomManager {
         isManaged: s.isManaged,
         catConfig: s.catConfig,
         score: s.score,
+        // 从已经结算的局次计算，补发快照、断线重连或切换观战座位都不会重复贴。
+        paperStripCount: room.isSinglePlayer || room.isWatchAIOnly ? undefined :
+          room.matchRoundHistory.reduce((n, round) => n + Number(round.scoreDeltas[s.seatIndex] < 0), 0),
         handCount: s.hand.length + (s.drawnTile !== null ? 1 : 0),
         hand: reveal ? [...s.hand] : null,
         drawnTile: reveal ? s.drawnTile : null,

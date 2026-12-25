@@ -164,14 +164,9 @@ export class CatWorkshopScene {
     return `${c.breed}|${c.pattern}|${c.blush}|${c.isWhiteMold}|${JSON.stringify(c.colors)}`;
   }
 
-  previewAvatar(canvas: HTMLCanvasElement | null): void {
-    this.catRig?.setAvatar(canvas ?? this.catRig.config.avatar);
-  }
-
   setCatConfig(config: CatConfig): void {
     const baseFp = this.getBaseFingerprint(config);
     if (this.catRig && this.catBaseFingerprint === baseFp) {
-      this.catRig.setAvatar(config.avatar);
       const nextCount = config.paintStrokes.length;
       const nextLast = nextCount > 0 ? config.paintStrokes[nextCount - 1] : null;
       if (nextCount === this.appliedStrokeCount + 1 && nextLast) {

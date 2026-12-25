@@ -2,7 +2,7 @@
   "entities": {
     "UserProfileDoc": {
       "title": "UserProfileDoc",
-      "description": "Cloud-persisted player profile containing display name, 3D cat customization, and Changsha Mahjong career stats. Owner-isolated. The optional avatar is shared with other players in game.",
+      "description": "Cloud-persisted player profile containing display name, 3D cat customization, and Changsha Mahjong career stats. Strictly PII-free and owner-isolated.",
       "type": "object",
       "properties": {
         "uid": {
@@ -20,7 +20,7 @@
         },
         "catConfig": {
           "type": "object",
-          "description": "3D cat breed, colors, pattern, blush, white-mold flag, bounded paint strokes (max 40) and an optional square JPEG avatar up to 256x256 (data URL up to 8192 characters)."
+          "description": "3D cat breed, colors, pattern, blush, white-mold flag, and bounded paint strokes (max 40)."
         },
         "stats": {
           "type": "object",

@@ -450,7 +450,7 @@ const SeatNameplate: React.FC<{
       }`}
     >
       <div className="relative shrink-0 max-sm:scale-90 [@media(max-height:520px)]:scale-90">
-        <CatAvatar cat={player.catConfig} size={compact ? 26 : 30} highlight={isActiveTurn} />
+        <CatAvatar cat={player.catConfig} paperStripCount={player.paperStripCount} size={compact ? 26 : 30} highlight={isActiveTurn} />
         {isActiveTurn && (
           <SeatCountdownRing
             deadline={turnDeadline}
@@ -1332,7 +1332,7 @@ export const GameHud: React.FC<GameHudProps> = ({
               role="status"
               className="th-panel th-animate-callout pointer-events-none flex max-w-full flex-wrap items-center justify-center gap-3 rounded-xl px-3.5 py-2"
             >
-              <CatAvatar cat={room.players[discard.seat].catConfig} size={32} />
+              <CatAvatar cat={room.players[discard.seat].catConfig} paperStripCount={room.players[discard.seat].paperStripCount} size={32} />
               <div className="text-xs leading-snug">
                 <div className="font-bold text-[#e6c474]">{room.players[discard.seat].catConfig.name}</div>
                 <div className="font-semibold text-[#fff5e2]">
@@ -1380,6 +1380,7 @@ export const GameHud: React.FC<GameHudProps> = ({
               {room.players[room.lastAnim.seat] && (
                 <CatAvatar
                   cat={room.players[room.lastAnim.seat].catConfig}
+                  paperStripCount={room.players[room.lastAnim.seat].paperStripCount}
                   size={room.lastAnim.dice ? 32 : 24}
                   highlight={Boolean(room.lastAnim.dice)}
                 />
