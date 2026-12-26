@@ -1,7 +1,7 @@
 import { ACTION_COUNT, ACTION_ID, ACTION_SPACE_VERSION, decodeAction, type Action } from '../engine/RuleAdapter.ts';
 import {
-  CHANNELS, CHANNELS_V2, CHANNELS_V3, CHANNELS_V4, CHANNELS_V5,
-  FEATURE_VERSION, FEATURE_VERSION_V2, FEATURE_VERSION_V3, FEATURE_VERSION_V4, FEATURE_VERSION_V5,
+  CHANNELS, CHANNELS_V2, CHANNELS_V3, CHANNELS_V4, CHANNELS_V5, CHANNELS_V6,
+  FEATURE_VERSION, FEATURE_VERSION_V2, FEATURE_VERSION_V3, FEATURE_VERSION_V4, FEATURE_VERSION_V5, FEATURE_VERSION_V6,
   SEQ_DIM_V5, SEQ_LEN_V5,
   encodeBatch, type PlayerView,
 } from '../features/encoder.ts';
@@ -84,7 +84,8 @@ export async function loadPolicy<T extends Tensor>(
     (info.featureVersion === FEATURE_VERSION_V2 && info.channels === CHANNELS_V2) ||
     (info.featureVersion === FEATURE_VERSION_V3 && info.channels === CHANNELS_V3) ||
     (info.featureVersion === FEATURE_VERSION_V4 && info.channels === CHANNELS_V4) ||
-    (info.featureVersion === FEATURE_VERSION_V5 && info.channels === CHANNELS_V5);
+    (info.featureVersion === FEATURE_VERSION_V5 && info.channels === CHANNELS_V5) ||
+    (info.featureVersion === FEATURE_VERSION_V6 && info.channels === CHANNELS_V6);
   if (info.smoke !== false || !validFeature || info.actionVersion !== ACTION_SPACE_VERSION ||
       info.tiles !== 27 || info.actionCount !== ACTION_COUNT || info.embeddingSize !== 128 ||
       Object.entries(ACTION_ID).some(([name, id]) => info.actionIds?.[name] !== id)) {
@@ -113,11 +114,13 @@ export async function loadPolicy<T extends Tensor>(
       const logits = checked(outputs.logits, batch, ACTION_COUNT);
       const values = checked(outputs.value, batch, 1);
       const vectors = checked(outputs.embedding, batch, 128);
-      // Gen 4.1 / Gen 5.0 / Gen 5.1 要求完整辅助头；旧版模型按存在即强校验。
+      // Gen 4.1 / Gen 4.2 / Gen 5.0 / Gen 5.1 要求完整辅助头；旧版模型按存在即强校验。
+      const isGen42 = info.arch === 'gen42';
       const isGen51 = info.arch === 'gen51';
       const isGen5 = info.arch === 'gen5' || isGen51;
-      const checkAux = (info.arch === 'gen41' || isGen5) ? checked : checkedOptional;
-      const checkGen5 = isGen5 ? checked : checkedOptional;
+      const checkAux = (info.arch === 'gen41' || isGen42 || isGen5) ? checked : checkedOptional;
+      const checkTenpai = (isGen42 || isGen5) ? checked : checkedOptional;
+      const checkWorlds = isGen5 ? checked : checkedOptional;
       const checkGen51 = isGen51 ? checked : checkedOptional;
       const actionQ = checkAux(outputs.action_q, batch, ACTION_COUNT);
       const danger = checkAux(outputs.danger, batch, 27);
@@ -125,10 +128,10 @@ export async function loadPolicy<T extends Tensor>(
       const meldPlan = checkAux(outputs.meld_plan, batch, 108);
       const handEstimate = checkAux(outputs.hand_estimate, batch, 81);
       const waitEstimate = checkAux(outputs.wait_estimate, batch, 81);
-      const oppTenpai = checkGen5(outputs.opp_tenpai, batch, 3);
-      const oppThreat = checkGen5(outputs.opp_threat, batch, 3);
-      const worldWeights = checkGen5(outputs.world_weights, batch, 4);
-      const worldQ = checkGen5(outputs.world_q, batch, 684);
+      const oppTenpai = checkTenpai(outputs.opp_tenpai, batch, 3);
+      const oppThreat = checkTenpai(outputs.opp_threat, batch, 3);
+      const worldWeights = checkWorlds(outputs.world_weights, batch, 4);
+      const worldQ = checkWorlds(outputs.world_q, batch, 684);
       const searchGain = checkGen51(outputs.search_gain, batch, 1);
       const searchFlipProb = checkGen51(outputs.search_flip_prob, batch, 1);
       const thinkBudget = checkGen51(outputs.think_budget, batch, 1);

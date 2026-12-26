@@ -21,13 +21,14 @@ CHANNELS_V2 = 80
 CHANNELS_V3 = 92
 CHANNELS_V4 = 108
 CHANNELS_V5 = 136
+CHANNELS_V6 = 164
 SEQ_LEN_V5 = 32
 SEQ_DIM_V5 = 35
 LABEL5_WIDTH = 60
 ORACLE_CHANNELS = 16
 ORACLE_CHANNELS_V4 = 19
-ROW_BYTES_MAP = {64: 384, 80: 672, 92: 996, 108: 1428, 136: 2184}
-ORACLE_BYTES_MAP = {64: 116, 80: 116, 92: 116, 108: 128, 136: 128}
+ROW_BYTES_MAP = {64: 384, 80: 672, 92: 996, 108: 1428, 136: 2184, 164: 2940}
+ORACLE_BYTES_MAP = {64: 116, 80: 116, 92: 116, 108: 128, 136: 128, 164: 128}
 TILES = 27
 ACTION_COUNT = 171
 
@@ -124,7 +125,7 @@ class MahjongVecEnv:
         off += feat_count * 4
 
         events = None
-        if channels == CHANNELS_V5:
+        if channels in (CHANNELS_V5, CHANNELS_V6):
             ev_count = m * SEQ_LEN_V5 * SEQ_DIM_V5
             events = np.frombuffer(raw, dtype="<f4", count=ev_count, offset=off).reshape(m, SEQ_LEN_V5, SEQ_DIM_V5).copy()
             off += ev_count * 4
@@ -133,7 +134,7 @@ class MahjongVecEnv:
         masks = np.frombuffer(raw, dtype="<f4", count=mask_count, offset=off).reshape(m, ACTION_COUNT).copy()
         off += mask_count * 4
 
-        oracle_ch = ORACLE_CHANNELS_V4 if channels in (CHANNELS_V4, CHANNELS_V5) else ORACLE_CHANNELS
+        oracle_ch = ORACLE_CHANNELS_V4 if channels in (CHANNELS_V4, CHANNELS_V5, CHANNELS_V6) else ORACLE_CHANNELS
         oracle_count = m * oracle_ch * TILES
         oracle = np.frombuffer(raw, dtype="<f4", count=oracle_count, offset=off).reshape(m, oracle_ch, TILES).copy()
         off += oracle_count * 4
@@ -155,7 +156,7 @@ class MahjongVecEnv:
         # 训练专用标签只在训练进程中传输，严禁拼入公开策略输入。
         labels41 = None
         labels5 = None
-        if self._labels5 and channels == CHANNELS_V5:
+        if self._labels5 and channels in (CHANNELS_V5, CHANNELS_V6):
             labels5 = np.frombuffer(raw, dtype="<f4", count=m * LABEL5_WIDTH, offset=off).reshape(m, LABEL5_WIDTH).copy()
             off += m * LABEL5_WIDTH * 4
         elif self._labels41 and channels == CHANNELS_V4:
@@ -307,7 +308,7 @@ class MultiProcessVecEnv:
         metas, feats, evs, masks, oracles, fins, wids = [], [], [], [], [], [], []
         r_rows, r_oracles = [], []
         has_raw = any(p.raw_rows is not None for p in parts)
-        has_events = channels == CHANNELS_V5
+        has_events = channels in (CHANNELS_V5, CHANNELS_V6)
         step_total = 0
         self._last_lens = []
         for wi, (part, off) in enumerate(zip(parts, offsets)):
@@ -331,7 +332,7 @@ class MultiProcessVecEnv:
                 fin = part.finished.copy()
                 fin[:, 0] += off
                 fins.append(fin)
-        oracle_ch = ORACLE_CHANNELS_V4 if channels in (CHANNELS_V4, CHANNELS_V5) else ORACLE_CHANNELS
+        oracle_ch = ORACLE_CHANNELS_V4 if channels in (CHANNELS_V4, CHANNELS_V5, CHANNELS_V6) else ORACLE_CHANNELS
         raw_r = None
         raw_o = None
         if has_raw:

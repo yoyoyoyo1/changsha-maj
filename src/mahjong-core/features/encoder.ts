@@ -12,11 +12,13 @@ export const FEATURE_VERSION_V2 = 2;
 export const FEATURE_VERSION_V3 = 3;
 export const FEATURE_VERSION_V4 = 4;
 export const FEATURE_VERSION_V5 = 5;
+export const FEATURE_VERSION_V6 = 6;
 export const CHANNELS = 64;
 export const CHANNELS_V2 = 80;
 export const CHANNELS_V3 = 92;
 export const CHANNELS_V4 = 108;
 export const CHANNELS_V5 = 136;
+export const CHANNELS_V6 = 164;
 export const SEQ_LEN_V5 = 32;
 export const SEQ_DIM_V5 = 35;
 export const PUBLIC_BYTES = 384;
@@ -24,6 +26,7 @@ export const PUBLIC_BYTES_V2 = 672;
 export const PUBLIC_BYTES_V3 = 996;
 export const PUBLIC_BYTES_V4 = 1428;
 export const PUBLIC_BYTES_V5 = 2184;
+export const PUBLIC_BYTES_V6 = 2940;
 export const ORACLE_BYTES = 116;
 export const ORACLE_BYTES_V4 = 128;
 export const MASK_BYTES = Math.ceil(ACTION_COUNT / 8);
@@ -41,6 +44,7 @@ const V5_SCALES = [
 ] as const;
 
 export function channelsForVersion(version: number): number {
+  if (version === FEATURE_VERSION_V6) return CHANNELS_V6;
   if (version === FEATURE_VERSION_V5) return CHANNELS_V5;
   if (version === FEATURE_VERSION_V4) return CHANNELS_V4;
   if (version === FEATURE_VERSION_V3) return CHANNELS_V3;
@@ -50,6 +54,7 @@ export function channelsForVersion(version: number): number {
 }
 
 export function rowBytesForVersion(version: number): number {
+  if (version === FEATURE_VERSION_V6) return PUBLIC_BYTES_V6;
   if (version === FEATURE_VERSION_V5) return PUBLIC_BYTES_V5;
   if (version === FEATURE_VERSION_V4) return PUBLIC_BYTES_V4;
   if (version === FEATURE_VERSION_V3) return PUBLIC_BYTES_V3;
@@ -874,6 +879,88 @@ export function unpackPublicV5(row: Uint8Array) {
 }
 
 /**
+ * V6 (Gen 4.2 Hakugin 纯空间平面版, 2940 字节 / 164 通道)：
+ * 前 2184 字节与 V5 (136ch) 逐位一致，追加 28 × 27 牌河时序与手切/摸切空间平面，彻底替代 32 步事件序列：
+ * - v6[0..17]  (ch 136..153): 三家对手（下/对/上家）各自最近 6 巡精确舍牌槽位 one-hot（slot 0=最新 .. slot 5=第 6 近）
+ * - v6[18..20] (ch 154..156): 三家对手手切（tedashi）时间指数衰减图（0.85^age，近期手切高亮捕捉听牌转折）
+ * - v6[21..23] (ch 157..159): 三家对手摸切（tsumogiri）时间指数衰减图（0.85^age，连续摸切识别听牌定型）
+ * - v6[24..26] (ch 160..162): 三家对手副露直后舍牌（afterMeld）时序近度图
+ * - v6[27]     (ch 163):      全局跨家最近 4 手弃牌近度图（255 / 191 / 128 / 64）
+ */
+export function packPublicV6(view: PlayerView, table: SuitTable, row: Uint8Array): void {
+  if (row.length !== PUBLIC_BYTES_V6) throw new Error('V6 公开样本长度不符');
+  row.fill(0);
+  packPublicV5(view, table, row.subarray(0, PUBLIC_BYTES_V5));
+
+  const v6 = row.subarray(PUBLIC_BYTES_V5);
+  const seat = view.seatIndex;
+  for (let rel = 1; rel <= 3; rel++) {
+    const oppIdx = rel - 1;
+    const opp = view.players[(seat + rel) % 4];
+    const disc = opp.discards;
+    const ted = opp.discardTedashi ?? [];
+    const n = disc.length;
+    const slots = Math.min(6, n);
+    for (let s = 0; s < slots; s++) {
+      const tile = disc[n - 1 - s];
+      if (tile >= 0 && tile < 27) {
+        v6[(oppIdx * 6 + s) * 27 + tile] = 255;
+      }
+    }
+    const tedPlane = (18 + oppIdx) * 27;
+    const tsuPlane = (21 + oppIdx) * 27;
+    for (let j = 0; j < n; j++) {
+      const tile = disc[j];
+      if (tile < 0 || tile >= 27) continue;
+      const age = n - 1 - j;
+      const val = Math.max(1, Math.min(255, Math.round(255 * Math.pow(0.85, age))));
+      const isTed = ted[j] !== false;
+      const idx = (isTed ? tedPlane : tsuPlane) + tile;
+      if (val > v6[idx]) v6[idx] = val;
+    }
+  }
+
+  const hist = view.discardHistory;
+  if (hist && hist.length > 0) {
+    const total = hist.length;
+    for (let i = 0; i < total; i++) {
+      const e = hist[i];
+      if (e.tile < 0 || e.tile >= 27) continue;
+      if (e.afterMeld) {
+        const rel = (e.seat - seat + 4) % 4;
+        if (rel >= 1 && rel <= 3) {
+          const val = Math.max(1, Math.min(255, Math.round(((i + 1) / total) * 255)));
+          const idx = (24 + (rel - 1)) * 27 + e.tile;
+          if (val > v6[idx]) v6[idx] = val;
+        }
+      }
+    }
+    const recentSteps = Math.min(4, total);
+    const weights = [255, 191, 128, 64];
+    for (let s = 0; s < recentSteps; s++) {
+      const e = hist[total - 1 - s];
+      if (e.tile >= 0 && e.tile < 27) {
+        const idx = 27 * 27 + e.tile;
+        if (weights[s] > v6[idx]) v6[idx] = weights[s];
+      }
+    }
+  }
+}
+
+/** 解包 V6 164 通道纯空间平面特征（V5 136ch + 28ch 牌河时序与手切/摸切空间图）。 */
+export function unpackPublicV6(row: Uint8Array) {
+  if (row.length !== PUBLIC_BYTES_V6) throw new Error('V6 公开样本长度不符');
+  const base = unpackPublicV5(row.subarray(0, PUBLIC_BYTES_V5));
+  const features = new Float32Array(CHANNELS_V6 * 27);
+  features.set(base.features, 0);
+  const v6 = row.subarray(PUBLIC_BYTES_V5);
+  for (let i = 0; i < 28 * 27; i++) {
+    features[CHANNELS_V5 * 27 + i] = v6[i] / 255;
+  }
+  return { features, legal_action_mask: base.legal_action_mask };
+}
+
+/**
  * 编码 V5 32 步公开弃牌事件序列 [SEQ_LEN_V5, SEQ_DIM_V5] (32 × 35 float32)：
  * - [0..26]:  牌码 one-hot（空位全 0，可直接 MatMul 采集卷积特征，100% 严格花色等变且零 GatherElements）
  * - [27..30]: 相对座位 one-hot（0=本人, 1=下家, 2=对家, 3=上家）
@@ -960,7 +1047,12 @@ export function encodeBatch(views: PlayerView[], table: SuitTable, featureVersio
     : undefined;
   const row = new Uint8Array(bytes);
   for (let i = 0; i < views.length; i++) {
-    if (featureVersion === FEATURE_VERSION_V5) {
+    if (featureVersion === FEATURE_VERSION_V6) {
+      packPublicV6(views[i], table, row);
+      const tensor = unpackPublicV6(row);
+      features.set(tensor.features, i * ch * 27);
+      legal_action_mask.set(tensor.legal_action_mask, i * ACTION_COUNT);
+    } else if (featureVersion === FEATURE_VERSION_V5) {
       packPublicV5(views[i], table, row);
       const tensor = unpackPublicV5(row);
       features.set(tensor.features, i * ch * 27);

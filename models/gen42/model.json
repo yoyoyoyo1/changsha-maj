@@ -1,0 +1,120 @@
+{
+  "arch": "gen42",
+  "teacher": "gen51-u106",
+  "epoch": 802,
+  "channels": 164,
+  "tiles": 27,
+  "featureVersion": 6,
+  "actionVersion": 1,
+  "actionIds": {
+    "discard": 0,
+    "ting": 27,
+    "an_gang": 54,
+    "bu_gang": 81,
+    "kai_shai": 108,
+    "midway_sixi": 135,
+    "chi_low": 162,
+    "chi_middle": 163,
+    "chi_high": 164,
+    "peng": 165,
+    "gang": 166,
+    "hu": 167,
+    "pass": 168,
+    "qishou_hu": 169,
+    "haidi": 170
+  },
+  "actionCount": 171,
+  "embeddingSize": 128,
+  "inputs": [
+    "features",
+    "legal_action_mask"
+  ],
+  "outputs": [
+    "logits",
+    "value",
+    "embedding",
+    "action_q",
+    "danger",
+    "opponent_discard",
+    "meld_plan",
+    "hand_estimate",
+    "wait_estimate",
+    "opp_tenpai",
+    "opp_threat"
+  ],
+  "opset": 17,
+  "smoke": false,
+  "verifiedBatchSizes": [
+    1,
+    16
+  ],
+  "evalVs41": {
+    "meanNet": 0.0935,
+    "ci95": [
+      -0.0781,
+      0.2651
+    ],
+    "d1": {
+      "rounds": 2048,
+      "meanNet": 0.2217,
+      "ci95": 0.3193,
+      "winRate": 0.2485,
+      "dahuRate": 0.0825,
+      "dealInRate": 0.1274,
+      "drawRate": 0.0347
+    },
+    "d3": {
+      "rounds": 2048,
+      "meanNet": -0.0347,
+      "ci95": 0.1186,
+      "winRate": 0.2424,
+      "dahuRate": 0.0771,
+      "dealInRate": 0.124,
+      "drawRate": 0.0371
+    }
+  },
+  "holdoutVs41": {
+    "meanNet": 0.0935,
+    "ci95": [
+      -0.0781,
+      0.2651
+    ],
+    "d1": {
+      "rounds": 2048,
+      "meanNet": 0.2217,
+      "ci95": 0.3193,
+      "winRate": 0.2485,
+      "dahuRate": 0.0825,
+      "dealInRate": 0.1274,
+      "drawRate": 0.0347
+    },
+    "d3": {
+      "rounds": 2048,
+      "meanNet": -0.0347,
+      "ci95": 0.1186,
+      "winRate": 0.2424,
+      "dahuRate": 0.0771,
+      "dealInRate": 0.124,
+      "drawRate": 0.0371
+    }
+  },
+  "entropy": null,
+  "sha256": "49199481b35c135609475b1cbf7c012fa4476d428bfb46af0a49a5cf1db6d954",
+  "weightDtype": "float16",
+  "pureOnnxCheck": {
+    "ms": 88.48,
+    "maxErr": {
+      "logits": 0.0006104,
+      "value": 8.41e-05,
+      "embedding": 0.0004075,
+      "action_q": 0.001224,
+      "danger": 3.186e-08,
+      "opponent_discard": 2.818e-05,
+      "meld_plan": 8.47e-05,
+      "hand_estimate": 4.788e-05,
+      "wait_estimate": 2.255e-07,
+      "opp_tenpai": 1.779e-06,
+      "opp_threat": 1.464e-07
+    }
+  }
+}

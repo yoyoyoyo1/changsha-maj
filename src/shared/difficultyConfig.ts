@@ -35,11 +35,11 @@ export const AI_DIFFICULTY_ORDER: readonly AIDifficultyId[] = [
   'saobi',
 ] as const;
 
-/** 默认最高档绑定为「雀豪（Gen 5.1 旗舰满血最优解）」。 */
+/** 默认最高档绑定为「雀豪（Gen 4.2 Hakugin 旗舰满血最优解）」。 */
 export const DEFAULT_AI_DIFFICULTY: AIDifficultyId = 'quehao';
 
 /**
- * 旗舰单模型（Gen 5.1）5 档难度统一配置表。
+ * 旗舰单模型（Gen 4.2 Hakugin）5 档难度统一配置表。
  * 后续更换 Model_PPO.onnx 或微调体感时仅需修改此表即可全局生效。
  */
 export const AI_DIFFICULTY_CONFIGS: Readonly<Record<AIDifficultyId, AIDifficultySpec>> = {
@@ -88,7 +88,7 @@ export const AI_DIFFICULTY_CONFIGS: Readonly<Record<AIDifficultyId, AIDifficulty
     shortLabel: '雀豪',
     title: '雀豪 · 满血高手',
     badge: '满血',
-    description: 'Gen 5.1 旗舰裸网满血最优解，攻守兼备，极速灵动',
+    description: 'Gen 4.2 Hakugin 旗舰裸网满血最优解，攻守兼备，极速灵动',
     enableMC: false,
     qGap: 0.0,
     temp: 0.0,
@@ -123,7 +123,7 @@ export function normalizeAIDifficulty(raw: unknown): AIDifficultyId {
   if (raw === 'gen1.5' || raw === 'gen1') return 'chuxin';
   if (raw === 'gen2.4' || raw === 'gen3.4' || raw === 'gen3.8') return 'queshi';
   if (raw === 'gen3.5') return 'quejie';
-  if (raw === 'quesheng' || raw === 'gen51' || raw === 'gen5' || raw === 'gen4' || raw === 'auto') return 'quehao';
+  if (raw === 'quesheng' || raw === 'gen42' || raw === 'gen51' || raw === 'gen5' || raw === 'gen4' || raw === 'auto') return 'quehao';
   return DEFAULT_AI_DIFFICULTY;
 }
 

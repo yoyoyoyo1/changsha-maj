@@ -11,13 +11,13 @@ import {
   type OracleState,
 } from '../../src/mahjong-core/engine/state.ts';
 import {
-  CHANNELS, CHANNELS_V2, CHANNELS_V3, CHANNELS_V4, CHANNELS_V5,
+  CHANNELS, CHANNELS_V2, CHANNELS_V3, CHANNELS_V4, CHANNELS_V5, CHANNELS_V6,
   ORACLE_BYTES, ORACLE_BYTES_V4,
-  PUBLIC_BYTES, PUBLIC_BYTES_V2, PUBLIC_BYTES_V3, PUBLIC_BYTES_V4, PUBLIC_BYTES_V5,
+  PUBLIC_BYTES, PUBLIC_BYTES_V2, PUBLIC_BYTES_V3, PUBLIC_BYTES_V4, PUBLIC_BYTES_V5, PUBLIC_BYTES_V6,
   SEQ_DIM_V5, SEQ_LEN_V5,
   encodeEventSequenceV5,
-  packOracleRow, packPublic, packPublicV2, packPublicV3, packPublicV4, packPublicV5,
-  unpackPublic, unpackPublicV2, unpackPublicV3, unpackPublicV4, unpackPublicV5,
+  packOracleRow, packPublic, packPublicV2, packPublicV3, packPublicV4, packPublicV5, packPublicV6,
+  unpackPublic, unpackPublicV2, unpackPublicV3, unpackPublicV4, unpackPublicV5, unpackPublicV6,
   type PlayerView,
 } from '../../src/mahjong-core/features/encoder.ts';
 import { loadOrBuildSuitTable } from '../../src/mahjong-core/inference/nodePolicy.ts';
@@ -40,7 +40,7 @@ type BirdOption = 0 | 2 | 4 | 6;
 interface ResetConfig {
   numEnvs: number;
   seed: number;
-  featureVersion?: 1 | 2 | 3 | 4 | 5;
+  featureVersion?: 1 | 2 | 3 | 4 | 5 | 6;
   birdCount?: BirdOption;
   birdCounts?: BirdOption[];
   autoReset?: boolean;
@@ -201,7 +201,7 @@ class BridgeSession {
   private activeBranches: BranchSlot[] = [];
   private autoReset = true;
   private includeRaw = false;
-  private featureVersion: 1 | 2 | 3 | 4 | 5 = 1;
+  private featureVersion: 1 | 2 | 3 | 4 | 5 | 6 = 1;
   private birdCounts: BirdOption[] = [4];
   private nextSeed = 20261223;
   private nextDealIndex = 0;
@@ -210,6 +210,7 @@ class BridgeSession {
   private readonly rowScratchV3 = new Uint8Array(PUBLIC_BYTES_V3);
   private readonly rowScratchV4 = new Uint8Array(PUBLIC_BYTES_V4);
   private readonly rowScratchV5 = new Uint8Array(PUBLIC_BYTES_V5);
+  private readonly rowScratchV6 = new Uint8Array(PUBLIC_BYTES_V6);
 
   constructor(table: SuitTable) {
     this.table = table;
@@ -224,6 +225,7 @@ class BridgeSession {
     this.autoReset = cfg.autoReset ?? true;
     this.includeRaw = cfg.includeRaw ?? false;
     this.featureVersion =
+      cfg.featureVersion === 6 ? 6 :
       cfg.featureVersion === 5 ? 5 :
       cfg.featureVersion === 4 ? 4 :
       cfg.featureVersion === 3 ? 3 :
@@ -355,10 +357,13 @@ class BridgeSession {
   private packResponse(queries: PendingQuery[], finished: FinishedRound[], stepTotal: number): Buffer {
     const M = queries.length;
     const F = finished.length;
+    const isV6 = this.featureVersion === 6;
     const isV5 = this.featureVersion === 5;
     const isV4 = this.featureVersion === 4;
-    const hasV4Oracle = isV4 || isV5;
+    const hasV4Oracle = isV4 || isV5 || isV6;
+    const hasEvents = isV5 || isV6;
     const ch =
+      isV6 ? CHANNELS_V6 :
       isV5 ? CHANNELS_V5 :
       isV4 ? CHANNELS_V4 :
       this.featureVersion === 3 ? CHANNELS_V3 :
@@ -368,15 +373,15 @@ class BridgeSession {
     const finishedBytes = F * 64; // 16 int32 per finished round
     const metaBytes = M * 16;
     const featBytes = M * ch * 27 * 4;
-    const eventsBytes = isV5 ? M * SEQ_LEN_V5 * SEQ_DIM_V5 * 4 : 0;
+    const eventsBytes = hasEvents ? M * SEQ_LEN_V5 * SEQ_DIM_V5 * 4 : 0;
     const maskBytes = M * ACTION_COUNT * 4;
     const oracleBytes = M * oracleCh * 27 * 4;
-    const rawRowWidth = isV5 ? PUBLIC_BYTES_V5 : isV4 ? PUBLIC_BYTES_V4 : this.featureVersion === 3 ? PUBLIC_BYTES_V3 : this.featureVersion === 2 ? PUBLIC_BYTES_V2 : PUBLIC_BYTES;
+    const rawRowWidth = isV6 ? PUBLIC_BYTES_V6 : isV5 ? PUBLIC_BYTES_V5 : isV4 ? PUBLIC_BYTES_V4 : this.featureVersion === 3 ? PUBLIC_BYTES_V3 : this.featureVersion === 2 ? PUBLIC_BYTES_V2 : PUBLIC_BYTES;
     const rawOracleWidth = hasV4Oracle ? ORACLE_BYTES_V4 : ORACLE_BYTES;
     const rawBytes = this.includeRaw ? M * (rawRowWidth + rawOracleWidth) : 0;
     // 仅供训练子进程启用，旧协议和评测进程不追加任何数据。
     const labels41 = isV4 && process.env.MAJ_GEN41_LABELS === '1';
-    const labels5 = isV5 && process.env.MAJ_GEN5_LABELS === '1';
+    const labels5 = (isV5 || isV6) && process.env.MAJ_GEN5_LABELS === '1';
     const extra = labels5 ? M * LABEL5_WIDTH * 4 : labels41 ? M * LABEL_WIDTH * 4 : 0;
     const total = headerBytes + finishedBytes + metaBytes + featBytes + eventsBytes + maskBytes + oracleBytes + rawBytes + extra;
     const buf = Buffer.allocUnsafe(total);
@@ -417,7 +422,7 @@ class BridgeSession {
 
     const features = new Float32Array(buf.buffer, buf.byteOffset + off, M * ch * 27);
     off += featBytes;
-    const events = isV5 ? new Float32Array(buf.buffer, buf.byteOffset + off, M * SEQ_LEN_V5 * SEQ_DIM_V5) : null;
+    const events = hasEvents ? new Float32Array(buf.buffer, buf.byteOffset + off, M * SEQ_LEN_V5 * SEQ_DIM_V5) : null;
     off += eventsBytes;
     const masks = new Float32Array(buf.buffer, buf.byteOffset + off, M * ACTION_COUNT);
     off += maskBytes;
@@ -430,7 +435,14 @@ class BridgeSession {
     for (let i = 0; i < M; i++) {
       const q = queries[i];
       let rowRef: Uint8Array;
-      if (isV5) {
+      if (isV6) {
+        packPublicV6(q.view, this.table, this.rowScratchV6);
+        const unpacked = unpackPublicV6(this.rowScratchV6);
+        features.set(unpacked.features, i * ch * 27);
+        masks.set(unpacked.legal_action_mask, i * ACTION_COUNT);
+        encodeEventSequenceV5(q.view, events!, i);
+        rowRef = this.rowScratchV6;
+      } else if (isV5) {
         packPublicV5(q.view, this.table, this.rowScratchV5);
         const unpacked = unpackPublicV5(this.rowScratchV5);
         features.set(unpacked.features, i * ch * 27);

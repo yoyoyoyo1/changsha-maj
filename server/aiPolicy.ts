@@ -82,8 +82,8 @@ export interface GameAIStatus {
   fallbacks: number;
 }
 
-/** 单模型架构：优先加载 Gen 5.1 元认知旗舰、Gen 5.0 旗舰，未落盘时无缝回退 Gen 4.1 与 gen3.5。 */
-const DEFAULT_MODEL_CANDIDATES = ['models/gen51', 'models/gen5', 'models/gen4', 'models/gen3.5'] as const;
+/** 单模型架构：优先加载 Gen 4.2 Hakugin 旗舰、Gen 5.1 元认知旗舰、Gen 5.0，未落盘时无缝回退 Gen 4.1 与 gen3.5。 */
+const DEFAULT_MODEL_CANDIDATES = ['models/gen42', 'models/gen51', 'models/gen5', 'models/gen4', 'models/gen3.5'] as const;
 /** 蒙特卡洛推演用的轻量级神经网对手（优先 Gen 5.1 蒸馏的 gen2.5，未落盘时无缝回退 gen2.4 / gen1.5 / gen1）。 */
 const FAST_ROLLOUT_OPPONENT_CANDIDATES = ['models/gen2.5', 'models/gen2.4', 'models/gen1.5', 'models/gen1'] as const;
 const ADVICE_TEMPERATURE = 1.6;
@@ -537,23 +537,27 @@ export async function analyzeRoundDecisions(
 /** 将 Node ONNX 策略包装为服务端 RoomManager 可注入的策略接口。 */
 export function wrapNodePolicy(handle: NodePolicyHandle, name?: string): GameAIPolicy {
   const lower = handle.modelPath.toLowerCase();
+  const isV6 = handle.info.featureVersion === 6;
   const isV5 = handle.info.featureVersion === 5;
   const isV4 = handle.info.featureVersion === 4;
   const isV3 = handle.info.featureVersion === 3;
   const isV2 = handle.info.featureVersion === 2;
 
-  // 指定模型优先按架构/目录命名，支持 Gen 5.1 元认知、Gen 5.0 旗舰、Gen 4.1 与历史版本。
+  // 指定模型优先按架构/目录命名，支持 Gen 4.2 Hakugin、Gen 5.1 元认知、Gen 5.0 旗舰、Gen 4.1 与历史版本。
   let inferredName =
     name ??
-    (handle.info.arch === 'gen51'
-      ? 'v5-gen5.1-metacog'
-      : handle.info.arch === 'gen5'
-        ? 'v5-gen5.0-flagship'
-        : handle.info.arch === 'gen41'
-          ? 'v4-gen4.1-ppo'
-          : undefined);
+    (handle.info.arch === 'gen42'
+      ? 'v6-gen4.2-hakugin'
+      : handle.info.arch === 'gen51'
+        ? 'v5-gen5.1-metacog'
+        : handle.info.arch === 'gen5'
+          ? 'v5-gen5.0-flagship'
+          : handle.info.arch === 'gen41'
+            ? 'v4-gen4.1-ppo'
+            : undefined);
   if (inferredName == null) {
-    if (handle.info.arch === 'gen51' || lower.includes('gen51')) inferredName = 'v5-gen5.1-metacog';
+    if (handle.info.arch === 'gen42' || lower.includes('gen42') || isV6) inferredName = 'v6-gen4.2-hakugin';
+    else if (handle.info.arch === 'gen51' || lower.includes('gen51')) inferredName = 'v5-gen5.1-metacog';
     else if (handle.info.arch === 'gen5' || isV5) inferredName = 'v5-gen5.0-flagship';
     else if (handle.info.arch === 'gen41') inferredName = 'v4-gen4.1-ppo';
     else if (lower.includes('gen5')) inferredName = 'v5-gen5.0-flagship';

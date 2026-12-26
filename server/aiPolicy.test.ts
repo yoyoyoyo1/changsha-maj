@@ -338,7 +338,7 @@ test('Gen 4 新老师在 3 副露听牌吃全求人、绝张海底与残局防�
   }
 });
 
-test('RoomManager 默认加载最新旗舰模型 (Gen 5.1 / Gen 4.1) 可完整驱动 AI 出牌且零回退', async () => {
+test('RoomManager 默认加载最新旗舰模型 (Gen 4.2 / Gen 5.1 / Gen 4.1) 可完整驱动 AI 出牌且零回退', async () => {
   const policy = await loadDefaultGamePolicy();
   assert.ok(policy, '应加载默认旗舰 ONNX 模型');
   const manager = new RoomManager(noopStore, policy);
@@ -346,7 +346,11 @@ test('RoomManager 默认加载最新旗舰模型 (Gen 5.1 / Gen 4.1) 可完整�
     const status = manager.getAIStatus();
     assert.equal(status.mode, 'onnx');
     const arch = policy.info?.arch;
-    if (arch === 'gen51') {
+    if (arch === 'gen42') {
+      assert.equal(status.name, 'v6-gen4.2-hakugin');
+      assert.equal(policy.info?.featureVersion, 6);
+      assert.equal(policy.info?.channels, 164);
+    } else if (arch === 'gen51') {
       assert.equal(status.name, 'v5-gen5.1-metacog');
       assert.equal(policy.info?.featureVersion, 5);
       assert.equal(policy.info?.channels, 136);
@@ -511,7 +515,7 @@ test('单模型 Gen 4.1 驱动四档纯网难度（初心/雀士/雀杰/雀豪�
     assert.equal(defaultRoom.settings.aiThinkingMode, false);
     assert.equal(await manager.resolveRoomAIPolicy(defaultRoom), policy);
 
-    // 验证旗舰模型推理输出已完整解包多头辅助输出（Gen 5.1 含 16 项元认知与隐世界头）
+    // 验证旗舰模型推理输出已完整解包多头辅助输出（Gen 4.2 含 11 项公开输出；Gen 5.1 含 16 项）
     const engine = new RuleAdapter(885000000, { birdCount: 2, dealerSeat: 0, kamoMode: true }, policy.table);
     const view = engine.getPublicState(engine.getDecisionSeat());
     const [prediction] = await policy.predict([view]);
@@ -522,7 +526,10 @@ test('单模型 Gen 4.1 驱动四档纯网难度（初心/雀士/雀杰/雀豪�
     assert.equal(prediction.meldPlan?.length, 108);
     assert.equal(prediction.handEstimate?.length, 81);
     assert.equal(prediction.waitEstimate?.length, 81);
-    if (policy.info?.arch === 'gen51') {
+    if (policy.info?.arch === 'gen42') {
+      assert.equal(prediction.oppTenpai?.length, 3);
+      assert.equal(prediction.oppThreat?.length, 3);
+    } else if (policy.info?.arch === 'gen51') {
       assert.equal(prediction.oppTenpai?.length, 3);
       assert.equal(prediction.oppThreat?.length, 3);
       assert.equal(prediction.worldWeights?.length, 4);

@@ -227,8 +227,8 @@ test('onnx.ts 支持 Gen 5.0 (featureVersion=5, channels=136) 事件序列输入
   await policy.release();
 });
 
-test('Wasm SIMD128 实跑现网 Gen 5.1 31.8MB ONNX 推理通过且输出合法有限', async () => {
-  const handle = await loadNodePolicy('models/gen51', { table });
+test('Wasm SIMD128 实跑现网 Gen 4.2 Hakugin FP16 ONNX 推理通过且输出合法有限', async () => {
+  const handle = await loadNodePolicy('models/gen42', { table });
   const game = new RuleAdapter(20260512, { birdCount: 2, kamoMode: false }, table);
   // 推进 8 步到中盘
   for (let i = 0; i < 8 && !game.isTerminal(); i++) {
