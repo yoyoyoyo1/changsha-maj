@@ -7,6 +7,7 @@
     "dev": "tsx server.ts",
     "start": "node server.ts",
     "build": "vite build",
+    "postbuild": "node --import tsx scripts/compress-assets.ts dist",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "test": "node --import tsx --test \"src/**/*.test.ts\" \"server/**/*.test.ts\" firestore.rules.test.ts",

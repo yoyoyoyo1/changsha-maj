@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import type { User } from '@firebase/auth';
 import { api, setAuthToken } from '../services/api';
-import { loadOrCreateCloudProfile, signInWithGooglePopup } from '../services/firebaseProfile';
+import { setCloudSessionHint } from '../services/cloudSession';
 import type { InviteCodeInfo, UserProfile } from '../shared/types';
 import { KeyRound, LogIn, UserPlus, Sparkles, Cloud, ChevronDown } from './icons';
 
@@ -67,6 +67,10 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
     setError(null);
     setLoading(true);
     try {
+      // 点击 Google 登录时才加载 Firebase SDK，此前不进馆的访客无需下载整个云端 SDK
+      const { signInWithGooglePopup, loadOrCreateCloudProfile } = await import(
+        '../services/firebaseProfile'
+      );
       const fbUser = await signInWithGooglePopup();
       const [cloudProfile, idToken] = await Promise.all([
         loadOrCreateCloudProfile(fbUser),
@@ -74,6 +78,8 @@ export const AuthGatePanel: React.FC<AuthGatePanelProps> = ({
       ]);
       const res = await api.syncFirebaseSession({ ...cloudProfile, idToken });
       setAuthToken(res.token);
+      // 记录云端会话标记，下次进馆自动恢复该会话
+      setCloudSessionHint(true);
       onAuthenticated(res.user, res.token, fbUser);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Google 云端登录失败';

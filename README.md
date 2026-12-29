@@ -165,11 +165,43 @@ npm run dev
 | `npm run bench:m13` | 在本机执行 [Gen 0 百万局基准](M1.3百万局基准.md)，默认 8 线程，只保留统计断点 |
 | `npm run export:m15 -- --resume` | 导出 [M1.5 监督训练数据](training/colab/README.md)，默认十万局，按片校验并续跑 |
 | `node --import tsx --test src/rogue/runEngine.test.ts` | 单独验证闯关规则和六关流程 |
-| `npm run build` | 构建前端生产包到 `dist/` |
+| `npm run build` | 构建前端生产包到 `dist/`，并自动预压缩静态资源 |
+| `node --import tsx scripts/compress-assets.ts dist` | 单独为 `dist/` 生成 `.br` / `.gz` 预压缩兄弟文件 |
 
 前端使用 React、TypeScript 和 Three.js，服务端使用 Express 和 WebSocket。两个模式共用麻将牌面与验胡逻辑。
+
+## 静态资源与 CDN
+
+生产构建会在 `vite build` 之后自动预压缩 `dist/` 下的静态资源：为每个可压缩文件生成 `.br`（Brotli）与 `.gz`（Gzip）兄弟文件。运行时由 [预压缩中间件](server/staticCompression.ts)按客户端 `Accept-Encoding` 协商下发，**线上不做任何压缩运算，CPU 开销为零**。
+
+| 资源 | 原始 | Brotli | Gzip |
+| --- | ---: | ---: | ---: |
+| `vendor-three` | 951.6 KB | 206.5 KB | 254.5 KB |
+| `husky.glb` | 905.8 KB | 262.5 KB | 434.8 KB |
+| `dist/assets/` 合计 | 1.9 MB | 559 KB | 728 KB |
+
+缓存策略：
+
+| 路径 | Cache-Control |
+| --- | --- |
+| `/assets/*` | `public, max-age=31536000, immutable`（内容哈希，可长期强缓存） |
+| `/models/*` | `public, max-age=3600, stale-while-revalidate=86400` |
+| `/index.html`、`/sw.js` | `no-cache` |
+
+所有静态响应都带 `Vary: Accept-Encoding`，共享缓存（CDN）不会把 Brotli 响应投递给不支持 Brotli 的客户端。接入 CDN 时只需把 `/assets/*` 与 `/models/*` 指向 CDN 源站即可，无需改动业务代码；注意 `public/sw.js` 对跨域请求会直接放行，跨域资源的离线能力由 CDN 自身承担。
+
+### 云端 SDK 按需加载
+
+Firebase SDK（约 56 KB brotli）**不进首屏依赖图**。绝大多数茶客只用本地账号或「快捷茶客体验」入馆，根本不需要云端存档，因此由 [云端会话标记](src/services/cloudSession.ts) 记录本浏览器是否曾用 Google 账号登录：
+
+- 没有标记 → 整个 Firebase SDK 永不下载，浏览器实测零 `googleapis.com` 请求；
+- 有标记 → 进馆时按需加载并自动恢复云端会话；
+- 点「Google 账号云端存档登录」→ 点击时才加载 SDK。
+
+标记模块刻意不 import 任何 Firebase 模块，否则它自己会被打进首屏依赖图。加载失败（离线或外网不可达）时按「无云端会话」处理并清除标记，不会把首屏卡在登录态检查上。
 
 - **应用与联机**可从[模式入口](src/main.tsx)、[茶馆大厅](src/App.tsx)、[服务入口](server.ts)和[房间管理](server/roomManager.ts)开始阅读。
 - **共用规则**见[麻将牌面](src/components/MahjongTile.tsx)、[胡牌与起手胡判定](src/shared/mahjongRules.ts)和[向听数计算](src/shared/handDistance.ts)。
 - **单人闯关**见[关卡与道具配置](src/rogue/config.ts)、[摸打和结算](src/rogue/runEngine.ts)、[验胡与向听](src/rogue/huAdapter.ts)、[遗物效果](src/rogue/relics.ts)和[轮盘扎鸟](src/rogue/bird.ts)。
+- **静态资源与压缩**见[预压缩脚本](scripts/compress-assets.ts)、[协商中间件](server/staticCompression.ts)和[Service Worker](public/sw.js)。
 - **更多文档**见[单人闯关开发说明](src/rogue/README.md)和[普通模式修复与验证记录](修复与验证.md)。

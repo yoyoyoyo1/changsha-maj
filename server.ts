@@ -7,6 +7,7 @@ import { adminAuth } from './src/lib/firebase-admin.ts';
 import { TeahouseStore, teahouseStore } from './server/store.ts';
 import { RoomManager, roomManager as defaultRoomManager } from './server/roomManager.ts';
 import { listAIProfileOptions, loadDefaultGamePolicy, type GameAIPolicy } from './server/aiPolicy.ts';
+import { precompressedStatic, trySendPrecompressed } from './server/staticCompression.ts';
 import type { SelfAction, ReactionAction, FightMoveId, RoomSettings, TauntId, TileCode, UserProfile } from './src/shared/types.ts';
 import { FIGHT_MOVE_IDS } from './src/shared/types.ts';
 
@@ -806,6 +807,29 @@ export async function createAppServer(options: AppServerOptions = {}) {
   let vite: { middlewares: express.RequestHandler; close: () => Promise<void> } | null = null;
   const mountProdStatic = () => {
     const distDir = path.resolve(process.cwd(), 'dist');
+
+    /**
+     * 统一的静态资源缓存策略，预压缩中间件与 express.static 共用，
+     * 避免同一条资源在两条路径下出现不同的缓存头。
+     */
+    const cacheControlFor = (filePath: string): string => {
+      const rel = path.relative(distDir, filePath);
+      if (rel.startsWith(`assets${path.sep}`)) return 'public, max-age=31536000, immutable';
+      if (filePath.endsWith('index.html') || filePath.endsWith('sw.js')) return 'no-cache';
+      // 3D 模型等体积较大的静态资源：短期强缓存 + 允许后台回源刷新，
+      // 避免每次访问都回源校验，同时保证更新后能较快生效。
+      if (rel.startsWith(`models${path.sep}`)) return 'public, max-age=3600, stale-while-revalidate=86400';
+      return 'public, max-age=0';
+    };
+
+    // 构建期已生成 .br / .gz 兄弟文件，按客户端 Accept-Encoding 直接下发，线上零压缩开销。
+    app.use(
+      precompressedStatic({
+        rootDir: distDir,
+        skipPrefixes: ['/api', '/ws'],
+        resolveCacheControl: cacheControlFor,
+      }),
+    );
     app.use(
       '/assets',
       express.static(path.join(distDir, 'assets'), {
@@ -816,9 +840,11 @@ export async function createAppServer(options: AppServerOptions = {}) {
     app.use(
       express.static(distDir, {
         setHeaders: (res, filePath) => {
-          if (filePath.endsWith('index.html') || filePath.endsWith('sw.js')) {
-            res.setHeader('Cache-Control', 'no-cache');
-          }
+          const cacheControl = cacheControlFor(filePath);
+          if (cacheControl) res.setHeader('Cache-Control', cacheControl);
+          // 同一路径可能按 Accept-Encoding 返回压缩体或原始体，必须声明 Vary，
+          // 否则共享缓存（CDN）会把一种编码的响应投递给不接受该编码的客户端。
+          res.setHeader('Vary', 'Accept-Encoding');
         },
       }),
     );
@@ -832,8 +858,11 @@ export async function createAppServer(options: AppServerOptions = {}) {
         next();
         return;
       }
+      const indexPath = path.join(distDir, 'index.html');
+      // SPA 回退同样命中预压缩产物，首页无需重复压缩。
+      if (trySendPrecompressed(req, res, indexPath, 'no-cache')) return;
       res.setHeader('Cache-Control', 'no-cache');
-      res.sendFile(path.join(distDir, 'index.html'));
+      res.sendFile(indexPath);
     });
   };
 

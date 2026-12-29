@@ -1,13 +1,7 @@
 import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import { onAuthStateChanged, type User } from '@firebase/auth';
-import { auth } from './firebase';
-import {
-  loadOrCreateCloudProfile,
-  recordCloudRoundResult,
-  saveCloudCatConfig,
-  signOutFirebase,
-} from './services/firebaseProfile';
+import type { User } from '@firebase/auth';
 import { api, createGameWebSocket, getAuthToken, setAuthToken } from './services/api';
+import { hasCloudSessionHint, setCloudSessionHint } from './services/cloudSession';
 import type {
   MahjongSceneController,
   ProjectedCenterDialAnchor,
@@ -930,42 +924,66 @@ export default function App() {
     // 先并行恢复本地会话，绝不被外网 Firebase 鉴权阻塞首屏登录态
     void restoreLocalSession();
 
-    const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
-      if (cancelled) return;
-      setFirebaseUser(fbUser);
-
-      if (fbUser && !autostart) {
+    /**
+     * 云端会话按需恢复。
+     *
+     * 只有本浏览器曾用 Google 账号登录过（存在提示标记）才加载 Firebase SDK；
+     * 纯本地账号与快捷体验用户永远不会下载整个云端 SDK。
+     * 订阅建立在动态 import 之后，因此需要延迟到模块就绪再挂载。
+     */
+    let unsubscribe: (() => void) | null = null;
+    if (hasCloudSessionHint()) {
+      void (async () => {
         try {
-          const [cloudProfile, idToken] = await Promise.all([
-            loadOrCreateCloudProfile(fbUser),
-            fbUser.getIdToken(),
+          const [{ onAuthStateChanged }, { auth }, { loadOrCreateCloudProfile }] = await Promise.all([
+            import('./services/firebaseAuth'),
+            import('./firebase'),
+            import('./services/firebaseProfile'),
           ]);
           if (cancelled) return;
-          // 若用户在此期间已手动登录本地账号或已进入房间，不再用云端会话中途顶号
-          if (roomRef.current || (userRef.current && userRef.current.id !== fbUser.uid && !userRef.current.id.startsWith('u_guest_'))) {
-            return;
-          }
-          const synced = await api.syncFirebaseSession({ ...cloudProfile, idToken });
-          if (cancelled) return;
-          if (roomRef.current || (userRef.current && userRef.current.id !== synced.user.id && !userRef.current.id.startsWith('u_guest_'))) {
-            return;
-          }
-          setAuthToken(synced.token);
-          setUser(synced.user);
+          unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
+            if (cancelled) return;
+            setFirebaseUser(fbUser);
+
+            if (fbUser && !autostart) {
+              try {
+                const [cloudProfile, idToken] = await Promise.all([
+                  loadOrCreateCloudProfile(fbUser),
+                  fbUser.getIdToken(),
+                ]);
+                if (cancelled) return;
+                // 若用户在此期间已手动登录本地账号或已进入房间，不再用云端会话中途顶号
+                if (roomRef.current || (userRef.current && userRef.current.id !== fbUser.uid && !userRef.current.id.startsWith('u_guest_'))) {
+                  return;
+                }
+                const synced = await api.syncFirebaseSession({ ...cloudProfile, idToken });
+                if (cancelled) return;
+                if (roomRef.current || (userRef.current && userRef.current.id !== synced.user.id && !userRef.current.id.startsWith('u_guest_'))) {
+                  return;
+                }
+                setAuthToken(synced.token);
+                setUser(synced.user);
+              } catch (err) {
+                console.error('Failed to restore cloud profile, keeping local session:', err);
+              } finally {
+                if (!cancelled && !initialResolved) {
+                  initialResolved = true;
+                  setAuthChecked(true);
+                }
+              }
+            }
+          });
         } catch (err) {
-          console.error('Failed to restore cloud profile, keeping local session:', err);
-        } finally {
-          if (!cancelled && !initialResolved) {
-            initialResolved = true;
-            setAuthChecked(true);
-          }
+          // 外网不可达或 SDK 加载失败时按「无云端会话」处理，不能把首屏卡在登录态检查上
+          console.warn('[auth] Firebase SDK 加载失败，跳过云端会话恢复', err);
+          setCloudSessionHint(false);
         }
-      }
-    });
+      })();
+    }
 
     return () => {
       cancelled = true;
-      unsubscribe();
+      unsubscribe?.();
     };
   }, [connectAndJoinRoom]);
 
@@ -1008,15 +1026,19 @@ export default function App() {
       totalScore: curStats.totalScore + scoreDelta,
     };
 
-    recordCloudRoundResult(firebaseUser.uid, nextStats, {
-      matchId: settlementId,
-      roomCode: roomState.roomCode,
-      roundNumber: roomState.roundNumber,
-      won,
-      daHu,
-      scoreDelta,
-      fanSummary,
-    })
+    // firebaseUser 非空说明 Firebase SDK 早已按需加载，此处动态 import 会直接命中缓存
+    void import('./services/firebaseProfile')
+      .then(({ recordCloudRoundResult }) =>
+        recordCloudRoundResult(firebaseUser.uid, nextStats, {
+          matchId: settlementId,
+          roomCode: roomState.roomCode,
+          roundNumber: roomState.roundNumber,
+          won,
+          daHu,
+          scoreDelta,
+          fanSummary,
+        }),
+      )
       .then((recorded) => {
         if (recorded) setUser((prev) => (prev ? { ...prev, stats: nextStats } : prev));
       })
@@ -1326,7 +1348,10 @@ export default function App() {
       let timerId: number | undefined;
       try {
         await Promise.race([
-          saveCloudCatConfig(firebaseUser.uid, res.user.catConfig),
+          // firebaseUser 非空说明 Firebase SDK 早已加载，动态 import 直接命中缓存
+          import('./services/firebaseProfile').then(({ saveCloudCatConfig }) =>
+            saveCloudCatConfig(firebaseUser.uid, res.user.catConfig),
+          ),
           new Promise<never>((_, reject) => {
             timerId = window.setTimeout(() => reject(new Error('cloud-sync-timeout')), 4000);
           }),
@@ -1340,7 +1365,15 @@ export default function App() {
   };
 
   const handleLogout = async () => {
-    await Promise.allSettled([api.logout(), signOutFirebase()]);
+    // 登出时清掉云端会话标记：下次进馆不再尝试加载 Firebase SDK
+    setCloudSessionHint(false);
+    await Promise.allSettled([
+      api.logout(),
+      // 仅在确实用过 Google 账号时才需要登出云端；纯本地账号无需加载 Firebase SDK
+      firebaseUser
+        ? import('./services/firebaseProfile').then(({ signOutFirebase }) => signOutFirebase())
+        : Promise.resolve(),
+    ]);
     setAuthToken(null);
     handleLeaveRoom();
     setFirebaseUser(null);
