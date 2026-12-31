@@ -119,6 +119,9 @@ function applyRoomSettingsPatch(
       next.aiProfile = nextSeats[0];
     }
   }
+  if (typeof patch.revealOpponentHands === 'boolean') {
+    next.revealOpponentHands = patch.revealOpponentHands;
+  }
   return next;
 }
 
@@ -378,14 +381,23 @@ export default function App() {
       if (!requestId) return;
       const curRoom = roomRef.current;
       const uid = userRef.current?.id;
-      if (!curRoom || curRoom.phase !== 'lobby' || curRoom.hostUserId !== uid) return;
+      const canPatchInPlace = Boolean(
+        curRoom &&
+          curRoom.hostUserId === uid &&
+          (curRoom.phase === 'lobby' ||
+            (curRoom.isSinglePlayer && typeof patch.revealOpponentHands === 'boolean')),
+      );
+      if (!canPatchInPlace) return;
       pendingSettingsRef.current.push({
         requestId,
         patch,
         expiresAt: Date.now() + 3000,
       });
       setRoomState((prev) =>
-        prev && prev.phase === 'lobby' && prev.hostUserId === uid
+        prev &&
+        prev.hostUserId === uid &&
+        (prev.phase === 'lobby' ||
+          (prev.isSinglePlayer && typeof patch.revealOpponentHands === 'boolean'))
           ? { ...prev, settings: applyRoomSettingsPatch(prev.settings, patch) }
           : prev,
       );
@@ -586,19 +598,54 @@ export default function App() {
   const reconnectAttemptRef = useRef(0);
   const reconnectedBannerTimerRef = useRef<number | null>(null);
   const activeSessionRef = useRef<{ roomCode: string; asSpectator: boolean } | null>(null);
+  const wsAuthedRef = useRef(false);
+  const pendingWsCmdRef = useRef<Record<string, unknown> | null>(null);
 
-  const connectAndJoinRoom = useCallback(
-    (roomCode: string, asSpectator = false, isReconnect = false) => {
-      setLobbyError(null);
-      activeSessionRef.current = { roomCode, asSpectator };
+  const closeGameSocket = useCallback(() => {
+    wsAuthedRef.current = false;
+    pendingWsCmdRef.current = null;
+    if (wsReconnectRef.current) {
+      clearTimeout(wsReconnectRef.current);
+      wsReconnectRef.current = null;
+    }
+    if (wsPingRef.current) {
+      clearInterval(wsPingRef.current);
+      wsPingRef.current = null;
+    }
+    if (wsRef.current) {
+      const oldWs = wsRef.current;
+      wsRef.current = null;
+      oldWs.onclose = null;
+      oldWs.close();
+    }
+  }, []);
+
+  const ensureGameSocket = useCallback(
+    (command?: Record<string, unknown>, isReconnect = false) => {
       if (!isReconnect) {
+        if (wsReconnectRef.current) {
+          clearTimeout(wsReconnectRef.current);
+          wsReconnectRef.current = null;
+        }
+        const existing = wsRef.current;
+        if (existing && existing.readyState === WebSocket.OPEN) {
+          if (command) {
+            if (!wsAuthedRef.current) {
+              const token = getAuthToken();
+              if (token) existing.send(JSON.stringify({ type: 'auth', token }));
+            }
+            existing.send(JSON.stringify(command));
+          }
+          return;
+        }
+        if (existing && existing.readyState === WebSocket.CONNECTING) {
+          if (command) pendingWsCmdRef.current = command;
+          return;
+        }
         reconnectAttemptRef.current = 0;
         setConnectionStatus({ state: 'connected', attempt: 0 });
       }
-      if (wsReconnectRef.current) {
-        clearTimeout(wsReconnectRef.current);
-        wsReconnectRef.current = null;
-      }
+
       if (wsPingRef.current) {
         clearInterval(wsPingRef.current);
         wsPingRef.current = null;
@@ -610,6 +657,8 @@ export default function App() {
         oldWs.close();
       }
 
+      wsAuthedRef.current = false;
+      pendingWsCmdRef.current = command ?? null;
       const ws = createGameWebSocket();
       wsRef.current = ws;
       inFlightRef.current = null;
@@ -634,14 +683,11 @@ export default function App() {
 
         const token = getAuthToken();
         if (token) ws.send(JSON.stringify({ type: 'auth', token }));
-        ws.send(
-          JSON.stringify({
-            type: 'room:join',
-            roomCode,
-            asSpectator,
-            watchedSeat: roomRef.current?.viewerSeat ?? 0,
-          }),
-        );
+        const pending = pendingWsCmdRef.current;
+        if (pending) {
+          pendingWsCmdRef.current = null;
+          ws.send(JSON.stringify(pending));
+        }
 
         if (wsPingRef.current) clearInterval(wsPingRef.current);
         wsPingRef.current = window.setInterval(() => {
@@ -651,6 +697,8 @@ export default function App() {
 
       ws.onclose = (ev) => {
         if (wsRef.current !== ws) return;
+        wsAuthedRef.current = false;
+        pendingWsCmdRef.current = null;
         setJoining(null);
         pendingSettingsRef.current = [];
         if (wsPingRef.current) {
@@ -672,7 +720,15 @@ export default function App() {
           const delayMs = computeReconnectDelayMs(attemptIdx);
           wsReconnectRef.current = window.setTimeout(() => {
             if (activeSessionRef.current?.roomCode === sess.roomCode) {
-              connectAndJoinRoom(sess.roomCode, sess.asSpectator, true);
+              ensureGameSocket(
+                {
+                  type: 'room:join',
+                  roomCode: sess.roomCode,
+                  asSpectator: sess.asSpectator,
+                  watchedSeat: roomRef.current?.viewerSeat ?? 0,
+                },
+                true,
+              );
             }
           }, delayMs);
         }
@@ -687,6 +743,10 @@ export default function App() {
         }
         const type = String(msg.type ?? '');
         if (ws !== wsRef.current) return;
+        if (type === 'auth:ok') {
+          wsAuthedRef.current = true;
+          return;
+        }
         if (type === 'game:action') {
           const action = msg.action as LastActionAnim;
           if (action.type === 'gang') setGangAction(action);
@@ -704,6 +764,10 @@ export default function App() {
           }
           const prevRoom = roomRef.current;
           const nextState = msg.state as RoomStateSnapshot;
+          activeSessionRef.current = {
+            roomCode: nextState.roomCode,
+            asSpectator: nextState.viewerRole === 'spectator',
+          };
           if (
             prevRoom?.turnId !== nextState.turnId ||
             prevRoom?.phase !== nextState.phase ||
@@ -807,6 +871,33 @@ export default function App() {
       };
     },
     [],
+  );
+
+  // 登录后立即在大厅预建并认证 WebSocket，点“快速开局”时省去 HTTP 建房 + WS 握手双重往返
+  useEffect(() => {
+    if (!user?.id) return;
+    ensureGameSocket();
+  }, [user?.id, ensureGameSocket]);
+
+  useEffect(() => {
+    return () => closeGameSocket();
+  }, [closeGameSocket]);
+
+  const connectAndJoinRoom = useCallback(
+    (roomCode: string, asSpectator = false, isReconnect = false) => {
+      setLobbyError(null);
+      activeSessionRef.current = { roomCode, asSpectator };
+      ensureGameSocket(
+        {
+          type: 'room:join',
+          roomCode,
+          asSpectator,
+          watchedSeat: roomRef.current?.viewerSeat ?? 0,
+        },
+        isReconnect,
+      );
+    },
+    [ensureGameSocket],
   );
 
   const handleManualReconnect = useCallback(() => {
@@ -1120,122 +1211,98 @@ export default function App() {
   }, [showPauseModal, showWorkshop, showPaipuModal, inviteModalTab, showSettingsModal, fightTarget, incomingFight,
     sendWs, joining, quickKamoMode, quickTotalRounds, quickAIProfile, quickSeatAIProfiles]);
 
-  const handleStartSinglePlayer = async () => {
+  const handleStartSinglePlayer = () => {
     if (joining) return;
-    if (isTouchMobile && !isFullscreen) void enterImmersiveLandscape();
+    // 先把单帧建房开局指令立刻发上已预热的 WebSocket，再更新 UI 与音效，零额外 HTTP/握手往返
+    ensureGameSocket({
+      type: 'room:create_and_join',
+      isSinglePlayer: true,
+      asSpectator: false,
+      settings: {
+        birdCount: 2,
+        kamoMode: quickKamoMode,
+        totalRounds: quickTotalRounds,
+        aiProfile: quickAIProfile,
+        seatAIProfiles: quickSeatAIProfiles,
+        revealOpponentHands: settings.revealOpponentHands,
+      },
+    });
     setJoining('solo');
     setLobbyError(null);
-    teahouseAudio.playDiceShuffle();
-    try {
-      const res = await api.createRoom({
-        isSinglePlayer: true,
-        settings: {
-          birdCount: 2,
-          kamoMode: quickKamoMode,
-          totalRounds: quickTotalRounds,
-          aiProfile: quickAIProfile,
-          seatAIProfiles: quickSeatAIProfiles,
-        },
-      });
-      connectAndJoinRoom(res.roomCode, false);
-    } catch (err) {
-      setJoining(null);
-      setLobbyError(err instanceof Error ? err.message : '开启单人牌局失败');
-    }
+    if (isTouchMobile && !isFullscreen) void enterImmersiveLandscape();
+    window.setTimeout(() => teahouseAudio.playDiceShuffle(), 0);
   };
 
-  const handleStartWatchAIMatch = async () => {
+  const handleStartWatchAIMatch = () => {
     if (joining) return;
-    if (isTouchMobile && !isFullscreen) void enterImmersiveLandscape();
+    ensureGameSocket({
+      type: 'room:create_and_join',
+      isWatchAIOnly: true,
+      asSpectator: true,
+      settings: {
+        birdCount: 2,
+        kamoMode: quickKamoMode,
+        spectatorCanPeek: true,
+        totalRounds: quickTotalRounds,
+        aiProfile: quickAIProfile,
+        seatAIProfiles: quickSeatAIProfiles,
+      },
+    });
     setJoining('watch');
     setLobbyError(null);
     updateSettings({ cameraPreset: 'spectator_follow' });
-    teahouseAudio.playDiceShuffle();
-    try {
-      const res = await api.createRoom({
-        isWatchAIOnly: true,
-        settings: {
-          birdCount: 2,
-          kamoMode: quickKamoMode,
-          spectatorCanPeek: true,
-          totalRounds: quickTotalRounds,
-          aiProfile: quickAIProfile,
-          seatAIProfiles: quickSeatAIProfiles,
-        },
-      });
-      connectAndJoinRoom(res.roomCode, true);
-    } catch (err) {
-      setJoining(null);
-      setLobbyError(err instanceof Error ? err.message : '开启围观局失败');
-    }
+    if (isTouchMobile && !isFullscreen) void enterImmersiveLandscape();
+    window.setTimeout(() => teahouseAudio.playDiceShuffle(), 0);
   };
 
-  const handleCreateMultiplayerRoom = async () => {
+  const handleCreateMultiplayerRoom = () => {
     if (joining) return;
-    if (isTouchMobile && !isFullscreen) void enterImmersiveLandscape();
+    ensureGameSocket({
+      type: 'room:create_and_join',
+      isSinglePlayer: false,
+      asSpectator: false,
+      settings: {
+        birdCount: 2,
+        kamoMode: quickKamoMode,
+        spectatorCanPeek: false,
+        totalRounds: quickTotalRounds,
+        aiProfile: quickAIProfile,
+        seatAIProfiles: quickSeatAIProfiles,
+      },
+    });
     setJoining('friends');
     setLobbyError(null);
-    try {
-      const res = await api.createRoom({
-        isSinglePlayer: false,
-        settings: {
-          birdCount: 2,
-          kamoMode: quickKamoMode,
-          spectatorCanPeek: false,
-          totalRounds: quickTotalRounds,
-          aiProfile: quickAIProfile,
-          seatAIProfiles: quickSeatAIProfiles,
-        },
-      });
-      connectAndJoinRoom(res.roomCode, false);
-    } catch (err) {
-      setJoining(null);
-      setLobbyError(err instanceof Error ? err.message : '创建联机房间失败');
-    }
+    if (isTouchMobile && !isFullscreen) void enterImmersiveLandscape();
   };
 
-  const handleJoinByCode = async (asSpectator: boolean) => {
+  const handleJoinByCode = (asSpectator: boolean) => {
     if (joining) return;
     const code = joinCodeInput.trim().toUpperCase();
     if (code.length < 4) {
       setLobbyError('请输入 6 位房间号');
       return;
     }
-    if (isTouchMobile && !isFullscreen) void enterImmersiveLandscape();
     setLobbyError(null);
-    try {
-      setJoining(asSpectator ? 'peek' : 'sit');
-      await api.getRoomSummary(code);
-      connectAndJoinRoom(code, asSpectator);
-    } catch (err) {
-      setJoining(null);
-      setLobbyError(err instanceof Error ? err.message : '房间不存在或已解散');
-    }
+    setJoining(asSpectator ? 'peek' : 'sit');
+    connectAndJoinRoom(code, asSpectator);
+    if (isTouchMobile && !isFullscreen) void enterImmersiveLandscape();
   };
 
   const handleLeaveRoom = useCallback(() => {
     setJoining(null);
     activeSessionRef.current = null;
+    pendingWsCmdRef.current = null;
     if (wsReconnectRef.current) {
       clearTimeout(wsReconnectRef.current);
       wsReconnectRef.current = null;
     }
-    if (wsPingRef.current) {
-      clearInterval(wsPingRef.current);
-      wsPingRef.current = null;
-    }
-    if (wsRef.current) {
-      const oldWs = wsRef.current;
-      wsRef.current = null;
-      oldWs.onclose = null;
-      if (oldWs.readyState === WebSocket.OPEN) {
-        try {
-          oldWs.send(JSON.stringify({ type: 'room:leave' }));
-        } catch {
-          // 忽略关闭前发送异常
-        }
+    // 保留已认证的 WebSocket 连接在大厅待命，下次点击“快速开局”继续单帧秒进
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      try {
+        wsRef.current.send(JSON.stringify({ type: 'room:leave' }));
+      } catch {
+        closeGameSocket();
       }
-      oldWs.close();
     }
     inFlightRef.current = null;
     pendingSettingsRef.current = [];
@@ -1256,7 +1323,7 @@ export default function App() {
         if (res.user) setUser(res.user);
       })
       .catch(() => {});
-  }, []);
+  }, [closeGameSocket]);
 
   const handleSetCameraPreset = useCallback(
     (cameraPreset: CameraPreset) => updateSettings({ cameraPreset }),
@@ -1273,6 +1340,13 @@ export default function App() {
       return next;
     });
   }, []);
+  const handleToggleRevealOpponentHands = useCallback(() => {
+    const curRoom = roomRef.current;
+    if (!curRoom || !curRoom.isSinglePlayer) return;
+    const nextReveal = !curRoom.settings.revealOpponentHands;
+    updateSettings({ revealOpponentHands: nextReveal });
+    handleUpdateRoomSettings({ revealOpponentHands: nextReveal });
+  }, [handleUpdateRoomSettings, updateSettings]);
   const handleToggleFocusMode = useCallback(() => setFocusMode((v) => !v), []);
   const handleToggleMute = useCallback(() => {
     setSettings((prev) => {
@@ -1343,6 +1417,7 @@ export default function App() {
     await Promise.allSettled([api.logout(), signOutFirebase()]);
     setAuthToken(null);
     handleLeaveRoom();
+    closeGameSocket();
     setFirebaseUser(null);
     setUser(null);
   };
@@ -1798,18 +1873,34 @@ export default function App() {
                     </div>
 
                     <div className="flex items-center justify-between gap-2 pt-0.5">
-                      <span className="text-[11px] text-[#b49c7c]">出牌训练</span>
-                      <button
-                        type="button"
-                        onClick={() => updateSettings({ trainingMode: !settings.trainingMode })}
-                        className={`rounded px-2.5 py-1 text-xs font-bold transition-colors ${
-                          settings.trainingMode
-                            ? 'border border-[#62c298]/70 bg-[#1a4a36] text-[#c7f9e3]'
-                            : 'bg-[#261810] text-[#baa282] hover:bg-[#362216]'
-                        }`}
-                      >
-                        {settings.trainingMode ? 'AI 训练模式 · 已开启' : 'AI 训练模式 · 关闭'}
-                      </button>
+                      <span className="text-[11px] text-[#b49c7c]">单人练习</span>
+                      <div className="flex flex-wrap items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => updateSettings({ trainingMode: !settings.trainingMode })}
+                          className={`rounded px-2.5 py-1 text-xs font-bold transition-colors ${
+                            settings.trainingMode
+                              ? 'border border-[#62c298]/70 bg-[#1a4a36] text-[#c7f9e3]'
+                              : 'bg-[#261810] text-[#baa282] hover:bg-[#362216]'
+                          }`}
+                        >
+                          {settings.trainingMode ? 'AI 训练 · 开' : 'AI 训练 · 关'}
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="lobby-reveal-opponents-toggle"
+                          onClick={() =>
+                            updateSettings({ revealOpponentHands: !settings.revealOpponentHands })
+                          }
+                          className={`rounded px-2.5 py-1 text-xs font-bold transition-colors ${
+                            settings.revealOpponentHands
+                              ? 'border border-[#e6c46d]/80 bg-[#3d2810] text-[#ffe8ab]'
+                              : 'bg-[#261810] text-[#baa282] hover:bg-[#362216]'
+                          }`}
+                        >
+                          {settings.revealOpponentHands ? '显示对手手牌 · 开' : '显示对手手牌 · 关'}
+                        </button>
+                      </div>
                     </div>
                   </div>
 
@@ -1919,6 +2010,7 @@ export default function App() {
           onSetCameraPreset={handleSetCameraPreset}
           onSetCamera25dHeight={handleSetCamera25dHeight}
           onToggleTrainingMode={handleToggleTrainingMode}
+          onToggleRevealOpponentHands={handleToggleRevealOpponentHands}
           onToggleFocusMode={handleToggleFocusMode}
           onToggleMute={handleToggleMute}
           onOpenSettings={handleOpenSettings}
@@ -2092,7 +2184,15 @@ export default function App() {
           <SettingsModal
             settings={settings}
             isSpectator={roomState?.viewerRole === 'spectator'}
-            onChange={updateSettings}
+            onChange={(patch) => {
+              updateSettings(patch);
+              if (
+                typeof patch.revealOpponentHands === 'boolean' &&
+                roomRef.current?.isSinglePlayer
+              ) {
+                handleUpdateRoomSettings({ revealOpponentHands: patch.revealOpponentHands });
+              }
+            }}
             onClose={() => setShowSettingsModal(false)}
           />
         </Suspense>

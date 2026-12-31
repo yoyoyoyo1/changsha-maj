@@ -3,9 +3,10 @@ import { getTileBackDataUrl, getTileFaceDataUrl } from '../engine/tileFace2d';
 import { tileLabel } from '../shared/mahjongRules';
 import type { Bird, Meld, TileBackStyle, TileCode } from '../shared/types';
 
-export type MahjongTileSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl';
+export type MahjongTileSize = 'xxs' | 'xs' | 'sm' | 'md' | 'lg' | 'xl';
 
 const SIZE_MAP: Record<MahjongTileSize, { w: number; h: number; lip: number; radius: number }> = {
+  xxs: { w: 22, h: 29, lip: 2, radius: 3 },
   xs: { w: 28, h: 37, lip: 3, radius: 4 },
   sm: { w: 36, h: 48, lip: 4, radius: 5 },
   md: { w: 44, h: 58, lip: 5, radius: 6 },

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from '../services/api';
 import { formatPolicyPreference } from '../shared/aiPreference';
 import { tileLabel } from '../shared/mahjongRules';
+import { AIReviewDecisionSnapshot } from './AIReviewDecisionSnapshot';
 import { CatAvatar } from './CatAvatar';
 import { MahjongBirdTile, MahjongHandSummary, MahjongTile } from './MahjongTile';
 import type {
@@ -1110,6 +1111,17 @@ export const PaipuModal: React.FC<PaipuModalProps> = ({ backStyle = 'jade', onCl
                                             <span className="font-num text-[10px] text-[#9c8468]">
                                               ({formatPolicyPreference(d.playerProb)})
                                             </span>
+                                            {d.playerDanger !== undefined && d.playerDanger >= 0.08 && (
+                                              <span
+                                                className={`ml-1 font-num rounded px-1 py-[1px] text-[10px] font-bold ${
+                                                  d.playerDanger >= 0.16
+                                                    ? 'bg-[#4f1715] text-[#ffb8b0]'
+                                                    : 'bg-[#3d260c] text-[#fde68a]'
+                                                }`}
+                                              >
+                                                炮率 {Math.round(d.playerDanger * 100)}%
+                                              </span>
+                                            )}
                                           </span>
                                           {d.rating !== 'match' && (
                                             <span className="text-[#96d8b9]">
@@ -1120,6 +1132,17 @@ export const PaipuModal: React.FC<PaipuModalProps> = ({ backStyle = 'jade', onCl
                                               <span className="font-num text-[10px]">
                                                 ({formatPolicyPreference(d.top1.prob)})
                                               </span>
+                                              {d.top1Danger !== undefined && d.top1Danger >= 0.08 && (
+                                                <span
+                                                  className={`ml-1 font-num rounded px-1 py-[1px] text-[10px] font-bold ${
+                                                    d.top1Danger >= 0.16
+                                                      ? 'bg-[#4f1715] text-[#ffb8b0]'
+                                                      : 'bg-[#3d260c] text-[#fde68a]'
+                                                  }`}
+                                                >
+                                                  炮率 {Math.round(d.top1Danger * 100)}%
+                                                </span>
+                                              )}
                                             </span>
                                           )}
                                         </div>
@@ -1140,8 +1163,14 @@ export const PaipuModal: React.FC<PaipuModalProps> = ({ backStyle = 'jade', onCl
                                         </div>
                                       </div>
 
+                                      <AIReviewDecisionSnapshot
+                                        record={selected}
+                                        decision={d}
+                                        backStyle={backStyle}
+                                      />
+
                                       {d.coachComment && (
-                                        <div className="mt-1.5 rounded-md border border-[#4a3520]/60 bg-[#1f150d]/90 px-2.5 py-1.5 text-[11px] leading-relaxed text-[#ead9ba]">
+                                        <div className="mt-2 rounded-md border border-[#4a3520]/60 bg-[#1f150d]/90 px-2.5 py-1.5 text-[11px] leading-relaxed text-[#ead9ba]">
                                           <span className="mr-1 font-bold text-[#f2cb73]">教练：</span>
                                           {d.coachComment}
                                         </div>

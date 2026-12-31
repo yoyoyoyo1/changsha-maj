@@ -92,7 +92,7 @@ function lruSet<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
 }
 
 const MAX_USER_CACHE_SIZE = 2000;
-const TOKEN_CACHE_TTL_MS = 30_000;
+const TOKEN_CACHE_TTL_MS = 600_000;
 
 export class TeahouseStore {
   private storePath: string;
@@ -776,7 +776,10 @@ export class TeahouseStore {
     if (!this.useSql) return this.register(usernameRaw, password, inviteCodeRaw, catNameRaw);
     await this.ensureSqlReady();
     const res = await teahouseDb.registerUserSql(usernameRaw, password, inviteCodeRaw, catNameRaw);
-    if ('user' in res) this.cacheUserProfile(res.user);
+    if ('user' in res) {
+      this.cacheUserProfile(res.user);
+      this.cacheTokenUser(res.token, res.user);
+    }
     return res;
   }
 
@@ -787,7 +790,10 @@ export class TeahouseStore {
     if (!this.useSql) return this.login(usernameRaw, password);
     await this.ensureSqlReady();
     const res = await teahouseDb.loginUserSql(usernameRaw, password);
-    if ('user' in res) this.cacheUserProfile(res.user);
+    if ('user' in res) {
+      this.cacheUserProfile(res.user);
+      this.cacheTokenUser(res.token, res.user);
+    }
     return res;
   }
 
@@ -798,6 +804,7 @@ export class TeahouseStore {
     await this.ensureSqlReady();
     const res = await teahouseDb.createQuickDemoUserSql(existingToken);
     this.cacheUserProfile(res.user);
+    this.cacheTokenUser(res.token, res.user);
     return res;
   }
 
@@ -811,7 +818,10 @@ export class TeahouseStore {
     if (!this.useSql) return this.upsertFirebaseUser(payload);
     await this.ensureSqlReady();
     const res = await teahouseDb.upsertFirebaseUserSql(payload);
-    if ('user' in res) this.cacheUserProfile(res.user);
+    if ('user' in res) {
+      this.cacheUserProfile(res.user);
+      this.cacheTokenUser(res.token, res.user);
+    }
     return res;
   }
 

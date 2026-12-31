@@ -239,10 +239,6 @@ const SOLO_AI_DISCARD_TIMEOUT_SEC = 25;
 const SOLO_AI_REACT_TIMEOUT_SEC = 15;
 // 给飞牌、伸爪及语音播报留出同步缓冲时间，避免动作过快抢跑。
 const ACTION_ANIMATION_MS = 480;
-/** 狗叫整段表演时长（客户端脚本同长） */
-const DOG_BARK_MS = 4200;
-/** 胡牌后等胡牌动画播完再让输家变狗 */
-const DOG_LOSE_DELAY_MS = 1400;
 /** 主动让出一次事件循环，保证 WebSocket 状态包先刷出后再跑 CPU 密集的纯 JS ONNX 推理 */
 const yieldEventLoop = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
@@ -596,6 +592,7 @@ export class RoomManager {
       totalRounds: normalizeTotalRounds(options.settings?.totalRounds),
       aiProfile: resolvedProfile,
       seatAIProfiles: resolvedSeats,
+      revealOpponentHands: isSinglePlayer && options.settings?.revealOpponentHands === true,
       aiThinkingMode: false,
     };
 
@@ -941,7 +938,7 @@ export class RoomManager {
     this.broadcastState(room);
   }
 
-  /** 仅允许房主在大厅调整本场规则。 */
+  /** 允许房主在大厅调整本场规则；单人练习局中还允许实时切换「显示对手手牌」。 */
   updateSettings(
     roomCode: string,
     userId: string,
@@ -949,8 +946,22 @@ export class RoomManager {
     ackRequestId?: string,
   ): void {
     const room = this.getRoom(roomCode);
-    // 对局中冻结规则，避免响应时与结算时的卡摸和鸟数不同。
-    if (!room || room.phase !== 'lobby' || room.hostUserId !== userId) return;
+    if (!room || room.hostUserId !== userId) return;
+
+    // 对局中冻结规则（鸟数/卡摸/局数/AI档位），仅单人练习房允许实时开关「显示对手手牌」
+    if (room.phase !== 'lobby') {
+      if (!room.isSinglePlayer || typeof patch.revealOpponentHands !== 'boolean') {
+        return;
+      }
+      room.settings.revealOpponentHands = patch.revealOpponentHands;
+      this.broadcastState(
+        room,
+        undefined,
+        ackRequestId ? { userId, requestId: ackRequestId } : undefined,
+      );
+      return;
+    }
+
     if (patch.birdCount !== undefined && [0, 2, 4, 6].includes(Number(patch.birdCount))) {
       room.settings.birdCount = Number(patch.birdCount) as 0 | 2 | 4 | 6;
     }
@@ -976,6 +987,9 @@ export class RoomManager {
       if (nextSeats.every((t) => t === nextSeats[0])) {
         room.settings.aiProfile = nextSeats[0];
       }
+    }
+    if (typeof patch.revealOpponentHands === 'boolean') {
+      room.settings.revealOpponentHands = room.isSinglePlayer ? patch.revealOpponentHands : false;
     }
     room.settings.aiThinkingMode = false;
     this.broadcastState(
@@ -1746,10 +1760,25 @@ export class RoomManager {
     if (!room || room.phase !== 'playing' || !room.isSinglePlayer) return null;
     const seat = room.seats.find((s) => s.userId === userId);
     if (!seat) return null;
+    const turnId = room.turnId;
     const view = this.buildPlayerView(room, seat.seatIndex);
     const policy = await this.resolveRoomAIPolicy(room);
     const table = policy?.table ?? this.aiPolicy?.table ?? loadOrBuildSuitTable();
-    const radar = buildTileReadingRadar(view, table, { worlds: 16, turnId: room.turnId });
+    let pred: GameAIPrediction | undefined;
+    if (policy && view.legalActions.length > 0) {
+      try {
+        [pred] = await this.predictSeatsForTurn(room, policy, turnId, [seat.seatIndex], [view]);
+      } catch {
+        pred = undefined;
+      }
+    }
+    const radar = buildTileReadingRadar(view, table, {
+      worlds: 16,
+      turnId,
+      nnDanger: pred?.danger,
+      oppTenpai: pred?.oppTenpai,
+      oppThreat: pred?.oppThreat,
+    });
     if (!radar) return null;
     if (policy) {
       radar.modelName = policy.name;
@@ -2753,14 +2782,6 @@ export class RoomManager {
       };
     });
 
-    // 输家（本局净收支为负）变成狗狗狂吠，等胡牌动画先播完；若已开始下一局则跳过
-    const losers = [0, 1, 2, 3].filter((i) => roundDeltas[i] < 0);
-    const settledRound = room.roundNumber;
-    this.trackRoomTimer(room, () => {
-      if (room.phase !== 'round_end' || room.roundNumber !== settledRound) return;
-      for (const i of losers) this.startDogBark(room, i, 'lose');
-    }, DOG_LOSE_DELAY_MS);
-
     const isMatchOver = room.roundNumber >= room.settings.totalRounds;
     const matchSummary = this.recordMatchRoundAndBuildSummary(
       room,
@@ -3224,7 +3245,7 @@ export class RoomManager {
       ? this.pickPaperBallBlame(room, targetType, targetId, attackerType === 'seat' ? Number(attackerId) : null)
       : undefined;
     if (move === 'paper_ball' && blameSeat === undefined) return;
-    // 禁用手动指定别人狗叫（狗叫仅保留胡牌输分自动触发）
+    // 狗叫效果已全面移除
     if (move === 'dog_bark') return;
 
     room.fightCooldowns.set(attackerId, now);
@@ -3361,40 +3382,6 @@ export class RoomManager {
     } catch (err) {
       console.warn('[RoomManager] 刷新猫情绪失败:', err);
     }
-  }
-
-  /** 牌桌上的猫变成狗狗狂吠一阵：纯表演，不影响牌局；同一座位正在吠时不叠加 */
-  private startDogBark(
-    room: InternalRoom,
-    seatIdx: number,
-    dogReason?: 'lose',
-    attackerType: 'seat' | 'spectator' = 'seat',
-    attackerId = String(seatIdx),
-  ): void {
-    if (!Number.isInteger(seatIdx) || seatIdx < 0 || seatIdx > 3) return;
-    const s = room.seats[seatIdx];
-    if (!s.isAI && s.userId === null) return;
-    const targetId = String(seatIdx);
-    for (const f of room.activeFights.values()) {
-      if (f.move === 'dog_bark' && f.targetId === targetId) return;
-    }
-    const fight: FightEvent = {
-      id: `f_${crypto.randomBytes(4).toString('hex')}`,
-      move: 'dog_bark',
-      attackerType,
-      attackerId,
-      targetType: 'seat',
-      targetId,
-      startedAt: Date.now(),
-      parryWindowMs: 0,
-      outcome: 'hit',
-      dogReason,
-    };
-    room.activeFights.set(fight.id, fight);
-    this.broadcastEvent(room, { type: 'fight:start', fight });
-    this.trackRoomTimer(room, () => {
-      room.activeFights.delete(fight.id);
-    }, DOG_BARK_MS);
   }
 
   /** 被砸的猫看向左右两侧的邻座，优先怪那只无辜的（不是真正丢纸团的） */
@@ -3574,6 +3561,8 @@ export class RoomManager {
       targetSeat,
       spectatorCanPeek: room.settings.spectatorCanPeek,
       isWatchAIOnly: room.isWatchAIOnly,
+      isSinglePlayer: room.isSinglePlayer,
+      revealOpponentHands: Boolean(room.settings.revealOpponentHands),
     });
     return { viewerRole, viewerSeat, canSeeHand };
   }

@@ -638,6 +638,40 @@ export async function createAppServer(options: AppServerOptions = {}) {
       }
 
       switch (type) {
+        case 'room:create_and_join': {
+          const latestUser = store.getUserById(authedUser.id);
+          if (latestUser) authedUser = latestUser;
+          if (activeRoomCode) {
+            rm.handleDisconnect(ws, true);
+            activeRoomCode = null;
+          }
+          const rawSettings = (
+            msg.settings && typeof msg.settings === 'object' ? msg.settings : {}
+          ) as Partial<RoomSettings>;
+          const isSinglePlayer = Boolean(msg.isSinglePlayer);
+          const isWatchAIOnly = Boolean(msg.isWatchAIOnly);
+          const asSpectator = Boolean(msg.asSpectator) || isWatchAIOnly;
+          const watchedSeat =
+            typeof msg.watchedSeat === 'number' && Number.isFinite(msg.watchedSeat)
+              ? Math.trunc(msg.watchedSeat)
+              : 0;
+          const room = rm.createRoom(authedUser, {
+            isSinglePlayer,
+            isWatchAIOnly,
+            settings: {
+              ...rawSettings,
+              birdCount: 2,
+              aiThinkingMode: false,
+            },
+          });
+          const joined = rm.joinRoom(ws, authedUser, room.roomCode, asSpectator, watchedSeat);
+          if ('error' in joined) {
+            sendError(joined.error);
+          } else {
+            activeRoomCode = joined.roomCode;
+          }
+          break;
+        }
         case 'room:join': {
           const latestUser = store.getUserById(authedUser.id);
           if (latestUser) authedUser = latestUser;

@@ -133,9 +133,14 @@ export function shouldRevealSeatHand(params: {
   targetSeat: number;
   spectatorCanPeek: boolean;
   isWatchAIOnly: boolean;
+  isSinglePlayer?: boolean;
+  revealOpponentHands?: boolean;
 }): boolean {
   if (params.phase === 'round_end') return true;
   if (params.viewerRole === 'player') {
+    if (params.isSinglePlayer === true && params.revealOpponentHands === true) {
+      return true;
+    }
     return params.targetSeat === params.viewerSeat;
   }
   const allowPeek = params.spectatorCanPeek || params.isWatchAIOnly;

@@ -129,3 +129,52 @@ test('getSpectatorSeatPose places spectators on side-rear viewing stools outside
   const slot1 = getSpectatorSeatPose(0, 1);
   assert.notEqual(slot0.x, slot1.x, 'multiple spectators behind same seat should occupy distinct slots');
 });
+
+test('shouldRevealSeatHand reveals opponent hands ONLY in single-player practice when revealOpponentHands is enabled', () => {
+  // Single-player + revealOpponentHands: player sees all 4 seats
+  for (let s = 0; s < 4; s++) {
+    assert.equal(
+      shouldRevealSeatHand({
+        phase: 'playing',
+        viewerRole: 'player',
+        viewerSeat: 0,
+        targetSeat: s,
+        spectatorCanPeek: false,
+        isWatchAIOnly: false,
+        isSinglePlayer: true,
+        revealOpponentHands: true,
+      }),
+      true,
+    );
+  }
+  // Single-player + revealOpponentHands=false: only own seat
+  assert.equal(
+    shouldRevealSeatHand({
+      phase: 'playing',
+      viewerRole: 'player',
+      viewerSeat: 0,
+      targetSeat: 2,
+      spectatorCanPeek: false,
+      isWatchAIOnly: false,
+      isSinglePlayer: true,
+      revealOpponentHands: false,
+    }),
+    false,
+  );
+  // Multiplayer: NEVER reveals opponent seats even if revealOpponentHands is true
+  for (const oppSeat of [1, 2, 3]) {
+    assert.equal(
+      shouldRevealSeatHand({
+        phase: 'playing',
+        viewerRole: 'player',
+        viewerSeat: 0,
+        targetSeat: oppSeat,
+        spectatorCanPeek: true,
+        isWatchAIOnly: false,
+        isSinglePlayer: false,
+        revealOpponentHands: true,
+      }),
+      false,
+    );
+  }
+});

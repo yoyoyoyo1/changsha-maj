@@ -15,6 +15,7 @@ import {
 import type { PaipuAIReview, PaipuRecord, UserProfile } from '../src/shared/types.ts';
 import {
   analyzeRoundDecisions,
+  buildAIAdvice,
   listAIProfileOptions,
   loadDefaultGamePolicy,
   policyMatchesProfile,
@@ -444,6 +445,21 @@ test('AI 一选提示与牌谱复盘分析可输出合法 Top-3、预期净分�
       '故意选最差动作时应识别出至少 1 次恶手或疑问手',
     );
     assert.ok(review.decisions.every((d) => Number.isFinite(d.expectedValue) && d.candidates.length >= 1));
+    assert.ok(
+      review.decisions.every((d) => Array.isArray(d.hand) && d.hand.length > 0),
+      '每手复盘决策都应保存当时的暗手牌快照',
+    );
+    const discardDecisions = review.decisions.filter((d) => d.turnPhase === 'discard');
+    assert.ok(discardDecisions.length > 0, '样本中应包含出牌阶段决策');
+    assert.ok(
+      discardDecisions.every(
+        (d) =>
+          d.playerUkeire !== undefined &&
+          Number.isInteger(d.playerUkeire.shanten) &&
+          d.top1Ukeire !== undefined,
+      ),
+      '出牌阶段复盘决策应自动算出玩家与 AI 一选的有效进张',
+    );
   } finally {
     await manager.flushPendingReviews();
     manager.destroy();
@@ -565,4 +581,57 @@ test('ONNX 推理异常时自动回退规则 AI，过期异步结果被丢弃', 
   } finally {
     manager.destroy();
   }
+});
+
+test('buildAIAdvice 与 analyzeRoundDecisions 正确透传神经网络危险张清单', async () => {
+  const table = loadOrBuildSuitTable();
+  const engine = new RuleAdapter(70261223, { dealerSeat: 0, kamoMode: true, birdCount: 2 }, table);
+  let discardView = engine.getPublicState(engine.getDecisionSeat());
+  for (let i = 0; i < 20 && discardView.turnPhase !== 'discard'; i++) {
+    const seat = engine.getDecisionSeat();
+    const v = engine.getPublicState(seat);
+    engine.stepById(encodeAction(v, v.legalActions[0]), seat);
+    discardView = engine.getPublicState(engine.getDecisionSeat());
+  }
+  assert.equal(discardView.turnPhase, 'discard');
+  const hotTile = discardView.hand[0];
+  const warmTile = discardView.hand.find((t) => t !== hotTile) ?? discardView.hand[1];
+  const danger = new Float32Array(27);
+  danger[hotTile] = 0.27;
+  danger[warmTile] = 0.11;
+
+  const logits = new Float32Array(171);
+  for (const id of discardView.legalActionIds) logits[id] = 0.1;
+  logits[discardView.legalActionIds[0]] = 3.0;
+
+  const mockPolicy: GameAIPolicy = {
+    name: 'danger-mock',
+    table,
+    async predict(views) {
+      return views.map((v) => ({
+        id: v.legalActionIds[0],
+        action: v.legalActions[0],
+        value: 0.5,
+        logits,
+        danger,
+      }));
+    },
+    async release() {},
+  };
+
+  const advice = await buildAIAdvice(mockPolicy, discardView, 7);
+  assert.ok(advice.dangerHandTiles && advice.dangerHandTiles.length >= 2);
+  assert.equal(advice.dangerHandTiles[0].tile, hotTile);
+  assert.equal(advice.dangerHandTiles[0].level, 'danger');
+  assert.equal(advice.dangerHandTiles[1].tile, warmTile);
+  assert.equal(advice.dangerHandTiles[1].level, 'warn');
+
+  const review = await analyzeRoundDecisions(mockPolicy, [
+    { view: discardView, playerActionId: discardView.legalActionIds[0] },
+  ]);
+  assert.ok(review);
+  const step1 = review.decisions[0];
+  assert.ok(step1.dangerTiles && step1.dangerTiles.length >= 2);
+  assert.equal(step1.dangerTiles[0].tile, hotTile);
+  assert.equal(step1.dangerTiles[0].level, 'danger');
 });

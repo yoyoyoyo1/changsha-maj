@@ -35,6 +35,7 @@ import type {
 } from '../engine/mahjongSceneController';
 import type {
   AIAdviceResult,
+  HandTileRiskEntry,
   SelfAction,
   ReactionAction,
   CameraPreset,
@@ -103,6 +104,7 @@ interface GameHudProps {
   onSetCameraPreset: (p: CameraPreset) => void;
   onSetCamera25dHeight?: (height: number) => void;
   onToggleTrainingMode: () => void;
+  onToggleRevealOpponentHands?: () => void;
   onToggleFocusMode: () => void;
   onToggleMute: () => void;
   onOpenSettings: () => void;
@@ -742,6 +744,7 @@ export const GameHud: React.FC<GameHudProps> = React.memo(({
   onSetCameraPreset,
   onSetCamera25dHeight,
   onToggleTrainingMode,
+  onToggleRevealOpponentHands,
   onToggleFocusMode,
   onToggleMute,
   onOpenSettings,
@@ -770,6 +773,7 @@ export const GameHud: React.FC<GameHudProps> = React.memo(({
   const [discard, setDiscard] = useState<RoomStateSnapshot['lastDiscard']>(null);
   const [visibleAnimId, setVisibleAnimId] = useState<number | null>(null);
   const [nnAdvice, setNnAdvice] = useState<AIAdviceResult | null>(null);
+  const [nnAdviceShowPanel, setNnAdviceShowPanel] = useState(false);
   const [nnAdviceLoading, setNnAdviceLoading] = useState(false);
   const [nnAdviceError, setNnAdviceError] = useState<string | null>(null);
   const [nnAdviceDismissedTurn, setNnAdviceDismissedTurn] = useState<number | null>(null);
@@ -779,6 +783,7 @@ export const GameHud: React.FC<GameHudProps> = React.memo(({
 
   useEffect(() => {
     setNnAdvice(null);
+    setNnAdviceShowPanel(false);
     setNnAdviceError(null);
     setNnAdviceLoading(false);
     setNnAdviceDismissedTurn(null);
@@ -818,23 +823,31 @@ export const GameHud: React.FC<GameHudProps> = React.memo(({
   // 仅单人练习局开放 AI 训练 / AI 一选 / 读牌雷达；好友开黑包厢全程禁用
   const aiAssistAllowed = room.isSinglePlayer;
 
-  const handleRequestNNAdvice = useCallback(async () => {
-    if (!aiAssistAllowed) return;
-    const reqTurnId = room.turnId;
-    setNnAdviceDismissedTurn(null);
-    setNnAdviceLoading(true);
-    setNnAdviceError(null);
-    try {
-      const res = await api.getRoomAIAdvice(room.roomCode);
-      if (res.advice.turnId === reqTurnId) {
-        setNnAdvice(res.advice);
+  const handleRequestNNAdvice = useCallback(
+    async (openPanel = true) => {
+      if (!aiAssistAllowed) return;
+      const reqTurnId = room.turnId;
+      if (openPanel) {
+        setNnAdviceDismissedTurn(null);
+        setNnAdviceShowPanel(true);
       }
-    } catch (err) {
-      setNnAdviceError(err instanceof Error ? err.message : '获取 AI 一选失败');
-    } finally {
-      setNnAdviceLoading(false);
-    }
-  }, [aiAssistAllowed, room.roomCode, room.turnId]);
+      setNnAdviceLoading(true);
+      setNnAdviceError(null);
+      try {
+        const res = await api.getRoomAIAdvice(room.roomCode);
+        if (res.advice.turnId === reqTurnId) {
+          setNnAdvice(res.advice);
+        }
+      } catch (err) {
+        if (openPanel) {
+          setNnAdviceError(err instanceof Error ? err.message : '获取 AI 一选失败');
+        }
+      } finally {
+        setNnAdviceLoading(false);
+      }
+    },
+    [aiAssistAllowed, room.roomCode, room.turnId],
+  );
 
   const handleRequestTileRadar = useCallback(async () => {
     if (!aiAssistAllowed) return;
@@ -1139,11 +1152,34 @@ export const GameHud: React.FC<GameHudProps> = React.memo(({
     aiAssistAllowed && nnAdvice && nnAdvice.turnId === room.turnId && room.phase === 'playing'
       ? nnAdvice
       : null;
+  const showNNAdvicePanel = Boolean(
+    activeNNAdvice &&
+      (trainingMode || nnAdviceShowPanel) &&
+      nnAdviceDismissedTurn !== room.turnId,
+  );
   const activeTileRadar =
     aiAssistAllowed && tileRadar && tileRadar.turnId === room.turnId && room.phase === 'playing'
       ? tileRadar
       : null;
-  const nnTop1 = activeNNAdvice?.candidates[0] ?? null;
+  const nnTop1 = showNNAdvicePanel ? (activeNNAdvice?.candidates[0] ?? null) : null;
+
+  const activeDangerHandTiles = useMemo<HandTileRiskEntry[]>(() => {
+    if (!aiAssistAllowed || room.phase !== 'playing' || room.viewerRole !== 'player' || !isMyDiscardTurn) {
+      return [];
+    }
+    if (activeTileRadar && activeTileRadar.dangerHandTiles.length > 0) {
+      return activeTileRadar.dangerHandTiles;
+    }
+    return activeNNAdvice?.dangerHandTiles ?? [];
+  }, [aiAssistAllowed, room.phase, room.viewerRole, isMyDiscardTurn, activeTileRadar, activeNNAdvice]);
+
+  const dangerTileMap = useMemo(() => {
+    const map = new Map<TileCode, HandTileRiskEntry>();
+    for (const entry of activeDangerHandTiles) {
+      map.set(entry.tile, entry);
+    }
+    return map;
+  }, [activeDangerHandTiles]);
 
   const canRequestNNAdvice = Boolean(
     aiAssistAllowed &&
@@ -1155,23 +1191,30 @@ export const GameHud: React.FC<GameHudProps> = React.memo(({
         (room.turnPhase === 'haidi' && room.currentTurnSeat === room.viewerSeat)),
   );
 
-  // 训练模式开启时自动请求神经网络 AI 一选（仅单人局生效）
+  // 单人练习局自动请求：训练模式开时展示 AI 一选+危险张；训练模式关时仅在出牌回合静默拉取手牌危险张预警
   useEffect(() => {
     if (
       !aiAssistAllowed ||
-      !trainingMode ||
-      !canRequestNNAdvice ||
       activeNNAdvice ||
       nnAdviceLoading ||
-      nnAdviceError ||
-      nnAdviceDismissedTurn === room.turnId
+      nnAdviceError
     ) {
       return;
     }
-    void handleRequestNNAdvice();
+    if (trainingMode && canRequestNNAdvice && nnAdviceDismissedTurn !== room.turnId) {
+      void handleRequestNNAdvice(true);
+      return;
+    }
+    if (!trainingMode && isMyDiscardTurn && room.phase === 'playing' && room.viewerRole === 'player') {
+      void handleRequestNNAdvice(false);
+    }
   }, [
+    aiAssistAllowed,
     trainingMode,
     canRequestNNAdvice,
+    isMyDiscardTurn,
+    room.phase,
+    room.viewerRole,
     activeNNAdvice,
     nnAdviceLoading,
     nnAdviceError,
@@ -1181,7 +1224,7 @@ export const GameHud: React.FC<GameHudProps> = React.memo(({
   ]);
 
   const hasHandTopMarkers =
-    hasTingMarkers || Boolean(nnTop1?.actionType === 'discard');
+    hasTingMarkers || Boolean(nnTop1?.actionType === 'discard') || dangerTileMap.size > 0;
 
   useEffect(() => {
     onTingMarkersChange?.(hasHandTopMarkers);
@@ -1340,6 +1383,32 @@ export const GameHud: React.FC<GameHudProps> = React.memo(({
             </button>
           )}
 
+          {room.viewerRole === 'player' && aiAssistAllowed && onToggleRevealOpponentHands && (
+            <button
+              type="button"
+              data-testid="hud-reveal-opponents-toggle"
+              onClick={onToggleRevealOpponentHands}
+              aria-pressed={Boolean(room.settings.revealOpponentHands)}
+              title={
+                room.settings.revealOpponentHands
+                  ? '单人练习明牌已开启（点击恢复隐藏对手手牌）'
+                  : '单人练习：点击直接显示三家对手手牌'
+              }
+              className={`th-pill inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-bold transition-colors whitespace-nowrap max-sm:h-7 max-sm:px-1.5 max-sm:text-[10px] [@media(max-height:520px)]:h-7 [@media(max-height:520px)]:px-1.5 [@media(max-height:520px)]:text-[10px] ${
+                room.settings.revealOpponentHands
+                  ? 'border-[#e6c46d]/85 bg-[#3d2810]/95 text-[#ffe8ab]'
+                  : 'text-[#dfd0b8] hover:border-[#dfc070]'
+              }`}
+            >
+              {room.settings.revealOpponentHands ? (
+                <Eye className="h-3.5 w-3.5 text-[#f2cd72]" />
+              ) : (
+                <EyeOff className="h-3.5 w-3.5 text-[#bba486]" />
+              )}
+              <span>{room.settings.revealOpponentHands ? '明牌中' : '看对手牌'}</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setShowGearMenu((v) => !v)}
@@ -1471,6 +1540,24 @@ export const GameHud: React.FC<GameHudProps> = React.memo(({
                         <Lightbulb className="h-3.5 w-3.5" />
                         <span>AI 训练</span>
                       </button>
+                      {onToggleRevealOpponentHands && (
+                        <button
+                          type="button"
+                          onClick={onToggleRevealOpponentHands}
+                          className={`inline-flex items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 text-xs font-bold transition-colors ${
+                            room.settings.revealOpponentHands
+                              ? 'border-[#e6c46d]/80 bg-[#3d2810]/95 text-[#ffe8ab]'
+                              : 'border-[#4a3220] bg-[#24160e] text-[#dfd0b8] hover:border-[#dfc070]/60'
+                          }`}
+                        >
+                          {room.settings.revealOpponentHands ? (
+                            <Eye className="h-3.5 w-3.5 text-[#f2cd72]" />
+                          ) : (
+                            <EyeOff className="h-3.5 w-3.5" />
+                          )}
+                          <span>{room.settings.revealOpponentHands ? '对手明牌' : '看对手牌'}</span>
+                        </button>
+                      )}
                       {room.phase === 'playing' && (
                         <button
                           type="button"
@@ -1729,10 +1816,11 @@ export const GameHud: React.FC<GameHudProps> = React.memo(({
       </div>
       )}
 
-      {/* ==================== 手牌上方可听打张角标、AI 一选角标与亮牌角标 ==================== */}
+      {/* ==================== 手牌上方可听打张角标、AI 一选角标、危险张预警与亮牌角标 ==================== */}
       {handTileAnchors.length > 0 &&
         (hasTingMarkers ||
           Boolean(nnTop1?.actionType === 'discard') ||
+          dangerTileMap.size > 0 ||
           handTileAnchors.some((a) => a.qishouRevealed)) && (
           <div className="pointer-events-none fixed inset-0 z-[22] overflow-hidden">
             {handTileAnchors.map((anchor) => {
@@ -1743,14 +1831,17 @@ export const GameHud: React.FC<GameHudProps> = React.memo(({
               const isNNTop1Tile =
                 Boolean(nnTop1 && nnTop1.actionType === 'discard' && nnTop1.tile === anchor.code) &&
                 anchor.playable !== false;
+              const dangerEntry =
+                anchor.playable !== false ? dangerTileMap.get(anchor.code) : undefined;
               const isRevealedTile = Boolean(anchor.qishouRevealed);
-              if (!opt && !isNNTop1Tile && !isRevealedTile) return null;
+              if (!opt && !isNNTop1Tile && !dangerEntry && !isRevealedTile) return null;
               const isActive = anchor.key === selectedHandKey;
               const isBest =
                 Boolean(opt) &&
                 discardTingOptions.length > 1 &&
                 opt!.totalRemaining > 0 &&
                 opt!.totalRemaining === bestDiscardRemaining;
+              const dangerPct = dangerEntry ? Math.round(dangerEntry.risk * 100) : 0;
               return (
                 <div
                   key={anchor.key}
@@ -1763,6 +1854,19 @@ export const GameHud: React.FC<GameHudProps> = React.memo(({
                     {isNNTop1Tile && (
                       <span className="inline-flex items-center rounded-full border border-[#8cf0c3]/95 bg-gradient-to-b from-[#1f7a58] to-[#114a34] px-1.5 py-[2px] text-[10px] leading-none font-extrabold tracking-tight text-[#ecfff6] shadow-[0_2px_8px_rgba(45,190,130,0.55)] [@media(max-height:520px)]:px-1 [@media(max-height:520px)]:text-[9px]">
                         AI一选
+                      </span>
+                    )}
+                    {dangerEntry && (
+                      <span
+                        data-testid={`hand-danger-badge-${anchor.code}`}
+                        className={`font-num tabular-nums inline-flex items-center rounded-full border px-1.5 py-[2px] text-[10px] leading-none font-extrabold tracking-tight shadow-md [@media(max-height:520px)]:px-1 [@media(max-height:520px)]:text-[9px] ${
+                          dangerEntry.level === 'danger'
+                            ? 'border-[#fca5a5]/95 bg-gradient-to-b from-[#991b1b] to-[#5c1111] text-[#fff1f2] shadow-[0_2px_8px_rgba(220,38,38,0.55)]'
+                            : 'border-[#fcd34d]/90 bg-gradient-to-b from-[#78350f] to-[#451a03] text-[#fef3c7] shadow-[0_2px_8px_rgba(217,119,6,0.45)]'
+                        }`}
+                      >
+                        {dangerEntry.level === 'danger' ? '危' : '慎'}
+                        {dangerPct}%
                       </span>
                     )}
                     {isRevealedTile && (
@@ -1789,13 +1893,17 @@ export const GameHud: React.FC<GameHudProps> = React.memo(({
                     className={`h-0 w-0 border-x-[4px] border-t-[4px] border-x-transparent ${
                       isNNTop1Tile
                         ? 'border-t-[#8cf0c3]'
-                        : opt
-                          ? isActive
-                            ? 'border-t-[#fff1b8]'
-                            : isBest
-                              ? 'border-t-[#f5d57c]'
-                              : 'border-t-[#d6b164]/85'
-                          : 'border-t-[#f5d88b]/90'
+                        : dangerEntry
+                          ? dangerEntry.level === 'danger'
+                            ? 'border-t-[#fca5a5]'
+                            : 'border-t-[#fcd34d]'
+                          : opt
+                            ? isActive
+                              ? 'border-t-[#fff1b8]'
+                              : isBest
+                                ? 'border-t-[#f5d57c]'
+                                : 'border-t-[#d6b164]/85'
+                            : 'border-t-[#f5d88b]/90'
                     }`}
                   />
                 </div>
@@ -2269,8 +2377,8 @@ export const GameHud: React.FC<GameHudProps> = React.memo(({
             </div>
           )}
 
-          {/* 神经网络 AI 一选浮层（展示 Top-3 动作偏好与预期净分） */}
-          {(activeNNAdvice || nnAdviceError) && (
+          {/* 神经网络 AI 一选浮层（展示 Top-3 动作偏好、预期净分与手牌危险张） */}
+          {(showNNAdvicePanel || nnAdviceError) && (
             <div className="pointer-events-auto mb-1 w-[min(calc(100vw-24px),392px)] rounded-xl border border-[#5ed8a5]/75 bg-[#0f241b]/97 px-3 py-2 shadow-[0_8px_24px_rgba(0,0,0,0.55)]">
               {nnAdviceError ? (
                 <div className="flex items-center justify-between gap-2 text-[11px] text-[#ffb8ae]">
@@ -2317,7 +2425,7 @@ export const GameHud: React.FC<GameHudProps> = React.memo(({
                         type="button"
                         onClick={() => {
                           setNnAdviceDismissedTurn(room.turnId);
-                          setNnAdvice(null);
+                          setNnAdviceShowPanel(false);
                         }}
                         className="text-[11px] text-[#8eb6a3] hover:text-white"
                         aria-label="收起 AI 一选"
@@ -2329,6 +2437,8 @@ export const GameHud: React.FC<GameHudProps> = React.memo(({
                   <div className="space-y-1">
                     {activeNNAdvice.candidates.map((cand, idx) => {
                       const isDiscard = cand.actionType === 'discard' && cand.tile !== undefined;
+                      const candDanger =
+                        isDiscard && cand.tile !== undefined ? dangerTileMap.get(cand.tile) : undefined;
                       return (
                         <button
                           key={cand.id}
@@ -2353,6 +2463,18 @@ export const GameHud: React.FC<GameHudProps> = React.memo(({
                               #{idx + 1}
                             </span>
                             <span className="min-w-[84px] text-xs font-bold">{cand.label}</span>
+                            {candDanger && (
+                              <span
+                                className={`font-num shrink-0 rounded px-1 py-[1px] text-[9px] font-bold ${
+                                  candDanger.level === 'danger'
+                                    ? 'bg-[#5c1614] text-[#ffd6d2]'
+                                    : 'bg-[#452a0c] text-[#fde68a]'
+                                }`}
+                              >
+                                {candDanger.level === 'danger' ? '危' : '慎'}
+                                {Math.round(candDanger.risk * 100)}%
+                              </span>
+                            )}
                             <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[#0a1a13]">
                               <div
                                 className={`h-full rounded-full ${
@@ -2373,20 +2495,81 @@ export const GameHud: React.FC<GameHudProps> = React.memo(({
                       );
                     })}
                   </div>
+                  {activeDangerHandTiles.length > 0 && (
+                    <div
+                      data-testid="hud-danger-strip"
+                      className="flex flex-wrap items-center gap-1 border-t border-[#26513e]/80 pt-1.5 text-[10px]"
+                    >
+                      <span className="font-bold text-[#ffb4ac]">危险张：</span>
+                      {activeDangerHandTiles.slice(0, 5).map((item) => (
+                        <button
+                          key={item.tile}
+                          type="button"
+                          onClick={() => selectDiscardOptionTile(item.tile)}
+                          className={`font-num inline-flex items-center gap-0.5 rounded border px-1.5 py-[1px] font-bold transition-transform hover:scale-105 ${
+                            item.level === 'danger'
+                              ? 'border-[#f87171]/80 bg-[#521614] text-[#ffd6d2]'
+                              : 'border-[#fbbf24]/75 bg-[#3d260b] text-[#fde68a]'
+                          }`}
+                        >
+                          <span>{item.label}</span>
+                          <span>{item.level === 'danger' ? '危' : '慎'}</span>
+                          <span className="tabular-nums">{Math.round(item.risk * 100)}%</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
               ) : null}
             </div>
           )}
+
+          {/* 单人练习精简危险张预警条（未展开 AI 一选 / 读牌雷达时自动提示高危与警戒手牌） */}
+          {!showNNAdvicePanel &&
+            !activeTileRadar &&
+            activeDangerHandTiles.length > 0 &&
+            isMyDiscardTurn && (
+              <div
+                data-testid="hud-danger-strip"
+                className="pointer-events-auto mb-0.5 flex max-w-[min(calc(100vw-24px),420px)] flex-wrap items-center justify-center gap-1.5 rounded-xl border border-[#f87171]/60 bg-[#251110]/94 px-2.5 py-1.5 text-[11px] shadow-[0_6px_18px_rgba(0,0,0,0.48)]"
+              >
+                <span className="font-bold text-[#ffb4ac]">危险张预警</span>
+                {activeDangerHandTiles.slice(0, 5).map((item) => (
+                  <button
+                    key={item.tile}
+                    type="button"
+                    onClick={() => selectDiscardOptionTile(item.tile)}
+                    className={`font-num inline-flex items-center gap-0.5 rounded border px-1.5 py-[1px] text-[10px] font-bold transition-transform hover:scale-105 ${
+                      item.level === 'danger'
+                        ? 'border-[#f87171]/80 bg-[#521614] text-[#ffd6d2]'
+                        : 'border-[#fbbf24]/75 bg-[#3d260b] text-[#fde68a]'
+                    }`}
+                  >
+                    <span>{item.label}</span>
+                    <span>{item.level === 'danger' ? '高危' : '警戒'}</span>
+                    <span className="tabular-nums">{Math.round(item.risk * 100)}%</span>
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  disabled={tileRadarLoading}
+                  onClick={() => void handleRequestTileRadar()}
+                  className="rounded border border-[#63b3ed]/50 bg-[#122b40] px-1.5 py-[1px] text-[10px] font-semibold text-[#bae0ff] hover:border-[#7cc4ff]"
+                >
+                  看三家听口
+                </button>
+              </div>
+            )}
 
           <div className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-2.5 sm:gap-3 max-sm:gap-2 [@media(max-height:520px)]:gap-1.5">
             {trainingMode && canRequestNNAdvice && (
               <button
                 type="button"
                 disabled={nnAdviceLoading}
-                onClick={() => void handleRequestNNAdvice()}
+                onClick={() => void handleRequestNNAdvice(true)}
                 title="调用神经网络快速查询当前回合 AI 一选与 Top-3 推荐"
                 className={`inline-flex h-[40px] items-center gap-1.5 rounded-xl border px-3 text-xs font-bold shadow-md transition-all active:scale-95 disabled:opacity-60 max-sm:h-[36px] max-sm:px-2.5 [@media(max-height:520px)]:h-[34px] ${
-                  activeNNAdvice
+                  showNNAdvicePanel
                     ? 'border-[#7cf2be] bg-[#16523a] text-[#ecfff6]'
                     : 'border-[#48a87e]/80 bg-[#123628]/92 text-[#b8f5da] hover:border-[#7cf2be] hover:bg-[#184b36]'
                 }`}
@@ -2756,6 +2939,20 @@ export const GameHud: React.FC<GameHudProps> = React.memo(({
                         <span className="font-num rounded bg-[#f0cf7b]/15 px-1.5 py-[1px] text-[10px] font-bold text-[#f4d78b]">
                           公开余 {computePublicRemainingCount(room, focusedTileCode)} 张
                         </span>
+                        {dangerTileMap.has(focusedTileCode) && (() => {
+                          const entry = dangerTileMap.get(focusedTileCode)!;
+                          return (
+                            <span
+                              className={`font-num rounded px-1.5 py-[1px] text-[10px] font-bold ${
+                                entry.level === 'danger'
+                                  ? 'bg-[#561614] text-[#ffd6d2]'
+                                  : 'bg-[#40280c] text-[#fde68a]'
+                              }`}
+                            >
+                              点炮率 {Math.round(entry.risk * 100)}%
+                            </span>
+                          );
+                        })()}
                       </div>
                       <div className="mt-0.5 text-[10px] text-[#bfa888]">
                         {isMyDiscardTurn && selectedHandKey

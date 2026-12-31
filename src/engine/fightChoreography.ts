@@ -259,11 +259,6 @@ export class FightChoreographer {
 
   constructor(scene: THREE.Scene) {
     this.scene = scene;
-    // 空闲时先下载狗狗模型，第一次狗叫时就能直接变
-    const idle = (globalThis as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback;
-    idle?.(() => {
-      if (!this.disposed) this.ensureDogTemplate();
-    }, { timeout: 10000 });
 
     // 42 颗泼茶水花/庆祝彩纸合批为 1 个 InstancedMesh（42 -> 0/1 Draw Call）
     const SPLASH_CAPACITY = 42;

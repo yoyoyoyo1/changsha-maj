@@ -202,6 +202,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 onToggle={() => onChange({ trainingMode: !settings.trainingMode })}
               />
               <ToggleRow
+                label="单人练习显示对手手牌"
+                desc="仅单人练习局生效，好友开黑强制禁用；开启后可在牌桌上直接明牌查看三家 AI 手牌"
+                checked={settings.revealOpponentHands}
+                onToggle={() => onChange({ revealOpponentHands: !settings.revealOpponentHands })}
+              />
+              <ToggleRow
                 label="出牌牌面提示"
                 desc="对手或自己出牌时在中央骰子区弹出精简方形牌面提示"
                 checked={settings.showDiscardPreview}

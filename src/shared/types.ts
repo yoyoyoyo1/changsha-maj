@@ -127,6 +127,8 @@ export interface RoomSettings {
   aiProfile?: AIProfileId;
   /** 四个座位独立的 AI 难度配置（东/南/西/北），未传时默认回退到 aiProfile。 */
   seatAIProfiles?: SeatAIDifficulties;
+  /** 单人练习局明牌显示对手手牌开关（仅单人练习房允许开启，好友房强制关闭）。 */
+  revealOpponentHands?: boolean;
   /** @deprecated 已移除 AI 深度思考，仅保留可选字段兼容旧客户端消息。 */
   aiThinkingMode?: boolean;
 }
@@ -469,9 +471,30 @@ export interface AIAdviceResult {
   modelName: string;
   expectedValue: number;
   candidates: AIActionCandidate[];
+  /** 当前手牌的点炮危险张评估（来自模型 danger 头，仅出牌阶段且单人练习房返回）。 */
+  dangerHandTiles?: HandTileRiskEntry[];
 }
 
 export type AIDecisionRating = 'match' | 'good' | 'inaccuracy' | 'blunder';
+
+export interface ReviewUkeireTile {
+  tile: TileCode;
+  remaining: number;
+  isDaHu?: boolean;
+}
+
+export interface ReviewUkeireSummary {
+  /** 动作后的向听数（0 = 听牌，1 = 1向听，...） */
+  shanten: number;
+  /** 有效进张门数（仍有剩余张数的牌种数） */
+  types: number;
+  /** 有效进张总剩余张数 */
+  totalCount: number;
+  /** 具体有效进张牌与各自剩余张数 */
+  tiles: ReviewUkeireTile[];
+  /** 吃/碰后模拟最优打出的牌（用于展示副露后牌效） */
+  followupDiscard?: TileCode;
+}
 
 export interface PaipuAIDecisionReview {
   step: number;
@@ -487,12 +510,26 @@ export interface PaipuAIDecisionReview {
   valueDelta: number;
   logitGap: number;
   rating: AIDecisionRating;
+  /** 当时的暗手牌（不含刚摸入的 drawnTile，按牌码升序） */
+  hand?: TileCode[];
+  /** 出牌阶段刚摸进来的那张牌（吃碰后或非摸牌阶段为 null） */
+  drawnTile?: TileCode | null;
+  /** 响应阶段他家打出触发吃/碰/杠/胡的牌 */
+  offeredTile?: TileCode;
+  /** 当时本人已有的副露 */
+  melds?: Meld[];
+  /** 玩家所选动作后的向听与有效进张 */
+  playerUkeire?: ReviewUkeireSummary;
+  /** AI 一选动作后的向听与有效进张 */
+  top1Ukeire?: ReviewUkeireSummary;
   /** 相比 AI 一选的动作期望分差（正数表示少赚/多亏的真实分数，需模型提供 action_q）。 */
   qLoss?: number;
   /** 玩家所打牌的点炮风险估计（0~1，仅出牌阶段有值）。 */
   playerDanger?: number;
   /** AI 一选所打牌的点炮风险估计（0~1，仅出牌阶段有值）。 */
   top1Danger?: number;
+  /** 当时手牌中的警戒/高危危险张列表（由模型 danger 头导出，仅出牌阶段）。 */
+  dangerTiles?: HandTileRiskEntry[];
   /** 人话复盘教练标签（如「防炮提醒」「吃碰后患」「错失听牌」「精准防守」「关键胜负手」）。 */
   coachTags?: string[];
   /** 人话复盘教练单步点评。 */

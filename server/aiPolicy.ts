@@ -26,6 +26,11 @@ import {
   normalizeAIProfile,
 } from '../src/shared/matchConfig.ts';
 import { sortTiles, tileLabel } from '../src/shared/mahjongRules.ts';
+import {
+  buildHandDangerEntries,
+  collectKnownCounts,
+  evaluateActionUkeire,
+} from '../src/shared/reviewHandAnalysis.ts';
 import type {
   AIActionCandidate,
   AIAdviceResult,
@@ -225,6 +230,10 @@ export async function buildAIAdvice(
 ): Promise<AIAdviceResult> {
   const pred = existingPred ?? (await policy.predict([view]))[0];
   const { candidates } = extractTopCandidates(view, pred.logits, pred.id, 3);
+  const dangerHandTiles =
+    view.turnPhase === 'discard'
+      ? buildHandDangerEntries(view.hand, view.drawnTile, pred.danger)
+      : undefined;
   return {
     turnId,
     turnPhase: view.turnPhase as AIAdviceResult['turnPhase'],
@@ -232,6 +241,7 @@ export async function buildAIAdvice(
     modelName: policy.name,
     expectedValue: Number(pred.value.toFixed(2)),
     candidates,
+    ...(dangerHandTiles && dangerHandTiles.length > 0 ? { dangerHandTiles } : {}),
   };
 }
 
@@ -367,6 +377,44 @@ export async function analyzeRoundDecisions(
       logitGap,
     });
 
+    const sortedHand = sortTiles(view.hand);
+    const myMelds = (view.players[view.seatIndex]?.melds ?? []).map((m) => ({
+      ...m,
+      tiles: [...m.tiles],
+    }));
+    const knownCounts = collectKnownCounts(sortedHand, view.drawnTile, view.players);
+    const kamoMode = Boolean(view.settings?.kamoMode);
+    const playerUkeire = evaluateActionUkeire({
+      hand: sortedHand,
+      drawnTile: view.drawnTile,
+      offeredTile: offered,
+      melds: myMelds,
+      knownCounts,
+      kamoMode,
+      actionType: playerAction.type,
+      tile: 'tile' in playerAction ? playerAction.tile : offered,
+      chiPair: playerAction.type === 'chi' ? playerAction.chiPair : undefined,
+    });
+    const top1Ukeire =
+      playerActionId === top1.id
+        ? playerUkeire
+        : evaluateActionUkeire({
+            hand: sortedHand,
+            drawnTile: view.drawnTile,
+            offeredTile: offered,
+            melds: myMelds,
+            knownCounts,
+            kamoMode,
+            actionType: top1.actionType,
+            tile: top1.tile,
+            chiPair: top1.chiPair,
+          });
+
+    const dangerTiles =
+      phase === 'discard'
+        ? buildHandDangerEntries(sortedHand, view.drawnTile, pred.danger)
+        : [];
+
     decisions.push({
       step: decisions.length + 1,
       turnPhase: phase,
@@ -381,9 +429,16 @@ export async function analyzeRoundDecisions(
       valueDelta,
       logitGap,
       rating,
+      hand: sortedHand,
+      drawnTile: view.drawnTile,
+      ...(offered !== undefined ? { offeredTile: offered } : {}),
+      ...(myMelds.length > 0 ? { melds: myMelds } : {}),
+      ...(playerUkeire ? { playerUkeire } : {}),
+      ...(top1Ukeire ? { top1Ukeire } : {}),
       qLoss: coach.qLoss,
       playerDanger: coach.playerDanger,
       top1Danger: coach.top1Danger,
+      ...(dangerTiles.length > 0 ? { dangerTiles } : {}),
       coachTags: coach.coachTags.length > 0 ? coach.coachTags : undefined,
       coachComment: coach.coachComment,
     });

@@ -327,6 +327,7 @@ function buildTileReadingRadarFromWorlds(
   turnId = 0,
   oppTenpai?: Float32Array,
   oppThreat?: Float32Array,
+  nnDanger?: Float32Array,
 ): TileReadingRadar {
   const viewer = view.seatIndex;
   const kamoMode = view.settings.kamoMode;
@@ -413,24 +414,30 @@ function buildTileReadingRadarFromWorlds(
     });
   }
 
-  // 对我方当前手牌（含刚摸起的牌）做放铳风险排序，标出最需警戒的牌
+  // 对我方当前手牌（含刚摸起的牌）做放铳风险排序，融合神经网 danger 头与多世界采样
   const ownUniqueTiles = Array.from(
     new Set([
       ...view.hand,
       ...(view.drawnTile !== null ? [view.drawnTile] : []),
     ]),
   );
+  const hasNNDanger = Boolean(nnDanger && nnDanger.length >= 27);
   const dangerHandTiles: HandTileRiskEntry[] = ownUniqueTiles
     .map((tile) => {
-      const raw = Math.min(0.99, overallTileRisk[tile]);
-      const risk = Number(raw.toFixed(3));
+      const mcRisk = Math.min(0.99, overallTileRisk[tile]);
+      const nnRisk = hasNNDanger
+        ? Math.max(0, Math.min(0.99, Number(nnDanger![tile]) || 0))
+        : undefined;
+      const blended =
+        nnRisk !== undefined ? Math.min(0.99, Math.max(nnRisk, 0.7 * nnRisk + 0.3 * mcRisk)) : mcRisk;
+      const risk = Number(blended.toFixed(3));
       const level: HandTileRiskEntry['level'] =
-        risk >= 0.28 ? 'danger' : risk >= 0.12 ? 'warn' : 'safe';
+        risk >= 0.16 ? 'danger' : risk >= 0.08 ? 'warn' : 'safe';
       return { tile, label: tileLabel(tile), risk, level };
     })
-    .filter((x) => x.risk >= 0.04)
+    .filter((x) => x.risk >= 0.08)
     .sort((a, b) => b.risk - a.risk || a.tile - b.tile)
-    .slice(0, 4);
+    .slice(0, 6);
 
   return {
     turnId,
@@ -444,12 +451,19 @@ function buildTileReadingRadarFromWorlds(
 /**
  * 100% 公平无透视的「读牌雷达」：
  * - 仅从 PlayerView 采样 W 组守恒世界，统计三家听牌率、牌型倾向与高危听口；
- * - 全程纯 TS ~3-12ms 完成，无需神经网络也可运行。
+ * - 若传入同回合神经网络预测，融合模型 danger / oppTenpai / oppThreat 提升危险张准确度。
  */
 export function buildTileReadingRadar(
   view: PlayerView,
   table: SuitTable,
-  options: { worlds?: number; seed?: number; turnId?: number } = {},
+  options: {
+    worlds?: number;
+    seed?: number;
+    turnId?: number;
+    nnDanger?: Float32Array;
+    oppTenpai?: Float32Array;
+    oppThreat?: Float32Array;
+  } = {},
 ): TileReadingRadar | null {
   const t0 = performance.now();
   const targetWorlds = Math.max(4, Math.min(24, options.worlds ?? 16));
@@ -472,5 +486,8 @@ export function buildTileReadingRadar(
     { 1: '下家', 2: '对家', 3: '上家' },
     t0,
     options.turnId ?? 0,
+    options.oppTenpai,
+    options.oppThreat,
+    options.nnDanger,
   );
 }

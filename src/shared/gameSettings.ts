@@ -14,6 +14,7 @@ export interface GameSettings {
   showDiscardPreview: boolean;
   showTingHelper: boolean;
   trainingMode: boolean;
+  revealOpponentHands: boolean;
   sameTileHighlight: boolean;
   handScale: HandScalePreset;
   quality: GraphicsQuality;
@@ -50,6 +51,7 @@ export const DEFAULT_GAME_SETTINGS: GameSettings = {
   showDiscardPreview: true,
   showTingHelper: true,
   trainingMode: false,
+  revealOpponentHands: false,
   sameTileHighlight: true,
   handScale: 'standard',
   quality: 'medium',
@@ -123,6 +125,10 @@ export function loadGameSettings(): GameSettings {
         typeof parsed.trainingMode === 'boolean'
           ? parsed.trainingMode
           : DEFAULT_GAME_SETTINGS.trainingMode,
+      revealOpponentHands:
+        typeof parsed.revealOpponentHands === 'boolean'
+          ? parsed.revealOpponentHands
+          : DEFAULT_GAME_SETTINGS.revealOpponentHands,
       sameTileHighlight:
         typeof parsed.sameTileHighlight === 'boolean'
           ? parsed.sameTileHighlight

@@ -903,7 +903,7 @@ test('打出后听牌型大胡不再自动狗叫', t => {
   assert.equal(events.length, 0);
 });
 
-test('自摸后输分的三家等胡牌动画后一起狗叫', t => {
+test('自摸胡牌结算后输分三家不再自动狗叫', t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { room, manager, code } = fixture(t);
   const events = captureDogBarks(manager);
@@ -912,8 +912,8 @@ test('自摸后输分的三家等胡牌动画后一起狗叫', t => {
   manager.handlePlayerSelfAction(code, host.id, 'hu');
   assert.ok(room.settlement);
   assert.equal(events.length, 0);
-  t.mock.timers.tick(1500);
-  assert.deepEqual(events.map((e) => [e.targetId, e.dogReason]), [['1', 'lose'], ['2', 'lose'], ['3', 'lose']]);
+  t.mock.timers.tick(2000);
+  assert.equal(events.length, 0);
 });
 
 test('好友开黑房间禁止请求 AI 一选与读牌雷达', async t => {
@@ -1212,4 +1212,55 @@ test('胡牌者或摸海底流局者成为下一局庄家，无人摸海底流�
     assert.equal(room.settlement?.winSource, 'draw');
     assert.equal(room.dealerSeat, 1, '无人摸海底流局时顺延下一位庄家');
   }
+});
+
+test('单人练习局支持对局中实时开关显示对手手牌，好友房严格禁止且不影响 AI 无透视视角', t => {
+  // 1. 单人练习局：默认暗牌 -> 局中切换开启明牌 -> 再切回暗牌，期间其他对局规则仍冻结
+  const solo = fixture(t);
+  solo.room.isSinglePlayer = true;
+  solo.room.settings.revealOpponentHands = false;
+  solo.room.settings.kamoMode = false;
+
+  const before = solo.view(0);
+  assert.ok(Array.isArray(before.players[0].hand), '本人手牌始终可见');
+  assert.equal(before.players[1].hand, null, '默认关闭时对手手牌隐藏');
+  assert.equal(before.players[2].hand, null);
+  assert.equal(before.players[3].hand, null);
+
+  // 局中尝试同时篡改 kamoMode 与开启 revealOpponentHands：仅 revealOpponentHands 生效
+  solo.manager.updateSettings(solo.code, host.id, {
+    revealOpponentHands: true,
+    kamoMode: true,
+    birdCount: 6,
+  });
+  assert.equal(solo.room.settings.revealOpponentHands, true);
+  assert.equal(solo.room.settings.kamoMode, false, '局中冻结卡摸规则');
+  assert.equal(solo.room.settings.birdCount, 0, '局中冻结扎鸟数');
+
+  const revealed = solo.view(0);
+  for (let s = 0; s < 4; s++) {
+    assert.ok(Array.isArray(revealed.players[s].hand), `开启明牌后 ${s} 号位手牌应对玩家可见`);
+  }
+
+  // AI 的 buildPlayerView 永远只包含自身 hand 与他家 handCount，绝不透视对手暗手
+  const aiView = solo.manager.buildPlayerView(solo.room, 1);
+  assert.equal('hand' in aiView.players[0], false, 'AI 公开视角不得包含他家手牌字段');
+
+  // 局中切回暗牌
+  solo.manager.updateSettings(solo.code, host.id, { revealOpponentHands: false });
+  const hiddenAgain = solo.view(0);
+  assert.equal(hiddenAgain.players[1].hand, null);
+  assert.equal(hiddenAgain.players[2].hand, null);
+  assert.equal(hiddenAgain.players[3].hand, null);
+
+  // 2. 多人好友房：开房与局中均强制禁用 revealOpponentHands
+  const mp = fixture(t);
+  mp.room.isSinglePlayer = false;
+  mp.room.settings.revealOpponentHands = false;
+  mp.manager.updateSettings(mp.code, host.id, { revealOpponentHands: true });
+  assert.equal(mp.room.settings.revealOpponentHands, false);
+  const mpSnap = mp.view(0);
+  assert.equal(mpSnap.players[1].hand, null);
+  assert.equal(mpSnap.players[2].hand, null);
+  assert.equal(mpSnap.players[3].hand, null);
 });

@@ -548,6 +548,29 @@ export class MahjongSceneController {
       await this.renderer.compileAsync(warmupTile, this.camera, this.scene);
       if (this.disposed) return;
 
+      const warmupFace = warmupTile.getObjectByName('tile_face') as THREE.Mesh | undefined;
+      if (warmupFace) {
+        warmupFace.material = this.tilePool.disabledFaceMaterial;
+        await this.renderer.compileAsync(warmupFace, this.camera, this.scene);
+        if (this.disposed) return;
+        warmupFace.material = this.tilePool.highlightFaceMaterial;
+        await this.renderer.compileAsync(warmupFace, this.camera, this.scene);
+        if (this.disposed) return;
+      }
+
+      for (const indicator of [
+        this.drawnSlotBar,
+        this.selectedTileBar,
+        this.lastDiscardRing,
+        this.lastDiscardArrow,
+      ]) {
+        const wasVisible = indicator.visible;
+        indicator.visible = true;
+        await this.renderer.compileAsync(indicator, this.camera, this.scene);
+        indicator.visible = wasVisible;
+        if (this.disposed) return;
+      }
+
       const prevFaceVisible = this.staticFaceInst.visible;
       const prevFaceCount = this.staticFaceInst.count;
       if (prevFaceCount === 0) {
@@ -989,7 +1012,10 @@ export class MahjongSceneController {
         ? `${state.players[baseSeat]?.isKaiShaiLocked ? 1 : 0}_${state.players[baseSeat]?.mustDiscardDrawnTile ? 1 : 0}`
         : '0_0';
     const revealKey = state.players
-      .map((p) => `${(p.gangRevealTiles ?? []).join(',')}~${(p.qishouRevealTiles ?? []).join(',')}`)
+      .map((p) => {
+        const handSig = p.hand ? `1:${p.hand.join(',')}:${p.drawnTile ?? ''}` : '0';
+        return `${handSig}~${(p.gangRevealTiles ?? []).join(',')}~${(p.qishouRevealTiles ?? []).join(',')}`;
+      })
       .join('|');
     const handKey = state.players.map((p) => `${p.handCount}:${p.melds.length}:${p.discards.length}`).join(';');
     const boardKey = [
