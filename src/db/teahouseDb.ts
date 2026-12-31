@@ -754,6 +754,23 @@ export async function getUserPaipuListSql(
   }
 }
 
+export async function getUserPaipuByIdSql(
+  userId: string,
+  recordId: string,
+): Promise<PaipuRecord | null> {
+  try {
+    const db = getDb();
+    const rows = await db
+      .select({ payload: paipuRecords.payload })
+      .from(paipuRecords)
+      .where(and(eq(paipuRecords.userId, userId), eq(paipuRecords.id, recordId)))
+      .limit(1);
+    return rows[0]?.payload ?? null;
+  } catch (error) {
+    throw sanitizeDbError('getUserPaipuByIdSql', error);
+  }
+}
+
 export async function deleteUserPaipuSql(userId: string, recordId: string): Promise<boolean> {
   try {
     const db = getDb();

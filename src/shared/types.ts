@@ -426,6 +426,12 @@ export interface AIActionCandidate {
   isTing?: boolean;
   prob: number;
   logit: number;
+  /** 模型动作期望收益（真实净分尺度，缺省为 undefined） */
+  qValue?: number;
+  /** 相比 AI 一选的动作期望分差（>=0，越小越好） */
+  qLoss?: number;
+  /** 出牌动作的点炮风险估计（0~1） */
+  danger?: number;
 }
 
 export interface OpponentRadarWait {
@@ -483,6 +489,15 @@ export interface ReviewUkeireTile {
   isDaHu?: boolean;
 }
 
+export interface ReviewRouteShanten {
+  normal: number;
+  qiDui: number;
+  jiangJiang: number;
+  qingYiSe: number;
+  qingYiSeSuit: number;
+  pengPeng: number;
+}
+
 export interface ReviewUkeireSummary {
   /** 动作后的向听数（0 = 听牌，1 = 1向听，...） */
   shanten: number;
@@ -494,6 +509,73 @@ export interface ReviewUkeireSummary {
   tiles: ReviewUkeireTile[];
   /** 吃/碰后模拟最优打出的牌（用于展示副露后牌效） */
   followupDiscard?: TileCode;
+  /** 五大路线各自向听数（平胡258将/七对/将将胡/清一色/碰碰胡） */
+  routes?: ReviewRouteShanten;
+  /** 1向听时的二阶好形听牌率（进张后可听 >=2 门且 >=6 张的加权比例，0~1） */
+  goodShapeRate?: number;
+}
+
+export interface ReviewOpponentContext {
+  seatIndex: number;
+  relSeat: 1 | 2 | 3;
+  relLabel: '下家' | '对家' | '上家';
+  score: number;
+  handCount: number;
+  discards: TileCode[];
+  melds: Meld[];
+  isKaiShaiLocked: boolean;
+  /** 模型基于公开信息估计的该家听牌概率 (0~1) */
+  tenpaiProb?: number;
+  /** 模型基于公开信息估计的威胁等级 */
+  threatLevel?: 'high' | 'medium' | 'low';
+  /** 模型估计的该家最可能听口（最多 4 张，公开信息推导） */
+  topWaits?: OpponentRadarWait[];
+}
+
+export interface ReviewTableContext {
+  myScore: number;
+  isDealer: boolean;
+  dealerSeat: number;
+  opponents: ReviewOpponentContext[];
+}
+
+export interface ReviewActionEval {
+  id: number;
+  actionType: AIActionCandidate['actionType'];
+  label: string;
+  tile?: TileCode;
+  chiPair?: [TileCode, TileCode];
+  isTing?: boolean;
+  prob: number;
+  qValue?: number;
+  qLoss?: number;
+  danger?: number;
+}
+
+export interface ReviewOracleOpponentWait {
+  seatIndex: number;
+  relSeat: 1 | 2 | 3;
+  relLabel: '下家' | '对家' | '上家';
+  isTenpai: boolean;
+  waits: { tile: TileCode; isDaHu?: boolean }[];
+}
+
+export interface DeepRolloutActionStat {
+  actionId: number;
+  label: string;
+  tile?: TileCode;
+  worlds: number;
+  meanNet: number;
+  winRate: number;
+  dealInRate: number;
+  dahuRate: number;
+}
+
+export interface DeepRolloutResult {
+  step: number;
+  worlds: number;
+  elapsedMs: number;
+  actions: DeepRolloutActionStat[];
 }
 
 export interface PaipuAIDecisionReview {
@@ -518,6 +600,14 @@ export interface PaipuAIDecisionReview {
   offeredTile?: TileCode;
   /** 当时本人已有的副露 */
   melds?: Meld[];
+  /** 当时四家桌面公开上下文（河牌、副露、锁听与模型威胁估计） */
+  tableContext?: ReviewTableContext;
+  /** 当前局面全部合法动作的 AI 偏好、Q 值差与放铳率（供手牌热力图与 What-If 探索） */
+  allActions?: ReviewActionEval[];
+  /** 事后上帝视角：当时三家真实暗手是否听牌及真实听口（仅复盘查看，绝不参与局内推理） */
+  oracleOppWaits?: ReviewOracleOpponentWait[];
+  /** 按需触发的多世界无透视深度推演验证结果 */
+  deepRollout?: DeepRolloutResult;
   /** 玩家所选动作后的向听与有效进张 */
   playerUkeire?: ReviewUkeireSummary;
   /** AI 一选动作后的向听与有效进张 */
@@ -536,6 +626,17 @@ export interface PaipuAIDecisionReview {
   coachComment?: string;
 }
 
+export type AIReviewGrade = 'S+' | 'S' | 'A' | 'B' | 'C';
+
+export interface AIReviewPhaseStat {
+  phase: 'discard' | 'react' | 'special';
+  label: string;
+  total: number;
+  matches: number;
+  blunders: number;
+  totalQLoss: number;
+}
+
 export interface PaipuAIReview {
   modelName: string;
   totalDecisions: number;
@@ -546,11 +647,64 @@ export interface PaipuAIReview {
   blunderCount: number;
   inaccuracyCount: number;
   goodCount: number;
+  /** 本局全部自由决策累计预期亏损分 */
+  totalQLoss?: number;
+  /** 每手平均预期亏损分 */
+  avgQLoss?: number;
+  /** 综合表现评级 */
+  grade?: AIReviewGrade;
+  /** 按决策阶段汇总的准确度与亏损分 */
+  phaseStats?: AIReviewPhaseStat[];
   /** 整局人话复盘教练总评。 */
   coachSummary?: string;
   /** 本局最值得复盘的最大转折手编号（对应 decisions[i].step）。 */
   keyTurningStep?: number;
   decisions: PaipuAIDecisionReview[];
+}
+
+export interface PaipuAIReviewSummary {
+  modelName: string;
+  totalDecisions: number;
+  top1Matches: number;
+  top3Matches: number;
+  agreementRate: number;
+  top3Rate: number;
+  blunderCount: number;
+  inaccuracyCount: number;
+  goodCount: number;
+  totalQLoss?: number;
+  avgQLoss?: number;
+  grade?: AIReviewGrade;
+  phaseStats?: AIReviewPhaseStat[];
+  tagLosses?: Record<string, { count: number; totalQLoss: number }>;
+  coachSummary?: string;
+  keyTurningStep?: number;
+}
+
+export interface PaipuListSummary {
+  id: string;
+  userId: string;
+  playedAt: string;
+  roomCode: string;
+  isSinglePlayer: boolean;
+  roundNumber: number;
+  totalRounds: number;
+  mySeat: number;
+  dealerSeat: number;
+  settings: {
+    birdCount: 0 | 2 | 4 | 6;
+    kamoMode: boolean;
+  };
+  winSource: SettlementWinSource;
+  winnerSeats: number[];
+  loserSeat: number | null;
+  fanNames: string[];
+  myScoreDelta: number;
+  myFinalScore: number;
+  myOutcome: 'win' | 'loss' | 'draw';
+  myDaHu: boolean;
+  actionCount: number;
+  aiReviewSummary?: PaipuAIReviewSummary;
 }
 
 export interface PaipuRecord {
@@ -669,4 +823,126 @@ export interface TauntEvent {
   tauntId: TauntId;
   bubbleText: string | null;
   timestamp: number;
+}
+
+// ==================== 长沙麻将「何切训练营」类型 ====================
+
+export type HeqieCategory =
+  | 'efficiency'
+  | 'jiang258'
+  | 'dahu'
+  | 'kamo_compare'
+  | 'defense'
+  | 'calls'
+  | 'mistake'
+  | 'daily'
+  | 'custom';
+
+export type HeqieDifficulty = '入门' | '进阶' | '挑战';
+
+export interface HeqieActionOption {
+  id: number;
+  actionType: AIActionCandidate['actionType'];
+  label: string;
+  tile?: TileCode;
+  chiPair?: [TileCode, TileCode];
+  isTing?: boolean;
+  prob: number;
+  qValue?: number;
+  qLoss?: number;
+  danger?: number;
+  ukeire?: ReviewUkeireSummary;
+  rating: AIDecisionRating;
+  trapTag?: string;
+}
+
+export interface HeqieQuestionItem {
+  id: string;
+  source: 'curated' | 'mistake' | 'random' | 'daily' | 'custom';
+  category: HeqieCategory;
+  categoryLabel: string;
+  difficulty: HeqieDifficulty;
+  title: string;
+  prompt: string;
+  turnPhase: 'qishou' | 'discard' | 'react' | 'haidi';
+  settings: {
+    kamoMode: boolean;
+    birdCount: 0 | 2 | 4 | 6;
+  };
+  wallRemaining: number;
+  mySeat: number;
+  dealerSeat: number;
+  hand: TileCode[];
+  drawnTile: TileCode | null;
+  offeredTile?: TileCode;
+  melds: Meld[];
+  tableContext?: ReviewTableContext;
+  /** 全部合法选项的完整评估（按推荐度降序） */
+  options: HeqieActionOption[];
+  bestActionId: number;
+  expectedValue?: number;
+  coachSummary: string;
+  /** 可选配对题 ID（用于卡摸 vs 常规同一手牌对照题） */
+  pairedQuestionId?: string;
+  pairedHint?: string;
+  /** 若来自牌谱错题本，记录当时玩家的原选择与牌谱信息 */
+  mistakeMeta?: {
+    paipuId: string;
+    step: number;
+    playedAt: string;
+    originalActionId: number;
+    originalActionLabel: string;
+    originalRating: AIDecisionRating;
+    originalQLoss?: number;
+  };
+  /** 每日一题全服选牌分布（提交后返回） */
+  communityStats?: {
+    totalSubmissions: number;
+    byActionId: Record<string, number>;
+  };
+  /** 每日一题是否已答过 */
+  userPreviousActionId?: number;
+  /** 若可从这手接管残局试打，携带种子与视角元数据 */
+  sandboxSeed?: number;
+}
+
+export interface HeqieDailyBundle {
+  dateKey: string;
+  questions: HeqieQuestionItem[];
+  completedCount: number;
+}
+
+export interface HeqieSandboxState {
+  sessionId: string;
+  mode: 'player' | 'ai';
+  initialActionLabel: string;
+  stepsPlayed: number;
+  isTerminal: boolean;
+  wallRemaining: number;
+  mySeat: number;
+  dealerSeat: number;
+  settings: { kamoMode: boolean; birdCount: 0 | 2 | 4 | 6 };
+  turnPhase: 'qishou' | 'discard' | 'react' | 'haidi' | 'end';
+  hand: TileCode[];
+  drawnTile: TileCode | null;
+  offeredTile?: TileCode;
+  melds: Meld[];
+  tableContext: ReviewTableContext;
+  legalActions: {
+    id: number;
+    actionType: AIActionCandidate['actionType'];
+    label: string;
+    tile?: TileCode;
+    chiPair?: [TileCode, TileCode];
+    isTing?: boolean;
+  }[];
+  recentEvents: string[];
+  result?: {
+    myNet: number;
+    winSource: string;
+    fanNames: string[];
+    winnerSeats: number[];
+    loserSeat: number | null;
+    scoreDeltas: [number, number, number, number];
+  };
 }

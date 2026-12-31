@@ -38,6 +38,10 @@ interface StoreData {
   inviteCodes: InviteCodeInfo[];
   sessions: StoredSession[];
   paipuRecords?: PaipuRecord[];
+  /** 每日何切全服作答记录：{ [dateKey]: { [questionId]: { [userId]: actionId } } } */
+  heqieDailySubmissions?: Record<string, Record<string, Record<string, number>>>;
+  /** 玩家错题本已掌握记录：{ [userId]: string[] } */
+  heqieMasteredMistakes?: Record<string, string[]>;
 }
 
 const MAX_PAIPU_PER_USER = 50;
@@ -905,11 +909,99 @@ export class TeahouseStore {
     return teahouseDb.getUserPaipuListSql(userId, limit);
   }
 
+  async getUserPaipuByIdAsync(userId: string, recordId: string): Promise<PaipuRecord | null> {
+    if (!this.useSql) {
+      return (
+        (this.data.paipuRecords ?? []).find((r) => r.userId === userId && r.id === recordId) ?? null
+      );
+    }
+    await this.flushPaipuWritesAsync(userId);
+    await this.ensureSqlReady();
+    return teahouseDb.getUserPaipuByIdSql(userId, recordId);
+  }
+
+  async updatePaipuAIReviewAsync(
+    userId: string,
+    recordId: string,
+    review: PaipuRecord['aiReview'],
+  ): Promise<boolean> {
+    if (!review) return false;
+    if (!this.useSql) {
+      return this.updatePaipuAIReview(userId, recordId, review);
+    }
+    await this.flushPaipuWritesAsync(userId);
+    await this.ensureSqlReady();
+    return teahouseDb.updatePaipuAIReviewSql(userId, recordId, review);
+  }
+
   async deleteUserPaipuAsync(userId: string, recordId: string): Promise<boolean> {
     if (!this.useSql) return this.deleteUserPaipu(userId, recordId);
     await this.flushPaipuWritesAsync(userId);
     await this.ensureSqlReady();
     return teahouseDb.deleteUserPaipuSql(userId, recordId);
+  }
+
+  // ==================== HEQIE DAILY & MISTAKE PROGRESS ====================
+
+  recordHeqieDailySubmission(
+    dateKey: string,
+    questionId: string,
+    userId: string,
+    actionId: number,
+  ): { totalSubmissions: number; byActionId: Record<string, number> } {
+    if (!this.data.heqieDailySubmissions) this.data.heqieDailySubmissions = {};
+    // 仅保留最近 14 天的每日一题记录，防止数据膨胀
+    const allDates = Object.keys(this.data.heqieDailySubmissions).sort();
+    while (allDates.length > 14) {
+      const oldest = allDates.shift()!;
+      if (oldest !== dateKey) delete this.data.heqieDailySubmissions[oldest];
+    }
+    const dayBucket = (this.data.heqieDailySubmissions[dateKey] ??= {});
+    const qBucket = (dayBucket[questionId] ??= {});
+    qBucket[userId] = actionId;
+    this.save();
+    return this.getHeqieDailyCommunityStats(dateKey, questionId);
+  }
+
+  getHeqieDailyUserSubmissions(dateKey: string, userId: string): Record<string, number> {
+    const dayBucket = this.data.heqieDailySubmissions?.[dateKey];
+    if (!dayBucket) return {};
+    const out: Record<string, number> = {};
+    for (const [qId, users] of Object.entries(dayBucket)) {
+      if (users[userId] !== undefined) out[qId] = users[userId];
+    }
+    return out;
+  }
+
+  getHeqieDailyCommunityStats(
+    dateKey: string,
+    questionId: string,
+  ): { totalSubmissions: number; byActionId: Record<string, number> } {
+    const qBucket = this.data.heqieDailySubmissions?.[dateKey]?.[questionId];
+    if (!qBucket) return { totalSubmissions: 0, byActionId: {} };
+    const byActionId: Record<string, number> = {};
+    let totalSubmissions = 0;
+    for (const actId of Object.values(qBucket)) {
+      const key = String(actId);
+      byActionId[key] = (byActionId[key] ?? 0) + 1;
+      totalSubmissions += 1;
+    }
+    return { totalSubmissions, byActionId };
+  }
+
+  getUserMasteredMistakes(userId: string): string[] {
+    return [...(this.data.heqieMasteredMistakes?.[userId] ?? [])];
+  }
+
+  setUserMistakeMastered(userId: string, mistakeKey: string, mastered: boolean): string[] {
+    if (!this.data.heqieMasteredMistakes) this.data.heqieMasteredMistakes = {};
+    const cur = new Set(this.data.heqieMasteredMistakes[userId] ?? []);
+    if (mastered) cur.add(mistakeKey);
+    else cur.delete(mistakeKey);
+    const list = Array.from(cur).slice(-200);
+    this.data.heqieMasteredMistakes[userId] = list;
+    this.save();
+    return list;
   }
 }
 

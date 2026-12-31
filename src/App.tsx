@@ -43,6 +43,11 @@ const SettingsModal = React.lazy(() =>
 const PaipuModal = React.lazy(() =>
   import('./components/PaipuModal').then((m) => ({ default: m.PaipuModal })),
 );
+const HeqieModal = React.lazy(() =>
+  import('./components/HeqieModal').then((m) => ({ default: m.HeqieModal })),
+);
+import type { HeqieTabId } from './components/HeqieModal';
+import { buildHeqieFromPaipuDecision } from './heqie/mistakeExtractor';
 import { BREED_MAP } from './shared/catBreeds';
 import {
   AI_PROFILE_CATALOG,
@@ -62,6 +67,7 @@ import type {
   CatConfig,
   FightEvent,
   FightMoveId,
+  HeqieQuestionItem,
   MatchRoundLimit,
   RoomSettings,
   RoomStateSnapshot,
@@ -86,6 +92,7 @@ import {
   Cloud,
   Sliders,
   ScrollText,
+  Flame,
   Shield,
   Maximize2,
   Minimize2,
@@ -228,6 +235,14 @@ export default function App() {
   const [showWorkshop, setShowWorkshop] = useState(false);
   const [inviteModalTab, setInviteModalTab] = useState<'codes' | 'users' | null>(null);
   const [showPaipuModal, setShowPaipuModal] = useState(false);
+  const [paipuLaunchOpts, setPaipuLaunchOpts] = useState<{
+    recordId?: string | null;
+    tab?: 'final' | 'opening' | 'flow' | 'ai';
+  }>({});
+  const [heqieLaunch, setHeqieLaunch] = useState<{
+    tab: HeqieTabId;
+    initialQuestion?: HeqieQuestionItem | null;
+  } | null>(null);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showPauseModal, setShowPauseModal] = useState(false);
   const [lobbyCollapsed, setLobbyCollapsed] = useState(false);
@@ -580,7 +595,7 @@ export default function App() {
   );
 
   const backgroundPaused =
-    showWorkshop || showSettingsModal || showPaipuModal || !!inviteModalTab;
+    showWorkshop || showSettingsModal || showPaipuModal || !!heqieLaunch || !!inviteModalTab;
   const backgroundCovered =
     backgroundPaused ||
     showPauseModal ||
@@ -1134,6 +1149,7 @@ export default function App() {
       if (e.code === 'Escape') {
         if (e.repeat) return;
         if (showSettingsModal) setShowSettingsModal(false);
+        else if (heqieLaunch) setHeqieLaunch(null);
         else if (showPaipuModal) setShowPaipuModal(false);
         else if (showWorkshop) setShowWorkshop(false);
         else if (inviteModalTab) setInviteModalTab(null);
@@ -1144,7 +1160,7 @@ export default function App() {
         return;
       }
 
-      if (showPauseModal || showSettingsModal || showPaipuModal || showWorkshop || inviteModalTab || fightTarget || incomingFight) {
+      if (showPauseModal || showSettingsModal || showPaipuModal || heqieLaunch || showWorkshop || inviteModalTab || fightTarget || incomingFight) {
         return;
       }
       if ((e.code === 'Enter' || e.code === 'Space') && e.repeat) return;
@@ -1208,7 +1224,7 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showPauseModal, showWorkshop, showPaipuModal, inviteModalTab, showSettingsModal, fightTarget, incomingFight,
+  }, [showPauseModal, showWorkshop, showPaipuModal, heqieLaunch, inviteModalTab, showSettingsModal, fightTarget, incomingFight,
     sendWs, joining, quickKamoMode, quickTotalRounds, quickAIProfile, quickSeatAIProfiles]);
 
   const handleStartSinglePlayer = () => {
@@ -1570,14 +1586,25 @@ export default function App() {
                       <span className="font-num text-[#dfc070]">{user.stats.totalScore}分</span>
                     </div>
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() => setShowPaipuModal(true)}
+                      onClick={() => {
+                        setPaipuLaunchOpts({});
+                        setShowPaipuModal(true);
+                      }}
                       className="th-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap"
                     >
                       <ScrollText className="h-3.5 w-3.5 text-[#dfc070]" />
                       我的牌谱
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setHeqieLaunch({ tab: 'daily' })}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#48a87e]/80 bg-[#143a29] px-2.5 py-1.5 text-xs font-bold text-[#9cf5cb] whitespace-nowrap hover:bg-[#1a4d37]"
+                    >
+                      <Flame className="h-3.5 w-3.5 text-[#8ef5c6]" />
+                      何切训练
                     </button>
                     <button
                       type="button"
@@ -2075,6 +2102,14 @@ export default function App() {
           backStyle={settings.tileBackStyle}
           peekingBoard={peekingSettlementBoard}
           onTogglePeekBoard={() => setPeekingSettlementBoard((v) => !v)}
+          onOpenAIReview={() => {
+            const stId = roomState.settlement?.settlementId;
+            setPaipuLaunchOpts({
+              recordId: stId ? `${stId}_s${roomState.viewerSeat}` : null,
+              tab: 'ai',
+            });
+            setShowPaipuModal(true);
+          }}
           onNextRound={() => {
             voiceManager.stop();
             sendWs({ type: 'room:start' });
@@ -2131,17 +2166,29 @@ export default function App() {
               >
                 继续牌局
               </button>
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
                   onClick={() => {
                     setShowPauseModal(false);
+                    setPaipuLaunchOpts({});
                     setShowPaipuModal(true);
                   }}
                   className="th-btn-secondary inline-flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold"
                 >
                   <ScrollText className="h-3.5 w-3.5 text-[#dfc070]" />
                   我的牌谱
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowPauseModal(false);
+                    setHeqieLaunch({ tab: 'daily' });
+                  }}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#48a87e]/80 bg-[#143a29] py-2 text-xs font-bold text-[#9cf5cb] hover:bg-[#1a4c36]"
+                >
+                  <Flame className="h-3.5 w-3.5 text-[#8ef5c6]" />
+                  何切训练
                 </button>
                 <button
                   type="button"
@@ -2214,7 +2261,30 @@ export default function App() {
         <Suspense fallback={<ModalLoading />}>
           <PaipuModal
             backStyle={settings.tileBackStyle}
+            initialRecordId={paipuLaunchOpts.recordId ?? null}
+            initialTab={paipuLaunchOpts.tab ?? 'final'}
+            onOpenHeqie={(payload) => {
+              setShowPaipuModal(false);
+              if (payload?.tab === 'practice_one' && payload.record && payload.decision) {
+                const q = buildHeqieFromPaipuDecision(payload.record, payload.decision);
+                setHeqieLaunch({ tab: 'mistakes', initialQuestion: q });
+              } else {
+                setHeqieLaunch({ tab: 'mistakes', initialQuestion: null });
+              }
+            }}
             onClose={() => setShowPaipuModal(false)}
+          />
+        </Suspense>
+      )}
+
+      {/* ==================== 长沙麻将「何切训练营」弹窗 ==================== */}
+      {heqieLaunch && user && (
+        <Suspense fallback={<ModalLoading />}>
+          <HeqieModal
+            backStyle={settings.tileBackStyle}
+            initialTab={heqieLaunch.tab}
+            initialQuestion={heqieLaunch.initialQuestion ?? null}
+            onClose={() => setHeqieLaunch(null)}
           />
         </Suspense>
       )}

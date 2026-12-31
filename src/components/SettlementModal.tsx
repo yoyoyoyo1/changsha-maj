@@ -11,7 +11,7 @@ import type {
   TileBackStyle,
   WinDetail,
 } from '../shared/types';
-import { Trophy, RotateCw, Home, Crown, Sparkles, BarChart3, Layers, Eye } from './icons';
+import { Trophy, RotateCw, Home, Crown, Sparkles, BarChart3, Layers, Eye, ScrollText } from './icons';
 
 interface SettlementModalProps {
   room: RoomStateSnapshot;
@@ -19,6 +19,8 @@ interface SettlementModalProps {
   backStyle?: TileBackStyle;
   peekingBoard?: boolean;
   onTogglePeekBoard?: () => void;
+  /** 本局结算页一键直达本局 AI 复盘 */
+  onOpenAIReview?: () => void;
   onNextRound: () => void;
   onReturnLobby: () => void;
 }
@@ -207,6 +209,7 @@ export const SettlementModal: React.FC<SettlementModalProps> = ({
   backStyle = 'jade',
   peekingBoard = false,
   onTogglePeekBoard,
+  onOpenAIReview,
   onNextRound,
   onReturnLobby,
 }) => {
@@ -914,6 +917,16 @@ export const SettlementModal: React.FC<SettlementModalProps> = ({
                   : '荒庄流局：无人摸海底，顺延下一位庄家'}
           </span>
           <div className="ml-auto flex flex-wrap items-center gap-2">
+            {onOpenAIReview && room.viewerRole === 'player' && (
+              <button
+                type="button"
+                onClick={onOpenAIReview}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#48a87e]/85 bg-[#143a29] px-3 py-1.5 text-xs font-bold text-[#9cf5cb] hover:bg-[#1a4c36] sm:text-sm"
+              >
+                <ScrollText className="h-4 w-4 text-[#8ef5c6]" />
+                AI 复盘本局
+              </button>
+            )}
             {onTogglePeekBoard && (
               <button
                 type="button"

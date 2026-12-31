@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { WebSocket } from 'ws';
 import { createRandomAICat } from '../src/shared/catBreeds.ts';
 import {
+  DEFAULT_AI_DIFFICULTY,
   getSeatAIDifficulty,
   getSpectatorSeatPose,
   normalizeAIProfile,
@@ -332,7 +333,29 @@ export class RoomManager {
   }
 
   getAIPolicy(): GameAIPolicy | null {
-    return this.aiPolicy;
+    return this.aiPolicy ?? this.loadedFallbackPolicy;
+  }
+
+  /** 按需确保神经网络策略已就绪，供复盘重算与何切训练营复用单份常驻模型。 */
+  async ensureAIPolicy(): Promise<GameAIPolicy | null> {
+    if (this.aiPolicy) return this.aiPolicy;
+    if (this.loadedFallbackPolicy) return this.loadedFallbackPolicy;
+    if (!this.defaultPolicyPromise) {
+      this.defaultPolicyPromise = loadGamePolicyByProfile(DEFAULT_AI_DIFFICULTY)
+        .then((loaded) => {
+          if (loaded) {
+            this.loadedFallbackPolicy = loaded;
+          } else {
+            this.defaultPolicyPromise = null;
+          }
+          return loaded;
+        })
+        .catch(() => {
+          this.defaultPolicyPromise = null;
+          return null;
+        });
+    }
+    return await this.defaultPolicyPromise;
   }
 
   getAIStatus(): GameAIStatus {
@@ -1802,9 +1825,9 @@ export class RoomManager {
     await Promise.allSettled(all);
   }
 
-  /** 在真人玩家提交决策前记录严格同构的公开视角与动作编号，并附带本回合已缓存的神经网络推理结果供局末复盘复用。 */
+  /** 在真人玩家提交决策前记录严格同构的公开视角与动作编号，并附带本回合已缓存的神经网络推理结果与事后复盘上帝视角听口。 */
   private recordHumanDecision(room: InternalRoom, seatIdx: number, action: Action): void {
-    if (!this.aiPolicy) return;
+    if (!this.aiPolicy && !this.loadedFallbackPolicy) return;
     const seat = room.seats[seatIdx];
     if (!seat || seat.isAI || !seat.userId) return;
     try {
@@ -1815,7 +1838,35 @@ export class RoomManager {
         room.turnPredCache.turnId === room.turnId
           ? room.turnPredCache.preds.get(seatIdx)
           : undefined;
-      room.roundDecisionLogs[seatIdx].push({ view, playerActionId, cachedPred });
+      const relLabels: Record<1 | 2 | 3, '下家' | '对家' | '上家'> = {
+        1: '下家',
+        2: '对家',
+        3: '上家',
+      };
+      const oracleOppWaits = ([1, 2, 3] as const).map((rel) => {
+        const oppSeat = (seatIdx + rel) % 4;
+        const opp = room.seats[oppSeat];
+        const waits =
+          opp && opp.hand.length % 3 === 1
+            ? calculateTingInfo(opp.hand, opp.melds, [], room.settings.kamoMode).map((w) => ({
+                tile: w.tile,
+                ...(w.isDaHu ? { isDaHu: true } : {}),
+              }))
+            : [];
+        return {
+          seatIndex: oppSeat,
+          relSeat: rel,
+          relLabel: relLabels[rel],
+          isTenpai: waits.length > 0,
+          waits,
+        };
+      });
+      room.roundDecisionLogs[seatIdx].push({
+        view,
+        playerActionId,
+        cachedPred,
+        oracleOppWaits,
+      });
     } catch {
       // 复盘采样异常不影响正常行牌
     }

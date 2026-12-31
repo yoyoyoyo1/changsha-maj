@@ -6,8 +6,34 @@ import { WebSocketServer, type WebSocket } from 'ws';
 import { adminAuth } from './src/lib/firebase-admin.ts';
 import { TeahouseStore, teahouseStore } from './server/store.ts';
 import { RoomManager, roomManager as defaultRoomManager } from './server/roomManager.ts';
-import { listAIProfileOptions, loadDefaultGamePolicy, type GameAIPolicy } from './server/aiPolicy.ts';
-import type { SelfAction, ReactionAction, FightMoveId, RoomSettings, TauntId, TileCode, UserProfile } from './src/shared/types.ts';
+import {
+  listAIProfileOptions,
+  loadDefaultGamePolicy,
+  reanalyzePaipuRecord,
+  reconstructPlayerViewFromReview,
+  runDeepRolloutForDecision,
+  type GameAIPolicy,
+} from './server/aiPolicy.ts';
+import {
+  analyzeCustomHeqieHand,
+  generateLiveHeqieQuestion,
+  getDailyHeqieBundle,
+  getTodayDateKey,
+  startHeqieSandbox,
+  stepHeqieSandbox,
+  type LiveHeqieTopic,
+} from './server/heqieService.ts';
+import { buildPaipuListSummary } from './src/shared/reviewHandAnalysis.ts';
+import type {
+  SelfAction,
+  ReactionAction,
+  FightMoveId,
+  HeqieQuestionItem,
+  RoomSettings,
+  TauntId,
+  TileCode,
+  UserProfile,
+} from './src/shared/types.ts';
 import { FIGHT_MOVE_IDS } from './src/shared/types.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -435,10 +461,112 @@ export async function createAppServer(options: AppServerOptions = {}) {
         if (timerId) clearTimeout(timerId);
       });
       const records = await store.getUserPaipuListAsync(req.user!.id);
+      if (req.query.summary === '1' || req.query.summary === 'true') {
+        res.json({ summaries: records.map(buildPaipuListSummary) });
+        return;
+      }
       res.json({ records });
     } catch (err) {
       console.error('[API] get paipu failed:', err);
       res.status(500).json({ error: err instanceof Error ? err.message : '读取牌谱失败' });
+    }
+  });
+
+  app.get('/api/paipu/:id', requireAuth, async (req: express.Request & { user?: UserProfile }, res) => {
+    const id = String(req.params.id ?? '').trim();
+    if (!id) {
+      res.status(400).json({ error: '缺少牌谱编号' });
+      return;
+    }
+    try {
+      const record = await store.getUserPaipuByIdAsync(req.user!.id, id);
+      if (!record) {
+        res.status(404).json({ error: '牌谱不存在或无权查看' });
+        return;
+      }
+      res.json({ record });
+    } catch (err) {
+      console.error('[API] get paipu detail failed:', err);
+      res.status(500).json({ error: err instanceof Error ? err.message : '读取牌谱详情失败' });
+    }
+  });
+
+  app.post('/api/paipu/:id/reanalyze', requireAuth, async (req: express.Request & { user?: UserProfile }, res) => {
+    const id = String(req.params.id ?? '').trim();
+    if (!id) {
+      res.status(400).json({ error: '缺少牌谱编号' });
+      return;
+    }
+    try {
+      const record = await store.getUserPaipuByIdAsync(req.user!.id, id);
+      if (!record) {
+        res.status(404).json({ error: '牌谱不存在或无权访问' });
+        return;
+      }
+      const policy = await rm.ensureAIPolicy();
+      if (!policy) {
+        res.status(503).json({ error: '当前未加载神经网络模型，无法重新评估' });
+        return;
+      }
+      const nextReview = await reanalyzePaipuRecord(policy, record);
+      if (!nextReview) {
+        res.status(400).json({ error: '该旧牌谱缺少逐手快照，暂无法用新模型重评' });
+        return;
+      }
+      await store.updatePaipuAIReviewAsync(req.user!.id, id, nextReview);
+      res.json({ record: { ...record, aiReview: nextReview } });
+    } catch (err) {
+      console.error('[API] reanalyze paipu failed:', err);
+      res.status(500).json({ error: err instanceof Error ? err.message : '重新复盘失败' });
+    }
+  });
+
+  app.post('/api/paipu/:id/deep-rollout', requireAuth, async (req: express.Request & { user?: UserProfile }, res) => {
+    const id = String(req.params.id ?? '').trim();
+    const step = Number(req.body?.step);
+    const worlds = Number(req.body?.worlds ?? 32);
+    if (!id || !Number.isInteger(step) || step <= 0) {
+      res.status(400).json({ error: '缺少有效的牌谱编号或手数' });
+      return;
+    }
+    try {
+      const record = await store.getUserPaipuByIdAsync(req.user!.id, id);
+      if (!record || !record.aiReview) {
+        res.status(404).json({ error: '牌谱或 AI 复盘数据不存在' });
+        return;
+      }
+      const decision = record.aiReview.decisions.find((d) => d.step === step);
+      if (!decision) {
+        res.status(404).json({ error: `未找到第 ${step} 手复盘记录` });
+        return;
+      }
+      const policy = rm.getAIPolicy();
+      const view = reconstructPlayerViewFromReview(record, decision, policy?.table);
+      if (!view) {
+        res.status(400).json({ error: '该手缺少完整手牌与桌面快照，无法进行多世界推演' });
+        return;
+      }
+      const candidateIds = Array.from(
+        new Set([
+          decision.top1.id,
+          decision.playerActionId,
+          ...decision.candidates.map((c) => c.id),
+        ]),
+      );
+      const rollout = runDeepRolloutForDecision(view, policy?.table, candidateIds, worlds, step);
+      if (!rollout) {
+        res.status(400).json({ error: '未能构造守恒采样世界，该手暂不支持深度推演' });
+        return;
+      }
+      const updatedDecisions = record.aiReview.decisions.map((d) =>
+        d.step === step ? { ...d, deepRollout: rollout } : d,
+      );
+      const updatedReview = { ...record.aiReview, decisions: updatedDecisions };
+      await store.updatePaipuAIReviewAsync(req.user!.id, id, updatedReview);
+      res.json({ rollout, record: { ...record, aiReview: updatedReview } });
+    } catch (err) {
+      console.error('[API] deep rollout failed:', err);
+      res.status(500).json({ error: err instanceof Error ? err.message : '深度推演失败' });
     }
   });
 
@@ -459,6 +587,163 @@ export async function createAppServer(options: AppServerOptions = {}) {
       console.error('[API] delete paipu failed:', err);
       res.status(500).json({ error: err instanceof Error ? err.message : '删除牌谱失败' });
     }
+  });
+
+  // ==================== 长沙麻将「何切训练营」接口 ====================
+
+  app.get('/api/heqie/daily', requireAuth, async (req: express.Request & { user?: UserProfile }, res) => {
+    try {
+      const policy = await rm.ensureAIPolicy();
+      const dateKey =
+        typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
+          ? req.query.date
+          : getTodayDateKey();
+      const bundle = await getDailyHeqieBundle(policy, store, req.user!.id, dateKey);
+      res.json(bundle);
+    } catch (err) {
+      console.error('[API] heqie daily failed:', err);
+      res.status(500).json({ error: err instanceof Error ? err.message : '加载每日一题失败' });
+    }
+  });
+
+  app.post(
+    '/api/heqie/daily/:questionId/submit',
+    requireAuth,
+    async (req: express.Request & { user?: UserProfile }, res) => {
+      const questionId = String(req.params.questionId ?? '').trim();
+      const actionId = Number(req.body?.actionId);
+      const dateKey =
+        typeof req.body?.dateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.dateKey)
+          ? req.body.dateKey
+          : getTodayDateKey();
+      if (!questionId || !Number.isInteger(actionId) || actionId < 0 || actionId >= 171) {
+        res.status(400).json({ error: '无效的题目或动作编号' });
+        return;
+      }
+      try {
+        const policy = await rm.ensureAIPolicy();
+        const bundle = await getDailyHeqieBundle(policy, store, req.user!.id, dateKey);
+        const question = bundle.questions.find((q) => q.id === questionId);
+        if (!question) {
+          res.status(404).json({ error: '未找到对应的每日一题' });
+          return;
+        }
+        const communityStats = store.recordHeqieDailySubmission(
+          dateKey,
+          questionId,
+          req.user!.id,
+          actionId,
+        );
+        res.json({
+          question: { ...question, userPreviousActionId: actionId, communityStats },
+          communityStats,
+        });
+      } catch (err) {
+        console.error('[API] heqie daily submit failed:', err);
+        res.status(500).json({ error: err instanceof Error ? err.message : '提交每日一题失败' });
+      }
+    },
+  );
+
+  app.post('/api/heqie/random', requireAuth, async (req: express.Request & { user?: UserProfile }, res) => {
+    try {
+      const policy = await rm.ensureAIPolicy();
+      const topicRaw = String(req.body?.topic ?? 'all');
+      const allowedTopics: LiveHeqieTopic[] = ['all', 'discard', 'calls', 'defense', 'dahu', 'kamo'];
+      const topic: LiveHeqieTopic = allowedTopics.includes(topicRaw as LiveHeqieTopic)
+        ? (topicRaw as LiveHeqieTopic)
+        : 'all';
+      const kamoMode =
+        typeof req.body?.kamoMode === 'boolean' ? req.body.kamoMode : undefined;
+      const question = await generateLiveHeqieQuestion(policy, { topic, kamoMode });
+      res.json({ question });
+    } catch (err) {
+      console.error('[API] heqie random failed:', err);
+      res.status(500).json({ error: err instanceof Error ? err.message : '实时抽题失败' });
+    }
+  });
+
+  app.post('/api/heqie/analyze-custom', requireAuth, async (req: express.Request & { user?: UserProfile }, res) => {
+    try {
+      const policy = await rm.ensureAIPolicy();
+      const body = req.body ?? {};
+      const result = await analyzeCustomHeqieHand(policy, {
+        hand: Array.isArray(body.hand) ? body.hand : [],
+        drawnTile: typeof body.drawnTile === 'number' ? body.drawnTile : null,
+        melds: Array.isArray(body.melds) ? body.melds : [],
+        visibleDiscards: Array.isArray(body.visibleDiscards) ? body.visibleDiscards : [],
+        kamoMode: Boolean(body.kamoMode),
+        birdCount: body.birdCount ?? 4,
+        wallRemaining: Number(body.wallRemaining ?? 32),
+        oppMeldCounts: Array.isArray(body.oppMeldCounts) ? body.oppMeldCounts : undefined,
+        oppLocked: Array.isArray(body.oppLocked) ? body.oppLocked : undefined,
+      });
+      if ('error' in result) {
+        res.status(400).json({ error: result.error });
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      console.error('[API] heqie analyze-custom failed:', err);
+      res.status(500).json({ error: err instanceof Error ? err.message : '摆牌诊断失败' });
+    }
+  });
+
+  app.get('/api/heqie/mistakes', requireAuth, (req: express.Request & { user?: UserProfile }, res) => {
+    res.json({ masteredKeys: store.getUserMasteredMistakes(req.user!.id) });
+  });
+
+  app.post('/api/heqie/mistakes/master', requireAuth, (req: express.Request & { user?: UserProfile }, res) => {
+    const mistakeKey = String(req.body?.mistakeKey ?? '').trim();
+    const mastered = Boolean(req.body?.mastered);
+    if (!mistakeKey || mistakeKey.length > 160) {
+      res.status(400).json({ error: '无效的错题标识' });
+      return;
+    }
+    const masteredKeys = store.setUserMistakeMastered(req.user!.id, mistakeKey, mastered);
+    res.json({ masteredKeys });
+  });
+
+  app.post('/api/heqie/sandbox/start', requireAuth, (req: express.Request & { user?: UserProfile }, res) => {
+    const question = req.body?.question as HeqieQuestionItem | undefined;
+    const initialActionId = Number(req.body?.initialActionId);
+    const mode = req.body?.mode === 'ai' ? 'ai' : 'player';
+    if (!question || !Array.isArray(question.hand) || !Number.isInteger(initialActionId)) {
+      res.status(400).json({ error: '缺少有效的局面或初始动作' });
+      return;
+    }
+    const result = startHeqieSandbox({
+      userId: req.user!.id,
+      question,
+      initialActionId,
+      mode,
+      table: rm.getAIPolicy()?.table,
+    });
+    if ('error' in result) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    res.json(result);
+  });
+
+  app.post('/api/heqie/sandbox/step', requireAuth, (req: express.Request & { user?: UserProfile }, res) => {
+    const sessionId = String(req.body?.sessionId ?? '').trim();
+    const actionId = Number(req.body?.actionId);
+    if (!sessionId || !Number.isInteger(actionId)) {
+      res.status(400).json({ error: '缺少有效的沙盘会话或动作编号' });
+      return;
+    }
+    const result = stepHeqieSandbox({
+      userId: req.user!.id,
+      sessionId,
+      actionId,
+      table: rm.getAIPolicy()?.table,
+    });
+    if ('error' in result) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    res.json(result);
   });
 
   app.post('/api/rooms', requireAuth, (req: express.Request & { user?: UserProfile }, res) => {

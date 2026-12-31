@@ -1,10 +1,18 @@
 import { ACTION_COUNT, ACTION_ID } from '../engine/RuleAdapter.ts';
 import type { PlayerView } from '../features/encoder.ts';
 import { countTiles, is258, tileLabel } from '../../shared/mahjongRules.ts';
+import {
+  computeGradeFromMetrics,
+  computePhaseStatsFromDecisions,
+  describePromisingRoutes,
+} from '../../shared/reviewHandAnalysis.ts';
 import type {
   AIActionCandidate,
   AIDecisionRating,
+  AIReviewGrade,
+  AIReviewPhaseStat,
   PaipuAIDecisionReview,
+  ReviewUkeireSummary,
 } from '../../shared/types.ts';
 
 export interface ReviewCoachPrediction {
@@ -32,6 +40,10 @@ export interface DecisionCoachResult {
 export interface RoundCoachSummaryResult {
   coachSummary: string;
   keyTurningStep?: number;
+  totalQLoss: number;
+  avgQLoss: number;
+  grade: AIReviewGrade;
+  phaseStats: AIReviewPhaseStat[];
 }
 
 const REL_NAMES = ['下家', '对家', '上家'] as const;
@@ -46,6 +58,26 @@ function isTingDiscardId(id: number): boolean {
 
 function isCallId(id: number): boolean {
   return id >= ACTION_ID.chi_low && id <= ACTION_ID.peng;
+}
+
+function isKaiShaiId(id: number): boolean {
+  return id >= ACTION_ID.kai_shai && id < ACTION_ID.midway_sixi;
+}
+
+function isAnGangId(id: number): boolean {
+  return id >= ACTION_ID.an_gang && id < ACTION_ID.bu_gang;
+}
+
+function isBuGangId(id: number): boolean {
+  return id >= ACTION_ID.bu_gang && id < ACTION_ID.kai_shai;
+}
+
+function isGangBuZhangId(id: number): boolean {
+  return isAnGangId(id) || isBuGangId(id) || id === ACTION_ID.gang;
+}
+
+function isSixiId(id: number): boolean {
+  return id >= ACTION_ID.midway_sixi && id < ACTION_ID.chi_low;
 }
 
 /** 已有 3 组副露时再吃/碰即可成型长沙「全求人」大胡（免 258 将且支持点炮胡）。 */
@@ -140,7 +172,39 @@ function inspectCallFollowup(
   return { tileName: tileLabel(bestTile), danger };
 }
 
-/** 生成单手决策的「人话复盘教练」标签与点评，兼容 Gen 4.1 / Gen 5.0 / Gen 5.1 全部可用输出头。 */
+/** 判断本手是否为「关键胜负手」：优先兼容现有 Gen 4.1/4.2 的 actionQ 跨度与对手高压信号，同时保留 searchGain 兼容。 */
+function detectCriticalSplit(
+  view: PlayerView,
+  pred: ReviewCoachPrediction,
+  top1Id: number,
+  threatOpp: { name: string; tenpaiProb: number; isDahu: boolean } | null,
+): boolean {
+  if (
+    (pred.searchGain !== undefined && pred.searchGain >= 0.18) ||
+    (pred.thinkBudget !== undefined && pred.thinkBudget >= 0.45)
+  ) {
+    return true;
+  }
+  const q = pred.actionQ && pred.actionQ.length >= ACTION_COUNT ? pred.actionQ : undefined;
+  if (!q || view.legalActionIds.length < 2) return false;
+  const topQ = q[top1Id];
+  let secondQ = -Infinity;
+  let worstQ = Infinity;
+  for (const id of view.legalActionIds) {
+    const v = q[id];
+    if (!Number.isFinite(v)) continue;
+    if (v < worstQ) worstQ = v;
+    if (id !== top1Id && v > secondQ) secondQ = v;
+  }
+  if (!Number.isFinite(topQ)) return false;
+  const topGap = Number.isFinite(secondQ) ? topQ - secondQ : 0;
+  const fullSpread = Number.isFinite(worstQ) ? topQ - worstQ : 0;
+  if (topGap >= 1.45) return true;
+  if (fullSpread >= 4.2 && (threatOpp !== null || view.wallRemaining <= 24)) return true;
+  return false;
+}
+
+/** 生成单手决策的「人话复盘教练」标签与点评，全面兼容 Gen 4.1 / Gen 4.2 / Gen 6 输出头与长沙特色规则。 */
 export function buildDecisionCoach(input: {
   view: PlayerView;
   pred: ReviewCoachPrediction;
@@ -149,8 +213,20 @@ export function buildDecisionCoach(input: {
   top1: AIActionCandidate;
   rating: AIDecisionRating;
   logitGap: number;
+  playerUkeire?: ReviewUkeireSummary;
+  top1Ukeire?: ReviewUkeireSummary;
 }): DecisionCoachResult {
-  const { view, pred, playerActionId, playerActionLabel, top1, rating, logitGap } = input;
+  const {
+    view,
+    pred,
+    playerActionId,
+    playerActionLabel,
+    top1,
+    rating,
+    logitGap,
+    playerUkeire,
+    top1Ukeire,
+  } = input;
   const tags: string[] = [];
   const reasons: string[] = [];
 
@@ -174,12 +250,10 @@ export function buildDecisionCoach(input: {
     ? pred.worldQ![cvarOffset + top1.id] - pred.worldQ![cvarOffset + playerActionId]
     : 0;
   const highRiskWorld = Boolean(
-    pred.worldWeights && pred.worldWeights.length >= 4 && pred.worldWeights[2] >= 0.32,
+    (pred.worldWeights && pred.worldWeights.length >= 4 && pred.worldWeights[2] >= 0.32) ||
+      (threatOpp?.isDahu && threatOpp.tenpaiProb >= 0.5),
   );
-  const isCriticalSplit = Boolean(
-    (pred.searchGain !== undefined && pred.searchGain >= 0.18) ||
-      (pred.thinkBudget !== undefined && pred.thinkBudget >= 0.45),
-  );
+  const isCriticalSplit = detectCriticalSplit(view, pred, top1.id, threatOpp);
 
   // 1) 硬失误：漏胡
   if (view.legal_action_mask[ACTION_ID.hu] > 0.5 && playerActionId !== ACTION_ID.hu) {
@@ -193,9 +267,39 @@ export function buildDecisionCoach(input: {
     };
   }
 
-  // 2) 与 AI 一选完全一致：给出简短正向肯定（点出精彩防守 / 听牌 / 果断副露）
+  // 2) 与 AI 一选完全一致：给出简短正向肯定（点出精彩防守 / 听牌 / 开骰 / 海底 / 起手胡 / 果断副露）
   if (rating === 'match') {
     if (isCriticalSplit) tags.push('关键胜负手');
+    if (isKaiShaiId(playerActionId)) {
+      tags.push('果断开骰');
+      return {
+        qLoss: 0,
+        playerDanger,
+        top1Danger,
+        coachTags: tags.slice(0, 2),
+        coachComment: `「${playerActionLabel}」果断锁听搏双张杠上开花，听口与收益平衡极佳。`,
+      };
+    }
+    if (playerActionId === ACTION_ID.haidi) {
+      tags.push('海底博弈');
+      return {
+        qLoss: 0,
+        playerDanger,
+        top1Danger,
+        coachTags: tags.slice(0, 2),
+        coachComment: '果断「摸海底」搏海底捞月双鸟大胡，与 AI 判断完全一致。',
+      };
+    }
+    if (playerActionId === ACTION_ID.qishou_hu || isSixiId(playerActionId)) {
+      tags.push('即时奖收割');
+      return {
+        qLoss: 0,
+        playerDanger,
+        top1Danger,
+        coachTags: tags.slice(0, 2),
+        coachComment: `「${playerActionLabel}」稳稳收下长沙即时奖分，思路清晰。`,
+      };
+    }
     if (isDiscardId(playerActionId) && danger) {
       let maxOtherDanger = 0;
       for (const id of view.legalActionIds) {
@@ -259,8 +363,49 @@ export function buildDecisionCoach(input: {
     };
   }
 
-  // 3) 分歧局面：按「放铳风险 -> 吃碰 2-ply -> 听牌/速度 -> 4 隐世界 CVaR -> 期望分差」组织人话点评
+  // 3) 分歧局面：按「长沙特殊动作 -> 放铳风险 -> 吃碰 2-ply -> 258将/大胡路线/好形 -> 听牌 -> 下尾风险 -> 期望分差」组织点评
   if (isCriticalSplit) tags.push('关键胜负手');
+
+  // 3-0) 长沙特色动作：起手胡 / 四喜 / 开骰锁听 / 杠补张 / 摸海底
+  if (top1.id === ACTION_ID.qishou_hu && playerActionId === ACTION_ID.pass) {
+    tags.push('错失起手胡');
+    reasons.push('起手胡摇骰即得确定奖分，AI 建议直接「起手胡」拿稳收益');
+  } else if (isSixiId(top1.id) && !isSixiId(playerActionId)) {
+    tags.push('错失四喜');
+    reasons.push(`当前可报「${top1.label}」直接摇骰拿即时奖，放弃白白少赚一笔`);
+  } else if (isKaiShaiId(playerActionId) && !isKaiShaiId(top1.id)) {
+    tags.push('开骰过激');
+    const oppHint = threatOpp ? `此时${threatOpp.name}已有听牌压力，` : '';
+    reasons.push(
+      `${oppHint}盲目「${playerActionLabel}」锁听后失去防守换张弹性且面临杠上炮风险，AI 更推荐「${top1.label}」`,
+    );
+  } else if (isKaiShaiId(top1.id) && !isKaiShaiId(playerActionId)) {
+    tags.push('错失开骰');
+    reasons.push(
+      `本手听口质量足够，AI 推荐果断「${top1.label}」亮双张搏杠上开花大胡，收益远高于「${playerActionLabel}」`,
+    );
+  } else if (isBuGangId(playerActionId) && !isBuGangId(top1.id)) {
+    tags.push('加杠风险');
+    reasons.push(
+      `此时「${playerActionLabel}」存在被抢杠胡大胡的风险${threatOpp ? `（${threatOpp.name}已具听牌迹象）` : ''}，AI 建议稳一手改选「${top1.label}」`,
+    );
+  } else if (isGangBuZhangId(playerActionId) && !isGangBuZhangId(top1.id)) {
+    tags.push('杠牌欠佳');
+    reasons.push(`此时「${playerActionLabel}」会拆掉好形结构或暴露信息，AI 更偏向「${top1.label}」`);
+  } else if (isGangBuZhangId(top1.id) && !isGangBuZhangId(playerActionId)) {
+    tags.push('错失杠补');
+    reasons.push(`AI 更推荐「${top1.label}」多摸一张尾墩牌加速成型并争取大胡机会`);
+  } else if (view.turnPhase === 'haidi') {
+    if (playerActionId === ACTION_ID.haidi && top1.id === ACTION_ID.pass) {
+      tags.push('海底放炮险');
+      reasons.push(
+        `海底牌落河若被他家胡出将触发海底炮双鸟重罚，本手听口不够宽，AI 建议稳妥「过」保分`,
+      );
+    } else if (playerActionId === ACTION_ID.pass && top1.id === ACTION_ID.haidi) {
+      tags.push('错失海底');
+      reasons.push('当前听口较好且海底捞月带双鸟高额收益，AI 推荐果断「摸海底」一搏');
+    }
+  }
 
   // 3a) 出牌点炮风险对比
   if (
@@ -327,14 +472,46 @@ export function buildDecisionCoach(input: {
     );
   }
 
+  // 3b-3) 五路线大胡差距 & 1向听二阶好形率对比
+  if (playerUkeire && top1Ukeire && rating !== 'good') {
+    const aiBig = describePromisingRoutes(top1Ukeire.routes)[0];
+    const myBig = describePromisingRoutes(playerUkeire.routes)[0];
+    if (
+      aiBig &&
+      aiBig.shanten <= 1 &&
+      (!myBig || aiBig.shanten < myBig.shanten) &&
+      !tags.includes('防炮提醒')
+    ) {
+      tags.push('大胡路线');
+      reasons.push(
+        `改选「${top1.label}」可保留「${aiBig.label}」${aiBig.shanten === 0 ? '听牌' : `${aiBig.shanten}向听`}大胡机会${view.settings.kamoMode ? '（卡摸局大胡可抓炮价值极高）' : ''}`,
+      );
+    } else if (
+      playerUkeire.shanten === 1 &&
+      top1Ukeire.shanten === 1 &&
+      playerUkeire.goodShapeRate !== undefined &&
+      top1Ukeire.goodShapeRate !== undefined &&
+      top1Ukeire.goodShapeRate - playerUkeire.goodShapeRate >= 0.16 &&
+      !tags.includes('防炮提醒')
+    ) {
+      tags.push('好形取舍');
+      reasons.push(
+        `虽同为 1 向听，但「${top1.label}」听牌后两面好形率约 ${pct(top1Ukeire.goodShapeRate)}，明显高于你选的 ${pct(playerUkeire.goodShapeRate)}`,
+      );
+    }
+  }
+
   // 3c) 错失先手听牌
   if (isTingDiscardId(top1.id) && !isTingDiscardId(playerActionId)) {
     tags.push('错失听牌');
     reasons.push(`「${top1.label}」可直接先手听牌，拖慢节奏会丧失先机`);
   }
 
-  // 3d) Gen 5.0/5.1 隐世界 CVaR 极端下尾风控
-  if (cvarGap >= 1.2 && !tags.includes('防炮提醒')) {
+  // 3d) 极端下尾风控（兼容旧 worldQ CVaR 与现有 Gen 4.1/4.2 大胡高压防炮）
+  if (
+    (cvarGap >= 1.2 || (highRiskWorld && (playerDanger ?? 0) >= 0.2 && (qLoss ?? 0) >= 1.4)) &&
+    !tags.includes('防炮提醒')
+  ) {
     tags.push('下尾风险');
     reasons.push('在最坏防守情景（防大胡点炮）下，你的走法抗风险能力明显弱于 AI 推荐');
   }
@@ -365,17 +542,32 @@ export function buildDecisionCoach(input: {
   };
 }
 
-/** 汇总整局复盘教练总评，直接点出整体水准、最大转折手与最该优先改进的习惯。 */
+/** 汇总整局复盘教练总评，直接点出综合评级、最大转折手与最该优先改进的习惯。 */
 export function buildRoundCoachSummary(decisions: readonly PaipuAIDecisionReview[]): RoundCoachSummaryResult {
   if (decisions.length === 0) {
-    return { coachSummary: '本局无自由决策可复盘。' };
+    return {
+      coachSummary: '本局无自由决策可复盘。',
+      totalQLoss: 0,
+      avgQLoss: 0,
+      grade: 'S',
+      phaseStats: [],
+    };
   }
 
   const total = decisions.length;
   const matches = decisions.filter((d) => d.rating === 'match').length;
   const blunders = decisions.filter((d) => d.rating === 'blunder');
   const inaccuracies = decisions.filter((d) => d.rating === 'inaccuracy');
-  const agreePct = Math.round((matches / total) * 100);
+  const agreeRate = matches / total;
+  const agreePct = Math.round(agreeRate * 100);
+  const totalQLoss = Number(
+    decisions
+      .reduce((acc, d) => acc + (d.rating === 'match' ? 0 : (d.qLoss ?? 0)), 0)
+      .toFixed(2),
+  );
+  const avgQLoss = Number((totalQLoss / total).toFixed(3));
+  const grade = computeGradeFromMetrics(avgQLoss, agreeRate, blunders.length, total);
+  const phaseStats = computePhaseStatsFromDecisions(decisions);
 
   // 找最值得复盘的最大转折手（优先看恶手/疑问手里 qLoss 或 logitGap 最大的那手）
   const mistakePool = [...blunders, ...inaccuracies];
@@ -391,14 +583,14 @@ export function buildRoundCoachSummary(decisions: readonly PaipuAIDecisionReview
 
   const parts: string[] = [];
   if (blunders.length === 0 && inaccuracies.length === 0) {
-    parts.push(`本局发挥堪称教科书，${total} 手自由决策零恶手、零疑问手（AI 一选一致率 ${agreePct}%）。`);
+    parts.push(`综合评级 ${grade}！本局发挥堪称教科书，${total} 手自由决策零恶手、零疑问手（AI 一选一致率 ${agreePct}%）。`);
   } else if (blunders.length === 0) {
     parts.push(
-      `本局整体稳健（一致率 ${agreePct}%），零恶手，仅 ${inaccuracies.length} 处细节疑问手可进一步打磨。`,
+      `综合评级 ${grade}，本局整体稳健（一致率 ${agreePct}%），零恶手，仅 ${inaccuracies.length} 处细节疑问手可进一步打磨。`,
     );
   } else {
     parts.push(
-      `本局一致率 ${agreePct}%，出现 ${blunders.length} 手明显恶手与 ${inaccuracies.length} 手疑问手。`,
+      `综合评级 ${grade}，本局一致率 ${agreePct}%，出现 ${blunders.length} 手明显恶手与 ${inaccuracies.length} 手疑问手。`,
     );
   }
 
@@ -436,6 +628,10 @@ export function buildRoundCoachSummary(decisions: readonly PaipuAIDecisionReview
     parts.push('复盘重点：平胡路线注意保留 2/5/8 将对，无大胡把握时尽量不要轻易拆掉唯一将牌。');
   } else if (topTag === '全求人机会') {
     parts.push('复盘重点：已有 3 组副露时留意吃碰成型「全求人」大胡的机会，抢下点炮胡与高番收益。');
+  } else if (topTag === '大胡路线' || topTag === '好形取舍') {
+    parts.push('复盘重点：同向听优先兼顾大胡路线（清一色/将将胡/七对/碰碰胡）与两面好形听口。');
+  } else if (topTag === '开骰过激' || topTag === '错失开骰' || topTag === '加杠风险') {
+    parts.push('复盘重点：开骰锁听与加杠前评估听口宽窄与对手威胁，进退有度。');
   } else if (topTag === '错失副露' || topTag === '错失听牌') {
     parts.push('复盘重点：好型机会该吃碰/听牌时可以更果断，抢占先手速度。');
   }
@@ -443,5 +639,9 @@ export function buildRoundCoachSummary(decisions: readonly PaipuAIDecisionReview
   return {
     coachSummary: parts.join(' '),
     keyTurningStep: worst?.step,
+    totalQLoss,
+    avgQLoss,
+    grade,
+    phaseStats,
   };
 }
