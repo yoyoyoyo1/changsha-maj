@@ -1,10 +1,15 @@
 import { ACTION_COUNT, ACTION_ID, ACTION_SPACE_VERSION, decodeAction, type Action } from '../engine/RuleAdapter.ts';
 import {
+  CHANNELS_V4,
   CHANNELS_V6,
+  CHANNELS_V7,
+  FEATURE_VERSION_V4,
   FEATURE_VERSION_V6,
+  FEATURE_VERSION_V7,
   encodeBatch, type PlayerView,
 } from '../features/encoder.ts';
 import type { SuitTable } from '../lookup/suitTable.ts';
+import { is258 } from '../../shared/mahjongRules.ts';
 
 type Tensor = { data: unknown; dims: readonly number[] };
 type Session<T> = { run(feeds: Record<string, T>): Promise<Record<string, Tensor>>; release(): Promise<void> };
@@ -58,11 +63,79 @@ function checked(tensor: Tensor | undefined, batch: number, width: number): Floa
   return tensor.data;
 }
 
-/** 由宿主注入 ONNX Runtime，校验 Gen 4.2 (V6 / 164 通道 / 11 输出) 摘要与接口版本。 */
+/**
+ * 为 V4 9 输出模型（Gen 4.1，无独立 opp_tenpai / opp_threat 头）从其原生的 wait_estimate / hand_estimate
+ * 与公开副露/锁听状态推导校准后的三家听牌概率与大胡威胁度，实现完整 11 输出复盘与战术兼容。
+ */
+function deriveV4OppTenpaiAndThreat(
+  views: PlayerView[],
+  waitEstimate: Float32Array,
+  handEstimate: Float32Array,
+): { oppTenpai: Float32Array; oppThreat: Float32Array } {
+  const batch = views.length;
+  const oppTenpai = new Float32Array(batch * 3);
+  const oppThreat = new Float32Array(batch * 3);
+
+  for (let i = 0; i < batch; i++) {
+    const view = views[i];
+    for (let rel = 0; rel < 3; rel++) {
+      const opp = view.players[(view.seatIndex + rel + 1) % 4];
+      const wOff = i * 81 + rel * 27;
+      const hOff = i * 81 + rel * 27;
+
+      // 撤销训练期 pos_weight=8 偏置后做 27 牌 noisy-OR 聚合得到三家听牌概率
+      let missProd = 1.0;
+      for (let t = 0; t < 27; t++) {
+        const p = Math.max(0, Math.min(1, waitEstimate[wOff + t]));
+        const pCal = p / (p + 8 * (1 - p) + 1e-9);
+        missProd *= 1 - pCal;
+      }
+      let tp = 1 - missProd;
+      if (opp?.isKaiShaiLocked) tp = Math.max(tp, 0.98);
+      else if (opp && opp.melds.length >= 4) tp = Math.max(tp, 0.85);
+      tp = Math.max(0, Math.min(1, tp));
+      oppTenpai[i * 3 + rel] = tp;
+
+      // 结合明副露结构 + handEstimate 暗手花色/258 集中度推导大胡威胁 (0~1, 对应番型倍数 / 12)
+      let dahuSignal = 0;
+      if (opp) {
+        if (opp.melds.length >= 3) dahuSignal = Math.max(dahuSignal, 0.85);
+        const pub = opp.melds.filter((m) => m.type !== 'an_gang').flatMap((m) => m.tiles);
+        if (pub.length >= 3) {
+          const suits = new Set(pub.map((t) => Math.floor(t / 9)));
+          if (suits.size === 1) dahuSignal = Math.max(dahuSignal, 0.85);
+          if (pub.every(is258)) dahuSignal = Math.max(dahuSignal, 0.85);
+        }
+        if (opp.melds.length >= 2 && opp.melds.every((m) => m.type !== 'chi')) {
+          dahuSignal = Math.max(dahuSignal, 0.7);
+        }
+        // handEstimate 暗手单花色集中度（门清清一色迹象）
+        const suitMass = [0, 0, 0];
+        let totalMass = 0;
+        for (let t = 0; t < 27; t++) {
+          const m = Math.max(0, handEstimate[hOff + t]);
+          suitMass[Math.floor(t / 9)] += m;
+          totalMass += m;
+        }
+        if (totalMass > 0.5 && Math.max(...suitMass) / totalMass >= 0.72) {
+          dahuSignal = Math.max(dahuSignal, 0.75);
+        }
+      }
+      const multScale = dahuSignal > 0 ? dahuSignal : opp?.isKaiShaiLocked ? 0.65 : 0.22;
+      oppThreat[i * 3 + rel] = Math.max(0, Math.min(1, tp * multScale));
+    }
+  }
+  return { oppTenpai, oppThreat };
+}
+
+/** 由宿主注入 ONNX Runtime，校验 Gen 4.1 (V4/108ch)、Gen 4.2 (V6/164ch) 或 Gen 6 ExIt (V7/176ch) 协议。 */
 export async function loadPolicy<T extends Tensor>(
   runtime: Runtime<T>, bytes: Uint8Array, info: ModelInfo, table: SuitTable,
 ) {
-  const validFeature = info.featureVersion === FEATURE_VERSION_V6 && info.channels === CHANNELS_V6;
+  const validFeature =
+    (info.featureVersion === FEATURE_VERSION_V4 && info.channels === CHANNELS_V4) ||
+    (info.featureVersion === FEATURE_VERSION_V6 && info.channels === CHANNELS_V6) ||
+    (info.featureVersion === FEATURE_VERSION_V7 && info.channels === CHANNELS_V7);
   if (info.smoke !== false || !validFeature || info.actionVersion !== ACTION_SPACE_VERSION ||
       info.tiles !== 27 || info.actionCount !== ACTION_COUNT || info.embeddingSize !== 128 ||
       Object.entries(ACTION_ID).some(([name, id]) => info.actionIds?.[name] !== id)) {
@@ -97,8 +170,16 @@ export async function loadPolicy<T extends Tensor>(
       const meldPlan = checked(outputs.meld_plan, batch, 108);
       const handEstimate = checked(outputs.hand_estimate, batch, 81);
       const waitEstimate = checked(outputs.wait_estimate, batch, 81);
-      const oppTenpai = checked(outputs.opp_tenpai, batch, 3);
-      const oppThreat = checked(outputs.opp_threat, batch, 3);
+      let oppTenpai: Float32Array;
+      let oppThreat: Float32Array;
+      if (outputs.opp_tenpai && outputs.opp_threat) {
+        oppTenpai = checked(outputs.opp_tenpai, batch, 3);
+        oppThreat = checked(outputs.opp_threat, batch, 3);
+      } else {
+        const derived = deriveV4OppTenpaiAndThreat(views, waitEstimate, handEstimate);
+        oppTenpai = derived.oppTenpai;
+        oppThreat = derived.oppThreat;
+      }
 
       const results: PolicyPrediction[] = [];
       for (let i = 0; i < batch; i++) {

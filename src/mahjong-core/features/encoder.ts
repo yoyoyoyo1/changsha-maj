@@ -13,12 +13,14 @@ export const FEATURE_VERSION_V3 = 3;
 export const FEATURE_VERSION_V4 = 4;
 export const FEATURE_VERSION_V5 = 5;
 export const FEATURE_VERSION_V6 = 6;
+export const FEATURE_VERSION_V7 = 7;
 export const CHANNELS = 64;
 export const CHANNELS_V2 = 80;
 export const CHANNELS_V3 = 92;
 export const CHANNELS_V4 = 108;
 export const CHANNELS_V5 = 136;
 export const CHANNELS_V6 = 164;
+export const CHANNELS_V7 = 176;
 export const SEQ_LEN_V5 = 32;
 export const SEQ_DIM_V5 = 35;
 export const PUBLIC_BYTES = 384;
@@ -27,6 +29,7 @@ export const PUBLIC_BYTES_V3 = 996;
 export const PUBLIC_BYTES_V4 = 1428;
 export const PUBLIC_BYTES_V5 = 2184;
 export const PUBLIC_BYTES_V6 = 2940;
+export const PUBLIC_BYTES_V7 = 3264;
 export const ORACLE_BYTES = 116;
 export const ORACLE_BYTES_V4 = 128;
 export const MASK_BYTES = Math.ceil(ACTION_COUNT / 8);
@@ -44,6 +47,7 @@ const V5_SCALES = [
 ] as const;
 
 export function channelsForVersion(version: number): number {
+  if (version === FEATURE_VERSION_V7) return CHANNELS_V7;
   if (version === FEATURE_VERSION_V6) return CHANNELS_V6;
   if (version === FEATURE_VERSION_V5) return CHANNELS_V5;
   if (version === FEATURE_VERSION_V4) return CHANNELS_V4;
@@ -54,6 +58,7 @@ export function channelsForVersion(version: number): number {
 }
 
 export function rowBytesForVersion(version: number): number {
+  if (version === FEATURE_VERSION_V7) return PUBLIC_BYTES_V7;
   if (version === FEATURE_VERSION_V6) return PUBLIC_BYTES_V6;
   if (version === FEATURE_VERSION_V5) return PUBLIC_BYTES_V5;
   if (version === FEATURE_VERSION_V4) return PUBLIC_BYTES_V4;
@@ -961,6 +966,267 @@ export function unpackPublicV6(row: Uint8Array) {
 }
 
 /**
+ * V7 (Gen 6 ExIt 长沙麻将硬核空间版, 3264 字节 / 176 通道)：
+ * 前 2940 字节与 V6 (164ch) 逐位一致（可直接切片喂给 Gen 4.2 基准），追加 12 × 27 严格 6× 花色等变通道：
+ * - v7[0]     (ch 164): 一向听精确二阶进张 / 听牌多面好形质量图（discard 阶段）
+ * - v7[1]     (ch 165): 258 将牌保障与大胡双轨兼容图（discard 阶段）
+ * - v7[2]     (ch 166): 卡摸专属「大胡可点炮」精准危险图（全阶段，区分卡摸小胡不可点炮）
+ * - v7[3]     (ch 167): 开骰双张杠开超几何概率收益 & 暗/加杠收益图（discard / react）
+ * - v7[4..7]  (ch 168..171): react 阶段 4 条吃碰路线精确目标牌掩码（chi_low/mid/high/peng，和为 1.0，直供 Target-Aware Call Head MatMul）
+ * - v7[8..10] (ch 172..174): 三家对手起手胡结构性硬约束公开图（缺一色/板板胡/大四喜/六六顺）
+ * - v7[11]    (ch 175): 本家手牌连接度与绝张单吊留牌图（外现 3 张手留 1 张绝张 + 对子/相邻搭子）
+ */
+export function packPublicV7(view: PlayerView, table: SuitTable, row: Uint8Array): void {
+  if (row.length !== PUBLIC_BYTES_V7) throw new Error('V7 公开样本长度不符');
+  row.fill(0);
+  packPublicV6(view, table, row.subarray(0, PUBLIC_BYTES_V6));
+
+  const v7 = row.subarray(PUBLIC_BYTES_V6);
+  const seat = view.seatIndex;
+  const me = view.players[seat];
+  const opponents = view.players.filter((p) => p.seatIndex !== seat);
+  const known = knownTiles(view);
+  const counts = countTiles(view.hand);
+  if (view.drawnTile !== null) counts[view.drawnTile]++;
+  let unseenTotal = 0;
+  for (let t = 0; t < 27; t++) unseenTotal += Math.max(0, 4 - known[t]);
+
+  // ch 166: 卡摸专属大胡可点炮危险图（非卡摸时叠加快攻平胡威胁）
+  const kamo = view.settings.kamoMode;
+  for (let t = 0; t < 27; t++) {
+    const suit = Math.floor(t / 9);
+    const tile258 = is258(t);
+    let totalThreat = 0;
+    for (const opp of opponents) {
+      if (opp.discards.includes(t)) continue;
+      let w = 0;
+      if (opp.isKaiShaiLocked) w += 110;
+      if (opp.melds.length >= 3) w += 105;
+      const pub = opp.melds.filter((m) => m.type !== 'an_gang').flatMap((m) => m.tiles);
+      if (pub.length >= 3 && pub.every((x) => Math.floor(x / 9) === suit)) {
+        w += 45 * opp.melds.length;
+      }
+      if (opp.discards.length >= 5 && opp.discards.every((d) => Math.floor(d / 9) !== suit)) {
+        w += 45;
+      }
+      if (tile258) {
+        if (pub.length >= 3 && pub.every(is258)) w += 50 * opp.melds.length;
+        if (opp.discards.length >= 5) {
+          let non258 = 0;
+          for (const d of opp.discards) if (!is258(d)) non258++;
+          if (non258 >= opp.discards.length - 1) w += 45;
+        }
+      }
+      if (opp.melds.length >= 2 && opp.melds.every((m) => m.type !== 'chi') && known[t] <= 2) {
+        w += 35 * opp.melds.length;
+      }
+      if (opp.melds.length === 0 && opp.discards.length >= 6 && known[t] <= 1) {
+        w += 30;
+      }
+      if (!kamo) {
+        if (opp.melds.length >= 2) w += 30;
+        else if (opp.discards.length >= 8) w += 20;
+      }
+      totalThreat += w;
+    }
+    v7[2 * 27 + t] = Math.min(255, Math.round(totalThreat));
+  }
+
+  // ch 172..174: 三家对手起手胡结构性硬约束（缺一色 / 板板胡 / 大四喜 / 六六顺）
+  for (let rel = 1; rel <= 3; rel++) {
+    const opp = view.players[(seat + rel) % 4];
+    const decl = opp.qishouDeclared;
+    if (!decl || decl.length === 0) continue;
+    const plane = (8 + rel - 1) * 27;
+    const rev = opp.revealedTiles ?? [];
+    if (decl.includes('缺一色') && rev.length > 0) {
+      const hasSuit = [false, false, false];
+      for (const rt of rev) if (rt >= 0 && rt < 27) hasSuit[Math.floor(rt / 9)] = true;
+      for (let t = 0; t < 27; t++) {
+        const val = hasSuit[Math.floor(t / 9)] ? 180 : 60;
+        if (val > v7[plane + t]) v7[plane + t] = val;
+      }
+    }
+    if (decl.includes('板板胡')) {
+      for (let t = 0; t < 27; t++) {
+        const val = is258(t) ? 45 : 150;
+        if (val > v7[plane + t]) v7[plane + t] = val;
+      }
+    }
+    if (decl.includes('大四喜') || decl.includes('六六顺')) {
+      for (const rt of rev) {
+        if (rt >= 0 && rt < 27) v7[plane + rt] = 255;
+      }
+    }
+  }
+
+  // ch 175: 本家手牌连接度与绝张单吊留牌图
+  for (let t = 0; t < 27; t++) {
+    const c = counts[t];
+    if (c === 0) continue;
+    const pubVis = known[t] - c;
+    const isDead = pubVis >= 3 && c === 1;
+    const isNearDead = !isDead && pubVis >= 2 && c === 1;
+    const r = t % 9;
+    const hasAdj = (r > 0 && counts[t - 1] > 0) || (r < 8 && counts[t + 1] > 0);
+    const hasGap = (r > 1 && counts[t - 2] > 0) || (r < 7 && counts[t + 2] > 0);
+    v7[11 * 27 + t] = Math.min(
+      255,
+      (isDead ? 125 : isNearDead ? 55 : 0) + (c >= 2 ? 45 : 0) + (hasAdj ? 40 : 0) + (hasGap ? 20 : 0),
+    );
+  }
+
+  // react 阶段：ch 168..171 精确路线目标牌掩码 + ch 167 明杠开骰期望
+  if (view.turnPhase === 'react' && view.myReaction) {
+    const offered = view.myReaction.discardedTile;
+    for (const action of view.legalActions) {
+      if (action.type === 'chi') {
+        const [a, b] = action.chiPair;
+        const routeIdx = offered < a && offered < b ? 0 : offered > a && offered > b ? 2 : 1;
+        const plane = (4 + routeIdx) * 27;
+        v7[plane + offered] = 127;
+        v7[plane + a] = 64;
+        v7[plane + b] = 64;
+      } else if (action.type === 'peng' || action.type === 'gang') {
+        v7[7 * 27 + offered] = 255;
+      } else if (action.type === 'kai_shai') {
+        const nextMelds: Meld[] = [...me.melds, { type: 'ming_gang', tiles: [offered, offered, offered, offered] }];
+        counts[offered] -= 3;
+        const ev = new FastHand(table, nextMelds).evaluate(counts);
+        counts[offered] += 3;
+        if (ev.shanten === 0) {
+          const waits = countEffective(ev.mask, known).total;
+          const pMiss =
+            unseenTotal >= 2
+              ? ((unseenTotal - waits) / unseenTotal) * ((unseenTotal - 1 - waits) / (unseenTotal - 1))
+              : unseenTotal === 1
+                ? (unseenTotal - waits) / unseenTotal
+                : 1;
+          const pHit = Math.max(0, Math.min(1, 1 - pMiss));
+          const isDaHu = ev.big === 0 || nextMelds.length === 4;
+          const isJJ258 = is258(offered) && ev.jiangJiang === 0;
+          v7[3 * 27 + offered] = Math.min(255, Math.round(pHit * (isDaHu ? 225 : 145) + (isJJ258 ? 55 : 0)));
+        }
+      }
+    }
+    return;
+  }
+
+  // discard 阶段：ch 164 二阶好形/听口质量、ch 165 258将牌保障、ch 167 暗/加杠与开骰收益
+  if (view.turnPhase === 'discard') {
+    const fast = new FastHand(table, me.melds);
+    const discardEvals: Array<{ tile: number; ev: ReturnType<FastHand['evaluate']> }> = [];
+    let minShanten = 99;
+    const anyHighOpp = opponents.some((p) => p.isKaiShaiLocked || p.melds.length >= 3);
+
+    for (const action of view.legalActions) {
+      if (action.type === 'kai_shai') {
+        const t = action.tile;
+        const isAn = counts[t] >= 4;
+        const rem = isAn ? 4 : 1;
+        const nextMelds: Meld[] = isAn
+          ? [...me.melds, { type: 'an_gang', tiles: [t, t, t, t] }]
+          : me.melds.map((m) =>
+              m.type === 'peng' && m.tiles[0] === t ? { ...m, type: 'bu_gang' as const, tiles: [t, t, t, t] } : m,
+            );
+        counts[t] -= rem;
+        const ev = new FastHand(table, nextMelds).evaluate(counts);
+        counts[t] += rem;
+        if (ev.shanten === 0) {
+          const waits = countEffective(ev.mask, known).total;
+          const pMiss =
+            unseenTotal >= 2
+              ? ((unseenTotal - waits) / unseenTotal) * ((unseenTotal - 1 - waits) / (unseenTotal - 1))
+              : unseenTotal === 1
+                ? (unseenTotal - waits) / unseenTotal
+                : 1;
+          const pHit = Math.max(0, Math.min(1, 1 - pMiss));
+          const isDaHu = ev.big === 0 || nextMelds.length === 4;
+          const isJJ258 = is258(t) && ev.jiangJiang === 0;
+          const val = Math.min(255, Math.round(pHit * (isDaHu ? 225 : 145) + (isJJ258 ? 55 : 0)));
+          if (val > v7[3 * 27 + t]) v7[3 * 27 + t] = val;
+        }
+        continue;
+      }
+      if (action.type === 'an_gang' || action.type === 'bu_gang') {
+        const t = action.tile;
+        const val = action.type === 'an_gang' ? 140 : anyHighOpp ? 45 : 105;
+        if (val > v7[3 * 27 + t]) v7[3 * 27 + t] = val;
+        continue;
+      }
+      if (action.type !== 'discard') continue;
+      const t = action.tile;
+      counts[t]--;
+      const ev = fast.evaluate(counts);
+      // ch 165: 258 将牌保障 + 大胡兼顾
+      let pairs258 = 0;
+      let singles258 = 0;
+      for (let x = 1; x < 27; x += 3) {
+        if (counts[x] >= 2) pairs258++;
+        else if (counts[x] === 1) singles258++;
+      }
+      counts[t]++;
+      const hasBig = ev.big <= ev.shanten || me.melds.length === 4;
+      const nearBig = ev.big <= ev.shanten + 1;
+      const jiangScore =
+        (pairs258 > 0 ? 150 + Math.min(45, (pairs258 - 1) * 25) : Math.min(90, singles258 * 35)) +
+        (hasBig ? 60 : nearBig ? 25 : 0);
+      v7[1 * 27 + t] = Math.min(255, jiangScore);
+      if (ev.shanten < minShanten) minShanten = ev.shanten;
+      discardEvals.push({ tile: t, ev });
+    }
+
+    for (const { tile: t, ev } of discardEvals) {
+      if (ev.shanten === 0) {
+        const waits = countEffective(ev.mask, known);
+        v7[0 * 27 + t] = Math.min(255, Math.round(waits.total * 16 + (waits.types >= 2 ? 48 : 0)));
+      } else if (ev.shanten === 1 && minShanten === 1) {
+        counts[t]--;
+        let weightedWaits = 0;
+        let mask = ev.mask;
+        while (mask) {
+          const u = 31 - Math.clz32(mask);
+          mask ^= 1 << u;
+          const rem = 4 - known[u];
+          if (rem <= 0) continue;
+          counts[u]++;
+          known[u]++;
+          let bestW2 = 0;
+          for (let d = 0; d < 27; d++) {
+            if (!counts[d] || d === u) continue;
+            counts[d]--;
+            const ev2 = fast.evaluate(counts);
+            counts[d]++;
+            if (ev2.shanten === 0) {
+              const w2 = countEffective(ev2.mask, known).total;
+              if (w2 > bestW2) bestW2 = w2;
+            }
+          }
+          known[u]--;
+          counts[u]--;
+          weightedWaits += rem * bestW2;
+        }
+        counts[t]++;
+        v7[0 * 27 + t] = Math.min(255, Math.round((weightedWaits / 160) * 255));
+      }
+    }
+  }
+}
+
+/** 解包 V7 176 通道纯空间平面特征（V6 164ch + 12ch 长沙二阶好形/258/卡摸大胡危/开骰/路线掩码/起手约束/绝张图）。 */
+export function unpackPublicV7(row: Uint8Array) {
+  if (row.length !== PUBLIC_BYTES_V7) throw new Error('V7 公开样本长度不符');
+  const base = unpackPublicV6(row.subarray(0, PUBLIC_BYTES_V6));
+  const features = new Float32Array(CHANNELS_V7 * 27);
+  features.set(base.features, 0);
+  const v7 = row.subarray(PUBLIC_BYTES_V6);
+  for (let i = 0; i < 12 * 27; i++) {
+    features[CHANNELS_V6 * 27 + i] = v7[i] / 255;
+  }
+  return { features, legal_action_mask: base.legal_action_mask };
+}
+
+/**
  * 编码 V5 32 步公开弃牌事件序列 [SEQ_LEN_V5, SEQ_DIM_V5] (32 × 35 float32)：
  * - [0..26]:  牌码 one-hot（空位全 0，可直接 MatMul 采集卷积特征，100% 严格花色等变且零 GatherElements）
  * - [27..30]: 相对座位 one-hot（0=本人, 1=下家, 2=对家, 3=上家）
@@ -1047,7 +1313,12 @@ export function encodeBatch(views: PlayerView[], table: SuitTable, featureVersio
     : undefined;
   const row = new Uint8Array(bytes);
   for (let i = 0; i < views.length; i++) {
-    if (featureVersion === FEATURE_VERSION_V6) {
+    if (featureVersion === FEATURE_VERSION_V7) {
+      packPublicV7(views[i], table, row);
+      const tensor = unpackPublicV7(row);
+      features.set(tensor.features, i * ch * 27);
+      legal_action_mask.set(tensor.legal_action_mask, i * ACTION_COUNT);
+    } else if (featureVersion === FEATURE_VERSION_V6) {
       packPublicV6(views[i], table, row);
       const tensor = unpackPublicV6(row);
       features.set(tensor.features, i * ch * 27);

@@ -344,7 +344,7 @@ export class RoomManager {
       mode: this.aiPolicy ? 'onnx' : 'rule',
       name: this.aiPolicy?.name ?? 'rule-heuristic',
       modelPath: this.aiPolicy?.modelPath ?? null,
-      epoch: this.aiPolicy?.info?.epoch ?? null,
+      epoch: this.aiPolicy?.info?.epoch ?? this.aiPolicy?.info?.iter ?? null,
       sha256: this.aiPolicy?.info?.sha256 ?? null,
       predictions: this.aiPredictions,
       fallbacks: this.aiFallbacks,

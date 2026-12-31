@@ -200,6 +200,18 @@ const EXPECTED_QISHOU_BY_OFFSET: readonly [number, number, number, number] = (()
   return [sums[0] / 36, sums[1] / 36, sums[2] / 36, sums[3] / 36];
 })();
 
+/** 仅计算本局已结算的起手胡/中途四喜去噪即时分（不含胡牌分，用于剥离沉没运气分只预测未来期望收益）。 */
+export function computePastQishouDenoised(state: Pick<OracleState, 'qishouRecords'>): [number, number, number, number] {
+  const out: [number, number, number, number] = [0, 0, 0, 0];
+  for (const rec of state.qishouRecords) {
+    const units = Math.max(1, rec.types.length);
+    for (let s = 0; s < 4; s++) {
+      out[s] += units * EXPECTED_QISHOU_BY_OFFSET[(s - rec.seat + 4) % 4];
+    }
+  }
+  return out;
+}
+
 /**
  * Rao-Blackwell 期望抓鸟 + 骰子去噪净分（严格无偏且保持零和）：
  * - 起手胡 / 中途四喜即时奖将随机骰子替换为 36 组合精确解析期望；
@@ -208,13 +220,7 @@ const EXPECTED_QISHOU_BY_OFFSET: readonly [number, number, number, number] = (()
  */
 export function computeDenoisedScoreDeltas(end: OracleState): [number, number, number, number] {
   const res = end.result!;
-  const out: [number, number, number, number] = [0, 0, 0, 0];
-  for (const rec of end.qishouRecords) {
-    const units = Math.max(1, rec.types.length);
-    for (let s = 0; s < 4; s++) {
-      out[s] += units * EXPECTED_QISHOU_BY_OFFSET[(s - rec.seat + 4) % 4];
-    }
-  }
+  const out = computePastQishouDenoised(end);
   if (res.wins.length === 0 || end.seaTile !== undefined) {
     for (let s = 0; s < 4; s++) out[s] += res.winScoreDeltas[s];
     return out;

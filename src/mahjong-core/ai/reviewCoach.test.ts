@@ -156,3 +156,74 @@ test('精准防守与整局教练总评：正确识别最大转折手与聚焦�
   assert.match(summary.coachSummary, /2\.4 分/);
   assert.match(summary.coachSummary, /防炮|点炮/);
 });
+
+test('长沙特色复盘：已有3组副露错过吃碰报「全求人机会」，拆掉唯一258将对报「保258将」，卡摸防炮补大胡提示', () => {
+  const baseView = sampleDiscardView();
+  const seat = baseView.seatIndex;
+
+  // 1) 已有 3 组副露 + react 阶段错过吃碰 -> 全求人机会
+  const qqrView = structuredClone(baseView);
+  qqrView.turnPhase = 'react';
+  qqrView.players[seat].melds = [
+    { type: 'peng', tiles: [0, 0, 0] },
+    { type: 'chi', tiles: [10, 11, 12] },
+    { type: 'peng', tiles: [20, 20, 20] },
+  ];
+  const missQqr = buildDecisionCoach({
+    view: qqrView,
+    pred: { value: 0.8 },
+    playerActionId: ACTION_ID.pass,
+    playerActionLabel: '过',
+    top1: { id: ACTION_ID.peng, actionType: 'peng', label: '碰 6条', prob: 0.82, logit: 2.6 },
+    rating: 'inaccuracy',
+    logitGap: 2.5,
+  });
+  assert.ok(missQqr.coachTags.includes('全求人机会'));
+  assert.match(missQqr.coachComment, /全求人/);
+
+  const hitQqr = buildDecisionCoach({
+    view: qqrView,
+    pred: { value: 1.5 },
+    playerActionId: ACTION_ID.peng,
+    playerActionLabel: '碰 6条',
+    top1: { id: ACTION_ID.peng, actionType: 'peng', label: '碰 6条', prob: 0.88, logit: 3.1 },
+    rating: 'match',
+    logitGap: 0,
+  });
+  assert.ok(hitQqr.coachTags.includes('全求人成型'));
+
+  // 2) 拆掉手里唯一的 2/5/8 将对 (5万 = tile 4)，而 AI 推荐切孤张 1筒 (tile 9)
+  const jiangView = structuredClone(baseView);
+  jiangView.turnPhase = 'discard';
+  jiangView.settings.kamoMode = true;
+  jiangView.players[seat].melds = [];
+  jiangView.hand = [0, 1, 2, 4, 4, 9, 11, 12, 13, 18, 19, 20, 24];
+  jiangView.drawnTile = 25;
+  const break258 = buildDecisionCoach({
+    view: jiangView,
+    pred: { value: 0.4 },
+    playerActionId: 4, // 打 5万（拆唯一258将对）
+    playerActionLabel: '打 五万',
+    top1: { id: 9, actionType: 'discard', label: '打 一筒', prob: 0.75, logit: 2.2 },
+    rating: 'inaccuracy',
+    logitGap: 2.1,
+  });
+  assert.ok(break258.coachTags.includes('保258将'));
+  assert.match(break258.coachComment, /2\/5\/8/);
+
+  // 3) 卡摸局防炮补充大胡高失分提示
+  const danger = new Float32Array(27);
+  danger[9] = 0.02;
+  danger[24] = 0.28;
+  const kamoWarn = buildDecisionCoach({
+    view: jiangView,
+    pred: { value: -0.5, danger },
+    playerActionId: 24,
+    playerActionLabel: '打 七条',
+    top1: { id: 9, actionType: 'discard', label: '打 一筒', prob: 0.85, logit: 3.1 },
+    rating: 'blunder',
+    logitGap: 3.5,
+  });
+  assert.ok(kamoWarn.coachTags.includes('防炮提醒'));
+  assert.match(kamoWarn.coachComment, /卡摸局点炮必是大胡/);
+});

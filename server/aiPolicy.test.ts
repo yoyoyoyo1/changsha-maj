@@ -317,7 +317,11 @@ test('RoomManager 默认加载最新旗舰模型 (Gen 4.2 / Gen 5.1 / Gen 4.1) �
     const status = manager.getAIStatus();
     assert.equal(status.mode, 'onnx');
     const arch = policy.info?.arch;
-    if (arch === 'gen42') {
+    if (arch === 'gen6') {
+      assert.equal(status.name, 'v7-gen6-exit');
+      assert.equal(policy.info?.featureVersion, 7);
+      assert.equal(policy.info?.channels, 176);
+    } else if (arch === 'gen42') {
       assert.equal(status.name, 'v6-gen4.2-hakugin');
       assert.equal(policy.info?.featureVersion, 6);
       assert.equal(policy.info?.channels, 164);
@@ -486,11 +490,13 @@ test('单模型 Gen 4.1 驱动四档纯网难度（初心/雀士/雀杰/雀豪�
     assert.equal(defaultRoom.settings.aiThinkingMode, false);
     assert.equal(await manager.resolveRoomAIPolicy(defaultRoom), policy);
 
-    // 验证 Gen 4.2 旗舰模型推理输出已完整解包 11 项公开输出
+    // 验证最新旗舰模型 (Gen 4.1 / Gen 6 ExIt / Gen 4.2 Hakugin) 推理输出已完整解包 11 项公开输出
     const engine = new RuleAdapter(885000000, { birdCount: 2, dealerSeat: 0, kamoMode: true }, policy.table);
     const view = engine.getPublicState(engine.getDecisionSeat());
     const [prediction] = await policy.predict([view]);
-    assert.equal(policy.info?.arch, 'gen42');
+    assert.ok(
+      policy.info?.arch === 'gen41' || policy.info?.arch === 'gen6' || policy.info?.arch === 'gen42',
+    );
     assert.ok(view.legalActionIds.includes(prediction.id));
     assert.equal(prediction.actionQ?.length, 171);
     assert.equal(prediction.danger?.length, 27);

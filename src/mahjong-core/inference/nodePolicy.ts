@@ -14,6 +14,7 @@ export interface ExtendedModelInfo extends ModelInfo {
   arch?: string;
   teacher?: string;
   epoch?: number;
+  iter?: number;
   valid?: Record<string, unknown>;
 }
 
@@ -339,7 +340,8 @@ export async function loadNodePolicy(
       );
     } catch (err) {
       console.warn('[nodePolicy] worker_threads 初始化失败，自动回退进程内纯 TS 推理:', err instanceof Error ? err.message : err);
-      policy = await loadPolicy(createPureOnnxRuntime(), bytes, info, table);
+      const fallbackBytes = bytes.byteLength > 0 ? bytes : readModelBytes(modelPath);
+      policy = await loadPolicy(createPureOnnxRuntime(), fallbackBytes, info, table);
     }
   } else {
     policy = await loadPolicy(createPureOnnxRuntime(), bytes, info, table);

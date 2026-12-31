@@ -1,6 +1,6 @@
 import { ACTION_COUNT, ACTION_ID } from '../engine/RuleAdapter.ts';
 import type { PlayerView } from '../features/encoder.ts';
-import { tileLabel } from '../../shared/mahjongRules.ts';
+import { countTiles, is258, tileLabel } from '../../shared/mahjongRules.ts';
 import type {
   AIActionCandidate,
   AIDecisionRating,
@@ -46,6 +46,49 @@ function isTingDiscardId(id: number): boolean {
 
 function isCallId(id: number): boolean {
   return id >= ACTION_ID.chi_low && id <= ACTION_ID.peng;
+}
+
+/** 已有 3 组副露时再吃/碰即可成型长沙「全求人」大胡（免 258 将且支持点炮胡）。 */
+function isQuanqiurenCallOpportunity(view: PlayerView, actionId: number): boolean {
+  const me = view.players[view.seatIndex];
+  return Boolean(me && me.melds.length === 3 && view.turnPhase === 'react' && isCallId(actionId));
+}
+
+/** 判断玩家切牌是否拆掉了手里唯一的 2/5/8 将对，而 AI 首选保留了该将牌（排除将将胡/七对等特殊大胡结构）。 */
+function detectBrokenOnly258Pair(
+  view: PlayerView,
+  playerActionId: number,
+  top1Id: number,
+): boolean {
+  if (!isDiscardId(playerActionId) || !isDiscardId(top1Id)) return false;
+  const me = view.players[view.seatIndex];
+  if (!me || me.melds.length >= 4) return false;
+  const counts = countTiles(view.hand);
+  if (view.drawnTile !== null) counts[view.drawnTile]++;
+  const pTile = playerActionId % 27;
+  const tTile = top1Id % 27;
+  if (!is258(pTile) || counts[pTile] !== 2) return false;
+  if (is258(tTile) && counts[tTile] === 2) return false;
+
+  let pairs258 = 0;
+  let totalPairs = 0;
+  let count258Tiles = 0;
+  let totalTiles = 0;
+  for (let t = 0; t < 27; t++) {
+    const c = counts[t];
+    if (!c) continue;
+    totalTiles += c;
+    if (c >= 2) totalPairs++;
+    if (is258(t)) {
+      count258Tiles += c;
+      if (c >= 2) pairs258++;
+    }
+  }
+  // 将将胡雏形或七小对多对子牌型不套用平胡 258 将限制
+  if (pairs258 !== 1 || totalPairs >= 5 || (totalTiles >= 8 && count258Tiles >= totalTiles - 2)) {
+    return false;
+  }
+  return true;
 }
 
 function pct(prob: number): string {
@@ -184,6 +227,16 @@ export function buildDecisionCoach(input: {
       };
     }
     if (isCallId(playerActionId)) {
+      if (isQuanqiurenCallOpportunity(view, playerActionId)) {
+        tags.push('全求人成型');
+        return {
+          qLoss: 0,
+          playerDanger,
+          top1Danger,
+          coachTags: tags.slice(0, 2),
+          coachComment: `「${playerActionLabel}」果断落地第 4 组副露成型「全求人」大胡，可点炮胡且免 258 将限制，节奏极佳。`,
+        };
+      }
       const follow = inspectCallFollowup(playerActionId, pred);
       tags.push('副露精准');
       const followHint = follow ? `副露后顺手切 ${follow.tileName} 衔接顺畅。` : '提速与收益平衡得很好。';
@@ -222,8 +275,9 @@ export function buildDecisionCoach(input: {
       : highRiskWorld
         ? '场上已进入大胡高危局，'
         : '';
+    const kamoNote = view.settings.kamoMode ? '（卡摸局点炮必是大胡，失分极重）' : '';
     reasons.push(
-      `${oppPrefix}你切「${playerActionLabel}」点炮风险偏高（约 ${pct(playerDanger)}），AI 更推荐切更安全的「${top1.label}」（约 ${pct(top1Danger)}）`,
+      `${oppPrefix}你切「${playerActionLabel}」点炮风险偏高（约 ${pct(playerDanger)}）${kamoNote}，AI 更推荐切更安全的「${top1.label}」（约 ${pct(top1Danger)}）`,
     );
   } else if (
     playerDanger !== undefined &&
@@ -251,11 +305,26 @@ export function buildDecisionCoach(input: {
       );
     }
   } else if (playerActionId === ACTION_ID.pass && isCallId(top1.id)) {
-    tags.push('错失副露');
     const follow = inspectCallFollowup(top1.id, pred);
     const followTip =
       follow && follow.danger < 0.12 ? `，副露后顺手切 ${follow.tileName} 也较安全` : '';
-    reasons.push(`AI 更推荐果断「${top1.label}」抢听提速${followTip}`);
+    if (isQuanqiurenCallOpportunity(view, top1.id)) {
+      tags.push('全求人机会');
+      reasons.push(
+        `已副露 3 组，AI 更推荐果断「${top1.label}」成型「全求人」大胡（可点炮胡且免 258 将限制）${followTip}`,
+      );
+    } else {
+      tags.push('错失副露');
+      reasons.push(`AI 更推荐果断「${top1.label}」抢听提速${followTip}`);
+    }
+  }
+
+  // 3b-2) 拆掉手里唯一 2/5/8 将对提醒（长沙平胡硬约束）
+  if (rating !== 'good' && detectBrokenOnly258Pair(view, playerActionId, top1.id)) {
+    tags.push('保258将');
+    reasons.push(
+      `你拆掉了手里唯一的 2/5/8 将对，长沙麻将平胡必须 2/5/8 作将，AI 更推荐保留将牌改选「${top1.label}」`,
+    );
   }
 
   // 3c) 错失先手听牌
@@ -271,7 +340,7 @@ export function buildDecisionCoach(input: {
   }
 
   // 3e) 量化收益差兜底说明
-  if (qLoss !== undefined && qLoss >= 0.45) {
+  if (qLoss !== undefined && qLoss >= 0.35) {
     reasons.push(`综合预期净分少赚约 ${qLoss.toFixed(1)} 分`);
   } else if (reasons.length === 0) {
     if (rating === 'good') {
@@ -363,6 +432,10 @@ export function buildRoundCoachSummary(decisions: readonly PaipuAIDecisionReview
     parts.push('复盘重点：中后盘对手显露听牌/大胡迹象时，多留意生张点炮率，果断切安全张兜底。');
   } else if (topTag === '吃碰后患') {
     parts.push('复盘重点：吃碰前先想好下一手切哪张，避免副露后被迫拆安全牌送炮。');
+  } else if (topTag === '保258将') {
+    parts.push('复盘重点：平胡路线注意保留 2/5/8 将对，无大胡把握时尽量不要轻易拆掉唯一将牌。');
+  } else if (topTag === '全求人机会') {
+    parts.push('复盘重点：已有 3 组副露时留意吃碰成型「全求人」大胡的机会，抢下点炮胡与高番收益。');
   } else if (topTag === '错失副露' || topTag === '错失听牌') {
     parts.push('复盘重点：好型机会该吃碰/听牌时可以更果断，抢占先手速度。');
   }

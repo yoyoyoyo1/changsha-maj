@@ -72,8 +72,8 @@ export interface GameAIStatus {
   fallbacks: number;
 }
 
-/** 单模型架构：统一加载 Gen 4.2 Hakugin 旗舰模型（models/gen42）。 */
-const DEFAULT_MODEL_CANDIDATES = ['models/gen42'] as const;
+/** 单模型架构：优先加载实测 2 鸟最强的 Gen 4.1 (models/gen41)，缺省平滑回退 Gen 6 / Gen 4.2。 */
+const DEFAULT_MODEL_CANDIDATES = ['models/gen41', 'models/gen6', 'models/gen42'] as const;
 const ADVICE_TEMPERATURE = 1.6;
 
 /** 模型权重与描述文件齐全时才允许选择。 */
@@ -313,6 +313,11 @@ export async function analyzeRoundDecisions(
     const valueDelta = prevValue === null ? 0 : Number((expectedValue - prevValue).toFixed(2));
     prevValue = expectedValue;
 
+    const qArr = pred.actionQ && pred.actionQ.length >= ACTION_COUNT ? pred.actionQ : undefined;
+    const rawQLoss = qArr ? qArr[top1.id] - qArr[playerActionId] : undefined;
+    const qLossVal =
+      rawQLoss !== undefined && Number.isFinite(rawQLoss) ? Math.max(0, rawQLoss) : undefined;
+
     let rating: AIDecisionRating;
     if (playerActionId === top1.id) {
       rating = 'match';
@@ -320,7 +325,21 @@ export async function analyzeRoundDecisions(
       top3Matches++;
     } else {
       if (candidates.some((c) => c.id === playerActionId)) top3Matches++;
-      if (logitGap >= 3.2 && playerProb < 0.06) {
+      if (qLossVal !== undefined) {
+        if ((qLossVal >= 1.6 && logitGap >= 0.8) || (logitGap >= 3.2 && playerProb < 0.06 && qLossVal >= 0.35)) {
+          rating = 'blunder';
+          blunderCount++;
+        } else if (
+          qLossVal < 0.75 &&
+          (playerProb >= 0.16 || logitGap <= 1.2 || (qLossVal <= 0.25 && (playerProb >= 0.08 || logitGap <= 2.4)))
+        ) {
+          rating = 'good';
+          goodCount++;
+        } else {
+          rating = 'inaccuracy';
+          inaccuracyCount++;
+        }
+      } else if (logitGap >= 3.2 && playerProb < 0.06) {
         rating = 'blunder';
         blunderCount++;
       } else if (playerProb >= 0.16 || logitGap <= 1.2) {
@@ -388,9 +407,17 @@ export async function analyzeRoundDecisions(
   };
 }
 
-/** 将 Node ONNX 策略包装为服务端 RoomManager 可注入的策略接口（Gen 4.2 Hakugin）。 */
+/** 将 Node ONNX 策略包装为服务端 RoomManager 可注入的策略接口（兼容 Gen 4.1 / Gen 4.2 / Gen 6 ExIt）。 */
 export function wrapNodePolicy(handle: NodePolicyHandle, name?: string): GameAIPolicy {
-  const inferredName = name ?? 'v6-gen4.2-hakugin';
+  const inferredName =
+    name ??
+    (handle.info.featureVersion === 7
+      ? 'v7-gen6-exit'
+      : handle.info.featureVersion === 6
+        ? 'v6-gen4.2-hakugin'
+        : handle.info.arch === 'gen41'
+          ? 'v4-gen4.1-ppo'
+          : 'v4-gen4-ppo');
 
   return {
     name: inferredName,
